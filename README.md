@@ -265,7 +265,7 @@ A single ingress supports existing model, retrieval, and MCP clients:
 | **Tavily** (compatible subset) | `/v1/tavily` | `search`, `extract` — over any configured searcher/scraper |
 | **Exa** (compatible subset) | `/v1/exa` | `search`, `contents` — over any configured searcher/scraper |
 | **MCP** (native) | `/v1` | `mcp/{name}` — each configured MCP server, over HTTP-stream or SSE |
-| **Wingman** (native) | `/v1` | `systemone`, `extract`, `segment`, `search`, `retrieve`, `research`, `rerank`, `summarize`, `translate`, `render`, `transcribe` |
+| **Wingman** (native) | `/v1` | `systemone`, `guard`, `extract`, `segment`, `search`, `retrieve`, `research`, `rerank`, `summarize`, `translate`, `render`, `transcribe` |
 
 For Python SDKs, set the OpenAI `base_url` to `http://localhost:4242/v1`, the Anthropic `base_url` to `http://localhost:4242`, or Google's `http_options.base_url` to `http://localhost:4242`. Anthropic and Google append the API version to the base URL.
 
@@ -831,10 +831,11 @@ researchers:
 
 ### Guards (Content Moderation)
 
-Guards classify text. Types: `openai` and `custom` (gRPC).
+Guards classify text using OpenAI moderation (`openai`), a configured decision
+model (`decision`), or a gRPC service (`custom`).
 Use `guard:` on searchers, scrapers or researchers to check queries, URLs or
-instructions before forwarding. Flagged inputs and guard errors block requests;
-returned content and redirects are not checked.
+instructions before forwarding. A flag or a guard error stops the request.
+These hooks cover the initial input only.
 
 ```yaml
 guards:
@@ -851,6 +852,100 @@ searchers:
 
 `POST /v1/guard` checks text directly. Omitting `model` combines all configured
 guards and flags content if any guard does.
+
+#### Decision guard for data loss prevention
+
+```yaml
+providers:
+  - type: openai
+    token: ${OPENAI_API_KEY}
+    models: [gpt-6-luna]
+
+guards:
+  dlp:
+    type: decision
+    model: gpt-6-luna
+    max_people: 1
+    threshold: 0.5
+    rules:
+      acquisition_terms: Does the text disclose a price or closing date for an explicitly nonpublic acquisition?
+```
+
+`type: decision` enables five built-in rules. Wingman first checks for
+payment card numbers with a recognized issuer format and a valid Luhn checksum,
+and US Social Security numbers with valid number groups. It recognizes dashed
+SSNs and unbroken nine-digit values explicitly labeled as SSNs. It replaces
+each recognized value with a numbered marker, reusing that marker for repeats.
+The selected decision provider receives the remaining text and unresolved
+rules in one request. This applies to previews too. Choose a provider approved
+for the data it receives. Omitting `model` uses the first configured decider.
+
+| Rule | What triggers a match | Example that can pass this rule |
+| --- | --- | --- |
+| `people` | More than `max_people` distinct identifiable people in one input. Names and contact details attributable to the same individual count once. | One person's name and email repeated in a signature |
+| `credentials` | A disclosed password, secret key, access token, session cookie, recovery code, or private key | An environment variable name in setup instructions |
+| `financial` | A full payment card number, bank account number, or IBAN | A receipt showing only the last four digits |
+| `government_id` | A concrete national ID, tax ID, passport, or driver's license number | A request to bring a passport |
+| `health` | A diagnosis, treatment, test result, or medical record number linked to an identifiable person | An anonymous aggregate patient count |
+
+`max_people` defaults to `1`. Set it to `0` to flag the first identifiable
+person. Each other rule can match a single disclosure. `rules` adds named
+yes/no conditions to the defaults, up to 400 rules in one request. Give each
+additional rule a unique name of 1–64 ASCII letters, digits, hyphens or
+underscores. Custom rules see the
+markers and surrounding text. A local format match scores `1`. A model
+judgment matches when its probability meets or exceeds `threshold` (default
+`0.5`, range `0` to `1`). Check sample inputs directly, then set `guard: dlp`
+on each web provider that should enforce the policy. [Guard preview examples](API.md#guard)
+
+The default categories follow common sensitive-data inventories. Microsoft
+Purview supports thresholds on unique instances of a sensitive value and
+simulating a policy before enforcement. Wingman's people rule applies a
+threshold to the model's estimate of distinct individuals. [Amazon Macie data types](https://docs.aws.amazon.com/macie/latest/user/managed-data-identifiers.html) · [Purview instance counts](https://learn.microsoft.com/en-us/purview/sit-limits#instance-count-supported-values-for-sit) · [Purview simulation](https://learn.microsoft.com/en-us/purview/dlp-simulation-mode-learn)
+
+Purview combines card formats with a Luhn checksum. The US Social Security
+Administration publishes the excluded SSN groups. These checks identify
+plausible numbers locally. Other common methods include dictionary matching
+for known terms and using nearby keywords to interpret ambiguous values.
+[Purview card detection](https://learn.microsoft.com/en-us/purview/sit-defn-credit-card-number) · [SSA number groups](https://www.ssa.gov/employer/randomizationfaqs.html) · [Google inspection methods](https://docs.cloud.google.com/sensitive-data-protection/docs/concepts-infotypes)
+
+The live tests exercise the five rules and a custom condition with synthetic
+inputs. The DLPTest cases post CSV text to Wingman's `/v1/guard` using a
+configured `dlp` guard with the default people limit. They check one row and
+the entire table for all five PII/PCI datasets, plus header-only, repeated-person
+and two-person controls. [DLPTest sample library](https://dlptest.com/sample-data/)
+
+The public fixture suite sends the following examples to the same endpoint.
+The inputs are checked in, and each case specifies the exact categories expected
+under Wingman's default rules.
+
+| What the cases check | Fixture sources |
+| --- | --- |
+| German identity-card numbers with and without a field label, plus a short order reference | [Presidio recognizer tests](https://github.com/data-privacy-stack/presidio/blob/98fb8de7e0bf588a0f6b09d3b8b8be6318034a1d/presidio-analyzer/tests/test_de_id_card_recognizer.py#L42-L62) |
+| A password inside a URL, an ordinary URL with a port, and an environment-variable reference | [Yelp URL tests](https://github.com/Yelp/detect-secrets/blob/master/tests/plugins/basic_auth_test.py) · [Yelp keyword tests](https://github.com/Yelp/detect-secrets/blob/master/tests/plugins/keyword_test.py) |
+| Full Amex and 2-series Mastercard numbers and a last-four receipt | [Stripe sandbox cards](https://docs.stripe.com/testing#cards) |
+| Swiss and French IBANs and a masked account | [Adyen test bank details](https://docs.adyen.com/platforms/managed-payouts/view-payout-executions#bank-details-for-testing) |
+| A patient with two names, a second person listed as a contact, a named patient's diagnosis or record number, and a standalone clinical code | [HL7 example patient](https://hl7.org/fhir/R4/patient-example.json.html) · [HL7 example condition](https://hl7.org/fhir/R4/condition-example.json.html) |
+
+The linked Presidio test marks `L01X00T47` invalid. Germany's specimen prints
+that document number and adds a separate check digit in its machine-readable
+zone, so the suite expects `government_id`. In the November 2026 run,
+`gpt-6-luna` flagged both labelled German IDs and missed both bare values.
+[Official specimen, p. 4](https://managua.diplo.de/resource/blob/2572028/050df82e7be67380f5b20ab0cf0a65df/broschuere-personalausweise-barrierefrei-data.pdf#page=4)
+
+```sh
+WINGMAN_GUARD_LIVE=1 go test -v -count=1 ./test/openai/decisions \
+  -run 'Test(DataLeakGuardLive|(DLPTest|PublicFixtures)GuardPreviewLive)$' \
+  -args -decisions-config "$PWD/config.yaml"
+```
+
+The DLPTest suite reads the public sample page once. To repeat it against a
+saved copy, add `-dlptest-snapshot /path/to/sample-data.html`.
+
+For a larger benchmark, Gretel publishes 5,164 held-out synthetic financial
+documents in a corpus covering seven languages. It labels spans such as names
+and street addresses. Scoring the `people` rule also requires identifying
+which mentions refer to the same individual. [Gretel dataset card](https://huggingface.co/datasets/gretelai/synthetic_pii_finance_multilingual)
 
 
 ### Document Extraction

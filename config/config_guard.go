@@ -2,11 +2,13 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/guard"
 	"github.com/adrianliechti/wingman/pkg/guard/custom"
+	"github.com/adrianliechti/wingman/pkg/guard/decision"
 	"github.com/adrianliechti/wingman/pkg/guard/multi"
 	"github.com/adrianliechti/wingman/pkg/guard/openai"
 	"github.com/adrianliechti/wingman/pkg/otel"
@@ -43,6 +45,8 @@ type guardConfig struct {
 	Model string `yaml:"model"`
 
 	Proxy *proxyConfig `yaml:"proxy"`
+
+	Decision decision.Options `yaml:",inline"`
 }
 
 type guardContext struct {
@@ -78,10 +82,10 @@ func (cfg *Config) registerGuards(f *configFile) error {
 			context.Client = client
 		}
 
-		guard, err := createGuard(config, context)
+		guard, err := cfg.createGuard(config, context)
 
 		if err != nil {
-			return err
+			return fmt.Errorf("guard %q: %w", id, err)
 		}
 
 		if _, ok := guard.(otel.Guard); !ok {
@@ -100,7 +104,20 @@ func (cfg *Config) registerGuards(f *configFile) error {
 	return nil
 }
 
-func createGuard(cfg guardConfig, context guardContext) (guard.Provider, error) {
+func (c *Config) createGuard(cfg guardConfig, context guardContext) (guard.Provider, error) {
+	if strings.EqualFold(cfg.Type, "decision") {
+		if cfg.URL != "" || cfg.Token != "" || cfg.Proxy != nil {
+			return nil, errors.New("configure url, token and proxy on the decision model's provider")
+		}
+		_, decider, err := c.Decider(cfg.Model)
+		if err != nil {
+			return nil, err
+		}
+		return decision.New(decider, cfg.Decision)
+	}
+	if cfg.Decision.MaxPeople != nil || cfg.Decision.Threshold != nil || cfg.Decision.Rules != nil {
+		return nil, errors.New("max_people, threshold and rules require guard type decision")
+	}
 	switch strings.ToLower(cfg.Type) {
 	case "openai":
 		return openaiGuard(cfg, context)
