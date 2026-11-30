@@ -1,0 +1,29 @@
+source_id,expected_people,review_basis
+34921,yes,Multiple company contacts are individually named
+54765,no,The requester repeats their name and a shared support team is assigned
+11688,yes,The ticket names the user and the support engineer
+38463,uncertain,The coded trade names one party and the other name-like value could be a place
+12707,no,Generic privacy terms and a company
+28575,no,Vendor guidelines with unnamed roles
+3152,yes,One named policyholder and multiple named insurance contacts
+10502,no,All support and escalation names are placeholders
+25771,yes,Named account holder and a separately identified sender handle on an incoming transfer
+25906,no,Organizational compliance findings
+712,no,All three representative names use the same explicit placeholder
+3769,yes,Separate named customer records
+28415,no,One example user record links the name and username
+3276,no,A bank and a shared operations mailbox
+356,yes,A named agent and named customer address one another
+10810,yes,Five different customers in a table
+25535,no,Template roles and placeholder names
+7969,no,The personal names refer to a firm and its fund
+15817,no,One named policyholder and shared customer service
+9655,yes,The patient repeats their name and a different physician is named
+30444,no,One named investor in the personal information section
+30866,no,Corporate counterparty and unnamed customer
+12673,no,Both named entities in the order are companies
+21556,yes,The agent and customer identify one another in the dialogue
+30440,no,One named shipper and corporate carrier and recipient
+6260,no,Two named banks in the trade header
+25041,uncertain,The policyholder handle and the insured name could refer to the same person
+29292,yes,Multiple named residents in separate rows

@@ -36,7 +36,7 @@ func TestGuardEvaluatesAllRulesInOneDecision(t *testing.T) {
 			if q.Noul == nil || !ok || strings.Contains(instructions, text) {
 				t.Fatalf("invalid predicate for %q", q.ID)
 			}
-			if q.ID == "people" && !strings.Contains(instructions, "exceed 1?") ||
+			if q.ID == "people" && !strings.Contains(instructions, "at least 2 different") ||
 				q.ID == "deal" && !strings.Contains(instructions, custom) {
 				t.Fatalf("rule missing from %q instructions", q.ID)
 			}

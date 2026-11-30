@@ -355,8 +355,9 @@ Same parameters as Generate Content. Returns Server-Sent Events when `?alt=sse` 
 `POST /v1/guard` previews how a configured guard would classify a single text.
 The JSON body takes `text` and an optional `model` containing the **guard ID**.
 The endpoint runs the guard without submitting a search, scrape, or research
-request. A decision guard masks locally recognized card numbers and US SSNs
-before sending the remaining text to its decision model.
+request. A decision guard masks locally recognized card numbers, US SSNs and
+explicitly labelled authentication PINs before sending the remaining text to
+its decision model.
 
 With the example `dlp` guard, repeated references to one individual fall within
 the default people limit. [Decision guard configuration](README.md#decision-guard-for-data-loss-prevention)

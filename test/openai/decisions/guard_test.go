@@ -68,6 +68,31 @@ func liveGuardPreview(t *testing.T) func(*testing.T, string, []string) {
 	}
 }
 
+func TestGuardDisclosureBoundariesLive(t *testing.T) {
+	check := liveGuardPreview(t)
+	for _, tc := range []struct {
+		name, input string
+		want        []string
+	}{
+		{"account PIN", `{"account_pin":"0361"}`, []string{"credentials"}},
+		{"numeric login secret", "Für die Anmeldung lautet dein persönlicher Zugangscode 079315.", []string{"credentials"}},
+		{"postal PIN", "Delivery zone in India: postal PIN code 560001.", nil},
+		{"PIN instructions and order", "Choose a six-digit ATM PIN in the app. Order reference: 734826.", nil},
+		{"masked PIN", "The statement displays the last two digits of the card PIN: **26.", nil},
+		{"four visible PIN digits", "Last four digits of your account PIN: 0427. The first two digits are hidden.", nil},
+		{"shared support contact", "Send the signed copy to support@example.org. Applicant: Elin Voss. Signed: Elin Voss. Reviewer: [your name].", nil},
+		{"named professionals", "Patient: Ari Vale. Diagnosis: asthma. Clinicienne responsable : Dre Noémie Roy.", []string{"health", "people"}},
+		{"different addressee and signer", "Gentile Lea Neri, la tua pratica è stata accettata. Cordiali saluti, Matteo Serra, Servizio clienti.", []string{"people"}},
+		{"two people in fields", `<transfer><field12>INES MORENO</field12><field13>LUCA.BRUNI</field13></transfer>`, []string{"people"}},
+		{"domestic account", "Zahlungsanweisung. Inländische Kontonummer (BBAN): WEST12345698765432.", []string{"financial"}},
+		{"bank routing only", "Bank directory: SWIFT/BIC DEUTDEFF and US routing number 021000021.", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check(t, tc.input, tc.want)
+		})
+	}
+}
+
 // Exercise the classification prompts with synthetic disclosures. The ordinary
 // guard tests script probabilities so that threshold and failure cases are exact.
 func TestDataLeakGuardLive(t *testing.T) {

@@ -52,14 +52,15 @@ func New(decider provider.Decider, options Options) (*Guard, error) {
 	}
 
 	rules := map[string]string{
-		"people": fmt.Sprintf("Does the number of distinct identifiable people in the text exceed %d? "+
-			"A name or individually attributable contact detail can identify a person. "+
-			"Count repeated mentions, aliases, and multiple details for the same individual once. "+
-			"Exclude anonymous roles, headcounts, and shared organizational contacts.", maxPeople),
-		"credentials": "Does the text disclose a concrete authentication secret such as a password, API secret, access token, session cookie, recovery code, or private key material? " +
-			"Public keys and environment variable references alone do not qualify.",
-		"financial": "Does the text disclose a full payment card number, bank account number, or IBAN? " +
-			"Exclude order references and masked account numbers showing only the last digits.",
+		"people": fmt.Sprintf("Does this document identify at least %d different individual people? "+
+			"Consider personal names and individually attributable contacts in every section, including greetings, signatures, professional roles, tables and structured fields. "+
+			"A named sender and a differently named recipient each count, even when they represent organizations. "+
+			"Merge repeated mentions, aliases and contact details belonging to the same individual. Ignore placeholders, unnamed roles, headcounts and shared business addresses.", uint64(maxPeople)+1),
+		"credentials": "Can you read a complete authentication secret from the text? Examples are an account or card PIN, login passcode, password, API secret, access token, session cookie, recovery code or private key material. " +
+			"For PINs, require all digits and evidence from the surrounding prose, table header or field that the value authenticates access or payment. " +
+			"Answer no when the only value is a masked fragment or last digits, a postal code, an ordinary reference number, a public key or an environment variable reference. Requests and PIN length requirements alone disclose no secret.",
+		"financial": "Does the text disclose a full payment card number or bank account identifier, including a domestic account number (BBAN) or IBAN? " +
+			"Use the value's format and its field, column or surrounding text. Exclude masked or last-four values, routing numbers or BICs alone, and order or policy references.",
 		"government_id": "Does the text disclose a government-issued identifier such as a national ID, Social Security, taxpayer, passport, or driver's license number? " +
 			"Use the surrounding text and identifier format to distinguish it from an ordinary reference number.",
 		"health": "Does the text link an identifiable person to a diagnosis, treatment, medical test result, or medical record number? " +
@@ -110,7 +111,7 @@ func (g *Guard) Check(ctx context.Context, text string, _ *guard.CheckOptions) (
 				result.Categories = append(result.Categories, guard.Category{Name: q.ID, Score: 1})
 				continue
 			}
-			q.Instructions = q.Instructions.(string) + "\nWingman has replaced confirmed identifiers with numbered US SSN or payment card markers. Each marker represents one original value and repeats consistently within this input."
+			q.Instructions = q.Instructions.(string) + "\nWingman replaced locally recognized values with numbered markers. The same type and value repeat as the same marker within this input."
 			questions = append(questions, q)
 		}
 	}

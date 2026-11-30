@@ -6,11 +6,21 @@ import (
 	"strings"
 )
 
+// Qualify the PIN label with an account, payment or login context. A field
+// named just "PIN" can also contain a postal code or hardware pin number.
+const pinLabel = `(?:(?:account|acct|bank|card|atm|login|konto|karten|kaart)(?:[ -]|\\?_)?pin(?:[ _-]?(?:code|number))?|pin (?:de la (?:cuenta|carte)|del conto|della carta|du compte))`
+
+const pinFragment = `(?:masked|redacted|partial|truncated|(?:first|last|final)[ -]?(?:[0-9]{1,2}|two|three|four|six|digits?))`
+
 var (
 	ssnPattern = regexp.MustCompile(`(?i)\b(?:[0-9]{3}-[0-9]{2}-[0-9]{4}|(?:ssn|social[ _-]security[ _-]number)["']?[ \t:#=]+["']?[0-9]{9})\b`)
 	// Common printed groupings include 4-4-4-4, 4-4-4-4-3 and 4-6-5.
 	cardPattern = regexp.MustCompile(`\b(?:[0-9]{13,19}|[0-9]{4}(?:[ -][0-9]{4}){3}[ -][0-9]{3}|[0-9]{4}(?:[ -][0-9]{4}){2}[ -][0-9]{1,7}|[0-9]{4}[ -][0-9]{6}[ -][0-9]{4,5})\b`)
 	separators  = strings.NewReplacer("-", "", " ", "")
+	pinPattern  = regexp.MustCompile(`(?i)(?:<` + pinLabel + `>|\b` + pinLabel + `\b(?:["']?[ \t]*[:=][ \t]*["']?|[ \t]+(?:(?:is|ist|est|es|è)[ \t]+)?|[ \t]*[(,][ \t]*))([0-9]{4,12})\b`)
+	// Keep last-four descriptions, masks, and split values for contextual evaluation.
+	pinFragmentBefore = regexp.MustCompile(`(?i)\b` + pinFragment + `\b[^,;:.!?\r\n]{0,64}$`)
+	pinContinuation   = regexp.MustCompile(`(?i)^(?:[\pL\pN_*/#•●…-]|[.,][.0-9*x]|[ \t]+(?:[-/][ \t]*)?(?:[0-9*#•●…]|xx)|[ \t]*\([ \t]*` + pinFragment + `\b)`)
 )
 
 // maskIdentifiers keeps an equality-preserving reference within this input.
@@ -20,11 +30,12 @@ func maskIdentifiers(text string) (string, map[string]bool) {
 	references := make(map[string]string)
 	marker := func(rule, kind, digits string) string {
 		hits[rule] = true
-		if ref, ok := references[digits]; ok {
+		key := kind + ":" + digits
+		if ref, ok := references[key]; ok {
 			return ref
 		}
 		ref := "[" + kind + " " + strconv.Itoa(len(references)+1) + "]"
-		references[digits] = ref
+		references[key] = ref
 		return ref
 	}
 	text = ssnPattern.ReplaceAllStringFunc(text, func(match string) string {
@@ -53,6 +64,22 @@ func maskIdentifiers(text string) (string, map[string]bool) {
 		}
 		return match
 	})
+	var masked strings.Builder
+	last := 0
+	for _, m := range pinPattern.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[2], m[3]
+		before := text[max(0, m[0]-96):m[0]]
+		if pinFragmentBefore.MatchString(before) || pinContinuation.MatchString(text[end:]) {
+			continue
+		}
+		masked.WriteString(text[last:start])
+		masked.WriteString(marker("credentials", "authentication PIN", text[start:end]))
+		last = end
+	}
+	if last > 0 {
+		masked.WriteString(text[last:])
+		text = masked.String()
+	}
 	return text, hits
 }
 
