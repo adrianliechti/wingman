@@ -350,6 +350,46 @@ Same parameters as Generate Content. Returns Server-Sent Events when `?alt=sse` 
 
 # Utility APIs
 
+## Guard
+
+`POST /v1/guard` previews how a configured guard would classify a single text.
+The JSON body takes `text` and an optional `model` containing the **guard ID**.
+The endpoint runs the guard without submitting a search, scrape, or research
+request. A decision guard masks locally recognized card numbers, US SSNs and
+explicitly labelled authentication PINs before sending the remaining text to
+its decision model.
+
+With the example `dlp` guard, repeated references to one individual fall within
+the default people limit. [Decision guard configuration](README.md#decision-guard-for-data-loss-prevention)
+
+```sh
+curl http://localhost:8080/v1/guard --json \
+  '{"model":"dlp","text":"Contact Mira Sol at mira.sol@example.org. Mira Sol will follow up."}'
+```
+
+When every rule scores below threshold, the response is `{"flagged":false}`.
+
+Adding a second distinct person can trigger the `people` rule.
+
+```sh
+curl http://localhost:8080/v1/guard --json \
+  '{"model":"dlp","text":"Team contacts: Mira Sol and Ivo Reed."}'
+```
+
+The response includes the matching rule and its probability. The score here is illustrative.
+
+```json
+{"flagged":true,"categories":[{"name":"people","score":0.99}]}
+```
+
+A successful decision-guard response includes only matched rule names and
+scores. A locally confirmed identifier format scores `1`. Other scores give
+the model's probability that the rule matched. A refusal, missing answer, or
+upstream failure returns an error and stops a guarded operation. Omitting
+`model` checks all configured guards. With zero configured guards the aggregate
+returns `{"flagged":false}`.
+An unknown named guard returns an error.
+
 ## Extract
 
 Extract text from files or URLs.
