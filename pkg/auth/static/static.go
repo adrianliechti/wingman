@@ -2,6 +2,7 @@ package static
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"net/http"
 	"strings"
@@ -11,9 +12,17 @@ import (
 
 type Provider struct {
 	token string
+
+	unguarded bool
 }
 
 type Option func(*Provider)
+
+func WithUnguarded() Option {
+	return func(p *Provider) {
+		p.unguarded = true
+	}
+}
 
 func New(token string, opts ...Option) (*Provider, error) {
 	p := &Provider{
@@ -22,6 +31,10 @@ func New(token string, opts ...Option) (*Provider, error) {
 
 	for _, opt := range opts {
 		opt(p)
+	}
+
+	if p.unguarded && p.token == "" {
+		return nil, errors.New("static authorizer with unguarded requires a token")
 	}
 
 	return p, nil
@@ -44,8 +57,12 @@ func (p *Provider) Authenticate(ctx context.Context, r *http.Request) (context.C
 		return ctx, errors.New("invalid authorization header")
 	}
 
-	if token != p.token {
+	if subtle.ConstantTimeCompare([]byte(token), []byte(p.token)) != 1 {
 		return ctx, errors.New("invalid token")
+	}
+
+	if p.unguarded {
+		ctx = auth.WithUnguarded(ctx)
 	}
 
 	if user := strings.TrimSpace(r.Header.Get("X-Forwarded-User")); user != "" {

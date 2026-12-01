@@ -3,6 +3,7 @@ package scraper
 import (
 	"context"
 
+	"github.com/adrianliechti/wingman/pkg/auth"
 	"github.com/adrianliechti/wingman/pkg/guard"
 )
 
@@ -21,8 +22,10 @@ func WithGuard(g guard.Provider, next Provider) Provider {
 }
 
 func (p *guardedScraper) Scrape(ctx context.Context, url string, options *ScrapeOptions) (*Document, error) {
-	if err := guard.Check(ctx, p.guard, url); err != nil {
-		return nil, err
+	if !auth.Unguarded(ctx) {
+		if err := guard.Check(ctx, p.guard, url); err != nil {
+			return nil, err
+		}
 	}
 
 	return p.scraper.Scrape(ctx, url, options)

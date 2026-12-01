@@ -6,6 +6,7 @@ import (
 	"iter"
 	"testing"
 
+	"github.com/adrianliechti/wingman/pkg/auth"
 	"github.com/adrianliechti/wingman/pkg/guard"
 	"github.com/adrianliechti/wingman/pkg/researcher"
 	"github.com/adrianliechti/wingman/pkg/scraper"
@@ -146,6 +147,35 @@ func TestGuardForwardsAllowedRequests(t *testing.T) {
 
 	if !scrapeProvider.called || !searchProvider.called || !researchProvider.called {
 		t.Fatal("provider not called")
+	}
+}
+
+func TestGuardSkippedForExemptContext(t *testing.T) {
+	g := &stubGuard{flagged: true}
+	ctx := auth.WithUnguarded(context.Background())
+
+	scrapeProvider := &stubScraper{}
+	searchProvider := &stubSearcher{}
+	researchProvider := &stubResearcher{}
+
+	if _, err := scraper.WithGuard(g, scrapeProvider).Scrape(ctx, "https://example.com/blocked", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := searcher.WithGuard(g, searchProvider).Search(ctx, "blocked query", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := researcher.Collect(researcher.WithGuard(g, researchProvider).Research(ctx, "blocked instructions", nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	if !scrapeProvider.called || !searchProvider.called || !researchProvider.called {
+		t.Fatal("provider not called")
+	}
+
+	if len(g.requests) != 0 {
+		t.Fatalf("guard requests = %v, want none", g.requests)
 	}
 }
 

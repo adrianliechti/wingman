@@ -18,6 +18,8 @@ type authorizerConfig struct {
 
 	Issuer   string `yaml:"issuer"`
 	Audience string `yaml:"audience"`
+
+	Unguarded bool `yaml:"unguarded"`
 }
 
 func (c *Config) registerAuthorizer(f *configFile) error {
@@ -35,6 +37,10 @@ func (c *Config) registerAuthorizer(f *configFile) error {
 }
 
 func createAuthorizer(cfg authorizerConfig) (auth.Provider, error) {
+	if cfg.Unguarded && !strings.EqualFold(cfg.Type, "static") {
+		return nil, errors.New("unguarded is only supported for static authorizers")
+	}
+
 	switch strings.ToLower(cfg.Type) {
 	case "anonymous":
 		return anonymousAuthorizer(cfg)
@@ -62,7 +68,13 @@ func headerAuthorizer(cfg authorizerConfig) (auth.Provider, error) {
 }
 
 func staticAuthorizer(cfg authorizerConfig) (auth.Provider, error) {
-	return static.New(cfg.Token)
+	var options []static.Option
+
+	if cfg.Unguarded {
+		options = append(options, static.WithUnguarded())
+	}
+
+	return static.New(cfg.Token, options...)
 }
 
 func oidcAuthorizer(cfg authorizerConfig) (auth.Provider, error) {
