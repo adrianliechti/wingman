@@ -287,6 +287,7 @@ type InputItemType string
 
 const (
 	InputItemTypeMessage              InputItemType = "message"
+	InputItemTypeAgentMessage         InputItemType = "agent_message"
 	InputItemTypeAdditionalTools      InputItemType = "additional_tools"
 	InputItemTypeReasoning            InputItemType = "reasoning"
 	InputItemTypeCompaction           InputItemType = "compaction"
@@ -630,6 +631,30 @@ func (item *InputItem) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	case InputItemTypeMessage, "":
 		value.Type = InputItemTypeMessage
 		target = &value.InputMessage
+	case InputItemTypeAgentMessage:
+		var message struct {
+			Author    string         `json:"author"`
+			Recipient string         `json:"recipient"`
+			Content   []InputContent `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &message, dec.Options(), jsonutil.PreserveNumbers); err != nil {
+			return err
+		}
+		content := message.Content
+		if message.Author != "" || message.Recipient != "" {
+			content = append([]InputContent{{
+				Type: InputContentText,
+				Text: fmt.Sprintf("Agent message from %s to %s:", message.Author, message.Recipient),
+			}}, content...)
+		}
+		*item = InputItem{
+			Type: InputItemTypeMessage,
+			InputMessage: &InputMessage{
+				Role:    MessageRoleUser,
+				Content: content,
+			},
+		}
+		return nil
 	case InputItemTypeAdditionalTools:
 		target = &value.InputAdditionalTools
 	case InputItemTypeReasoning:
