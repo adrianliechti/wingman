@@ -156,11 +156,15 @@ func resolveIcon(hc *http.Client, icon mcp.Icon) (string, []byte, bool) {
 	}
 
 	resp, err := hc.Get(icon.Source)
-	if err != nil || resp.StatusCode != http.StatusOK {
+	if err != nil {
 		return "", nil, false
 	}
 
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, false
+	}
 
 	data, err := io.ReadAll(resp.Body)
 	if err != nil || len(data) == 0 {
