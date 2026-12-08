@@ -7,7 +7,9 @@ import (
 	"encoding/xml"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
@@ -335,6 +337,43 @@ func TestTranscribeResourceRequest(t *testing.T) {
 	}
 	if results != 1 {
 		t.Fatalf("results = %d", results)
+	}
+}
+
+func TestTranscribeDoesNotReplayUploadWhenResponseIsLost(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if _, err := io.Copy(io.Discard, req.Body); err != nil {
+			t.Error(err)
+			return
+		}
+		if requests.Add(1) == 2 {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		io.WriteString(w, `{"combinedPhrases":[{"text":"hello"}]}`)
+	}))
+	defer server.Close()
+
+	transcriber, err := NewTranscriber(server.URL, "azure-stt", WithClient(server.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := provider.File{Name: "hello.wav", Content: []byte("audio bytes")}
+	result, err := transcriber.transcribe(t.Context(), input, nil)
+	if err != nil || result.Text != "hello" {
+		t.Fatalf("warm-up: result = %v, error = %v", result, err)
+	}
+	if result, err := transcriber.transcribe(t.Context(), input, nil); err == nil {
+		t.Errorf("expected an error after the response was dropped, got result %v", result)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("upstream requests = %d, want 2", got)
 	}
 }
 
