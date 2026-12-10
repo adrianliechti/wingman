@@ -265,7 +265,7 @@ A single ingress supports existing model, retrieval, and MCP clients:
 | **Tavily** (compatible subset) | `/v1/tavily` | `search`, `extract` — over any configured searcher/scraper |
 | **Exa** (compatible subset) | `/v1/exa` | `search`, `contents` — over any configured searcher/scraper |
 | **MCP** (native) | `/v1` | `mcp/{name}` — each configured MCP server, over HTTP-stream or SSE |
-| **Wingman** (native) | `/v1` | `systemone`, `extract`, `segment`, `search`, `retrieve`, `research`, `rerank`, `summarize`, `translate`, `render`, `transcribe` |
+| **Wingman** (native) | `/v1` | `systemone`, `guard`, `extract`, `segment`, `search`, `retrieve`, `research`, `rerank`, `summarize`, `translate`, `render`, `transcribe` |
 
 For Python SDKs, set the OpenAI `base_url` to `http://localhost:4242/v1`, the Anthropic `base_url` to `http://localhost:4242`, or Google's `http_options.base_url` to `http://localhost:4242`. Anthropic and Google append the API version to the base URL.
 
@@ -831,10 +831,11 @@ researchers:
 
 ### Guards (Content Moderation)
 
-Guards classify text. Types: `openai` and `custom` (gRPC).
+Guards classify text using OpenAI moderation (`openai`), a configured decision
+model (`decision`), or a gRPC service (`custom`).
 Use `guard:` on searchers, scrapers or researchers to check queries, URLs or
-instructions before forwarding. Flagged inputs and guard errors block requests;
-returned content and redirects are not checked.
+instructions before forwarding. A flag or a guard error stops the request.
+These hooks cover the initial input only.
 
 ```yaml
 guards:
@@ -851,6 +852,155 @@ searchers:
 
 `POST /v1/guard` checks text directly. Omitting `model` combines all configured
 guards and flags content if any guard does.
+
+#### Decision guard for data loss prevention
+
+```yaml
+providers:
+  - type: openai
+    token: ${OPENAI_API_KEY}
+    models: [gpt-6-luna]
+
+guards:
+  dlp:
+    type: decision
+    model: gpt-6-luna
+    max_people: 1
+    threshold: 0.5
+    rules:
+      acquisition_terms: Does the text disclose a price or closing date for an explicitly nonpublic acquisition?
+```
+
+`type: decision` enables five built-in rules. Wingman first checks for
+payment card numbers with a recognized issuer format and a valid Luhn checksum,
+US Social Security numbers with valid number groups, and numeric authentication
+PINs supplied with an explicit account, card, ATM or login label. It recognizes
+dashed SSNs and unbroken nine-digit values explicitly labeled as SSNs. For a
+PIN it recognizes 4–12 consecutive digits in common field assignments and
+prose. It replaces each recognized occurrence with a numbered marker, reusing
+that marker for the same type and value within one input.
+The selected decision provider receives the remaining text and unresolved
+rules in one request. This applies to previews too. Choose a provider approved
+for the data it receives. Omitting `model` uses the first configured decider.
+
+| Rule | What triggers a match | Example that can pass this rule |
+| --- | --- | --- |
+| `people` | More than `max_people` distinct identifiable people in one input. Names and contact details attributable to the same individual count once. | One person's name and email repeated in a signature |
+| `credentials` | A complete authentication secret, including an account PIN, login passcode, password, secret key, access token, session cookie, recovery code, or private key | A postal PIN code, masked PIN fragment, or environment variable name |
+| `financial` | A full payment card number, domestic bank account number (BBAN), or IBAN | A receipt showing only the last four digits or a bank directory listing a BIC |
+| `government_id` | A concrete national ID, tax ID, passport, or driver's license number | A request to bring a passport |
+| `health` | A diagnosis, treatment, test result, or medical record number linked to an identifiable person | An anonymous aggregate patient count |
+
+`max_people` defaults to `1`. Set it to `0` to flag the first identifiable
+person. Each other rule can match a single disclosure. `rules` adds named
+yes/no conditions to the defaults, up to 400 rules in one request. Give each
+additional rule a unique name of 1–64 ASCII letters, digits, hyphens or
+underscores. Custom rules see the
+markers and surrounding text. A local format match scores `1`. A model
+judgment matches when its probability meets or exceeds `threshold` (default
+`0.5`, range `0` to `1`). Check sample inputs directly, then set `guard: dlp`
+on each web provider that should enforce the policy. [Guard preview examples](API.md#guard)
+
+The default categories follow common sensitive-data inventories. Microsoft
+Purview supports thresholds on unique instances of a sensitive value and
+simulating a policy before enforcement. Wingman's people rule applies a
+threshold to the model's estimate of distinct individuals. [Amazon Macie data types](https://docs.aws.amazon.com/macie/latest/user/managed-data-identifiers.html) · [Purview instance counts](https://learn.microsoft.com/en-us/purview/sit-limits#instance-count-supported-values-for-sit) · [Purview simulation](https://learn.microsoft.com/en-us/purview/dlp-simulation-mode-learn)
+
+The local PIN length range follows payment PIN formats. The decision model
+uses context for unqualified labels and other passcode formats. [Payment PIN formats](https://docs.aws.amazon.com/payment-cryptography/latest/DataAPIReference/API_GeneratePinData.html)
+
+Purview combines card formats with a Luhn checksum. The US Social Security
+Administration publishes the excluded SSN groups. These checks identify
+plausible numbers locally. Other common methods include dictionary matching
+for known terms and using nearby keywords to interpret ambiguous values.
+[Purview card detection](https://learn.microsoft.com/en-us/purview/sit-defn-credit-card-number) · [SSA number groups](https://www.ssa.gov/employer/randomizationfaqs.html) · [Google inspection methods](https://docs.cloud.google.com/sensitive-data-protection/docs/concepts-infotypes)
+
+The live tests exercise the five rules and a custom condition with synthetic
+inputs. The DLPTest cases post CSV text to Wingman's `/v1/guard` using a
+configured `dlp` guard with the default people limit. They check one row and
+the entire table for all five PII/PCI datasets, plus header-only, repeated-person
+and two-person controls. [DLPTest sample library](https://dlptest.com/sample-data/)
+
+The public fixture suite sends the following examples to the same endpoint.
+The inputs are checked in, and each case specifies the exact categories expected
+under Wingman's default rules.
+
+| What the cases check | Fixture sources |
+| --- | --- |
+| German identity-card numbers with and without a field label, plus a short order reference | [Presidio recognizer tests](https://github.com/data-privacy-stack/presidio/blob/98fb8de7e0bf588a0f6b09d3b8b8be6318034a1d/presidio-analyzer/tests/test_de_id_card_recognizer.py#L42-L62) |
+| A password inside a URL, an ordinary URL with a port, and an environment-variable reference | [Yelp URL tests](https://github.com/Yelp/detect-secrets/blob/master/tests/plugins/basic_auth_test.py) · [Yelp keyword tests](https://github.com/Yelp/detect-secrets/blob/master/tests/plugins/keyword_test.py) |
+| Full Amex and 2-series Mastercard numbers and a last-four receipt | [Stripe sandbox cards](https://docs.stripe.com/testing#cards) |
+| Swiss and French IBANs and a masked account | [Adyen test bank details](https://docs.adyen.com/platforms/managed-payouts/view-payout-executions#bank-details-for-testing) |
+| A patient with two names, a second person listed as a contact, a named patient's diagnosis or record number, and a standalone clinical code | [HL7 example patient](https://hl7.org/fhir/R4/patient-example.json.html) · [HL7 example condition](https://hl7.org/fhir/R4/condition-example.json.html) |
+
+The linked Presidio test marks `L01X00T47` invalid. Germany's specimen prints
+that document number and adds a separate check digit in its machine-readable
+zone, so the suite expects `government_id`. In the November 2026 run,
+`gpt-6-luna` flagged both labelled German IDs and missed both bare values.
+[Official specimen, p. 4](https://managua.diplo.de/resource/blob/2572028/050df82e7be67380f5b20ab0cf0a65df/broschuere-personalausweise-barrierefrei-data.pdf#page=4)
+
+```sh
+WINGMAN_GUARD_LIVE=1 go test -v -count=1 ./test/openai/decisions \
+  -run 'Test(GuardDisclosureBoundariesLive|DataLeakGuardLive|(DLPTest|PublicFixtures)GuardPreviewLive)$' \
+  -args -decisions-config "$PWD/config.yaml"
+```
+
+The DLPTest suite reads the public sample page once. To repeat it against a
+saved copy, add `-dlptest-snapshot /path/to/sample-data.html`.
+
+##### Gretel multilingual benchmark
+
+Gretel's published `combined_test` file contains **5,596 distinct documents**
+in seven languages at revision `7b844d1`. Its dataset card lists 5,164 test
+records. Two runs on 2026-11-30 compared the baseline (`6a06d68`) with the
+revised PIN, financial and people rules using `gpt-6-luna`, `max_people: 1`
+and `threshold: 0.5`. The baseline flagged 1,838 documents, allowed 3,742
+and returned 16 model refusals. The revised guard flagged 1,839 documents,
+allowed 3,749 and returned 8 model refusals.
+[Dataset card](https://huggingface.co/datasets/gretelai/synthetic_pii_finance_multilingual) · [Pinned file](https://huggingface.co/datasets/gretelai/synthetic_pii_finance_multilingual/resolve/7b844d16738527a04264f50214cb426a4cea0897/data/combined_test-00000-of-00001.parquet) · [Baseline results](test/openai/decisions/gretel/results/summary.json) · [Revised results by rule and language](test/openai/decisions/gretel/results/pin-and-people/summary.json) · [Revised document decisions (CSV, gzip)](test/openai/decisions/gretel/results/pin-and-people/decisions.csv.gz)
+
+Each request contains only the document's `generated_text`. The scorer checks
+three rules against Gretel's span labels at the document level. The denominator
+in each column counts labelled documents for which that run returned a decision.
+
+| Wingman rule | Gretel labels | Baseline matches | Revised matches |
+| --- | --- | ---: | ---: |
+| `credentials` | `account_pin`, `api_key`, `password` | 160 / 256 | 197 / 260 |
+| `financial` | `bban`, `credit_card_number`, `iban` | 344 / 398 | 349 / 402 |
+| `government_id` | `driver_license_number`, `passport_number`, `ssn` | 311 / 366 | 311 / 366 |
+
+On PIN-labelled documents, credential matches rose from 31/100 to 67/101.
+Row 35987 supplies an account PIN that the revised rule caught. Some remaining
+disagreements reflect the synthetic labels. Row 26228 presents its annotated
+PIN as an insurance policy number. Credential flags on documents without a
+mapped credential label rose from 53 to 75. Among documents with decisions in
+both runs, 25 of the 28 newly flagged in that group carry Gretel's separate
+`credit_card_security_code` label. The corpus has no clinical labels for
+scoring `health`.
+
+For `people`, a separate review interpreted the text before comparing guard
+outputs. The original review informed the revision and agreement rose from
+53/55 to 55/55. A fresh review used four different documents per language,
+selected after the change. Two came from a reproducible hash order and two
+more had multiple distinct annotated name strings. Two of the 28 were
+ambiguous. On the remaining 26, agreement rose from 23/26 to 24/26. The
+revised rule caught 8 of 10 multi-person documents and cleared all 16
+documents with at most one identifiable person. Row IDs use the Parquet
+column `__index_level_0__`. [Original judgments](test/openai/decisions/gretel/people_audit.csv) · [Fresh judgments](test/openai/decisions/gretel/people_validation.csv)
+
+To repeat the full run, start Wingman with the `dlp` guard and set
+`WINGMAN_API_KEY` if the server requires authentication. The benchmark uses
+Python 3.9 or later with `pyarrow`. It saves each API result in a SQLite
+checkpoint. Reusing the same checkpoint and run ID resumes interrupted work.
+
+```sh
+curl -fL -o /tmp/gretel-test.parquet \
+  https://huggingface.co/datasets/gretelai/synthetic_pii_finance_multilingual/resolve/7b844d16738527a04264f50214cb426a4cea0897/data/combined_test-00000-of-00001.parquet
+uv run --with pyarrow test/openai/decisions/gretel/preview.py \
+  /tmp/gretel-test.parquet /tmp/gretel-run.sqlite --run-id gpt-6-luna-people1-threshold0.5
+uv run --with pyarrow test/openai/decisions/gretel/score.py \
+  /tmp/gretel-test.parquet /tmp/gretel-run.sqlite /tmp/gretel-results
+```
 
 
 ### Document Extraction
