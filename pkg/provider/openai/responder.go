@@ -9,6 +9,7 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"mime"
 	"slices"
 	"strings"
 
@@ -972,12 +973,10 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 				}
 
 				if c.File != nil {
-					url := "data:" + c.File.ContentType + ";base64," + base64.StdEncoding.EncodeToString(c.File.Content)
-
 					switch {
 					case isImage(c.File.ContentType):
 						part := &responses.ResponseInputImageParam{
-							ImageURL: openai.String(url),
+							ImageURL: openai.String(dataURL(c.File.ContentType, c.File.Content)),
 							Detail:   responses.ResponseInputImageDetail(c.File.ImageDetail),
 						}
 						if c.CacheControl != nil && supportsCacheBreakpoints(r.model) {
@@ -986,11 +985,11 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 						message.Content = append(message.Content, responses.ResponseInputContentUnionParam{OfInputImage: part})
 
 					case isGPT63Astra(r.model) && strings.HasPrefix(c.File.ContentType, "audio/"):
-						part, err := responseAudioParam(c.File, url)
+						part, err := responseAudioParam(c.File, c.CacheControl)
 						if err != nil {
 							return responses.ResponseNewParamsInputUnion{}, err
 						}
-						message.Content = append(message.Content, part)
+						message.Content = append(message.Content, responses.ResponseInputContentUnionParam{OfInputAudio: part})
 
 					default:
 						// Forward as a generic input_file — OpenAI Responses' wire
@@ -1004,7 +1003,7 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 						message.Content = append(message.Content, responses.ResponseInputContentUnionParam{
 							OfInputFile: &responses.ResponseInputFileParam{
 								Filename: openai.String(name),
-								FileData: openai.String(url),
+								FileData: openai.String(dataURL(c.File.ContentType, c.File.Content)),
 							},
 						})
 					}
@@ -1369,20 +1368,30 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 	}, nil
 }
 
-func responseAudioParam(file *provider.File, url string) (responses.ResponseInputContentUnionParam, error) {
-	// The installed SDK's message content union predates Responses audio URLs.
-	part := map[string]any{"type": "input_audio", "audio_url": url}
-	if file.ContentType == "audio/pcm" {
-		if file.AudioSampleRate < 8000 || file.AudioSampleRate > 48000 {
-			return responses.ResponseInputContentUnionParam{}, fmt.Errorf("PCM audio needs an audio sample rate from 8000 to 48000 Hz")
-		}
-		part["format"] = map[string]any{"type": "audio/pcm", "sample_rate": file.AudioSampleRate}
-	}
-	data, err := json.Marshal(part)
+func dataURL(mediaType string, content []byte) string {
+	return "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(content)
+}
+
+func responseAudioParam(file *provider.File, cache *provider.CacheControl) (*responses.ResponseReturnedInputAudioParam, error) {
+	mediaType, params, err := mime.ParseMediaType(file.ContentType)
 	if err != nil {
-		return responses.ResponseInputContentUnionParam{}, err
+		return nil, err
 	}
-	return param.Override[responses.ResponseInputContentUnionParam](jsontext.Value(data)), nil
+	part := &responses.ResponseReturnedInputAudioParam{
+		AudioURL: openai.String(dataURL(mediaType, file.Content)),
+	}
+	if mediaType == "audio/pcm" {
+		rate, err := provider.PCMRate(params)
+		if err != nil {
+			return nil, err
+		}
+		part.Format = responses.ResponseReturnedInputAudioFormatParam{Type: mediaType, SampleRate: openai.Int(int64(rate))}
+	}
+	if cache != nil {
+		part.PromptCacheBreakpoint = responses.NewResponseReturnedInputAudioPromptCacheBreakpointParam()
+		part.PromptCacheBreakpoint.Ttl = cacheTTL(cache.Retention)
+	}
+	return part, nil
 }
 
 func responseFunctionCallParam(call provider.ToolCall, name, arguments string) *responses.ResponseFunctionToolCallParam {
@@ -1452,7 +1461,7 @@ func toolResultOutputUnion(r *provider.ToolResult) responses.ResponseInputItemFu
 		}
 
 		if p.File != nil {
-			url := "data:" + p.File.ContentType + ";base64," + base64.StdEncoding.EncodeToString(p.File.Content)
+			url := dataURL(p.File.ContentType, p.File.Content)
 
 			switch {
 			case isImage(p.File.ContentType):
@@ -1509,7 +1518,7 @@ func customToolResultOutputUnion(r *provider.ToolResult) responses.ResponseCusto
 		}
 
 		if p.File != nil {
-			url := "data:" + p.File.ContentType + ";base64," + base64.StdEncoding.EncodeToString(p.File.Content)
+			url := dataURL(p.File.ContentType, p.File.Content)
 
 			switch {
 			case isImage(p.File.ContentType):
@@ -1820,7 +1829,7 @@ func computerCallOutputParam(r *provider.ToolResult) *responses.ResponseInputIte
 
 	for _, p := range r.Parts {
 		if p.File != nil {
-			url := "data:" + p.File.ContentType + ";base64," + base64.StdEncoding.EncodeToString(p.File.Content)
+			url := dataURL(p.File.ContentType, p.File.Content)
 			output.Output.ImageURL = openai.String(url)
 			break
 		}

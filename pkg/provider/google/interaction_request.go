@@ -324,17 +324,29 @@ var documentTypes = map[string]bool{
 }
 
 func fileContent(file *provider.File) (interactions.Content, error) {
-	mediaType, _, err := mime.ParseMediaType(file.ContentType)
+	mediaType, params, err := mime.ParseMediaType(file.ContentType)
 	if err != nil {
 		return interactions.Content{}, fmt.Errorf("gemini: invalid file content type %q", file.ContentType)
 	}
-	data := new(base64.StdEncoding.EncodeToString(file.Content))
-	var uri *string
+	var data, uri *string
 	// Generated URI-only media is kept in File.Content by the shared provider
 	// convention. Replay the reference rather than base64-encoding the URL.
 	reference := string(file.Content)
 	if strings.HasPrefix(reference, "https://") || strings.HasPrefix(reference, "http://") || strings.HasPrefix(reference, "gs://") {
-		uri, data = &reference, nil
+		uri = &reference
+	} else {
+		content := file.Content
+		// Interactions has no sample rate field. A WAV header preserves
+		// the rate without changing the PCM samples.
+		if mediaType == "audio/pcm" {
+			rate, err := provider.PCMRate(params)
+			if err != nil {
+				return interactions.Content{}, err
+			}
+			content = encodeWAV(content, audioFormat{sampleRate: rate, channels: 1, bitsPerSample: 16})
+			mediaType = "audio/wav"
+		}
+		data = new(base64.StdEncoding.EncodeToString(content))
 	}
 	switch {
 	case strings.HasPrefix(mediaType, "image/"):

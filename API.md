@@ -70,6 +70,10 @@ Wingman returns `store: false`. When the backend supplies encrypted reasoning, p
 
 Image content parts accept `detail`: `auto`, `low`, `high`, or `original`. Responses preserves this preference for user images and images in function or custom tool outputs when forwarding to an OpenAI Responses backend. Omission keeps the backend default.
 
+For GPT-6.3 Astra and [Gemini models that accept audio](https://ai.google.dev/gemini-api/docs/audio), send an `input_audio` part in a user message. Set `audio_url` to a base64 data URL. WAV and MP3 need no other fields. For raw mono, signed 16-bit little-endian PCM, set `format.type` to `audio/pcm` and `format.sample_rate` to 8000–48000 Hz. Wingman passes PCM through to Astra and adds a WAV header for Gemini, preserving the samples and rate.
+
+With an [OpenAI backend that supports async tools](https://developers.openai.com/api/docs/guides/async-tool-calling), set `async: true` on a function or custom tool. Your application runs the tool and returns the output later with the original `call_id`. Wingman preserves the flag on calls and replay. [Anthropic async tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools) require a separate protocol for reporting progress and waiting. Wingman does not translate between the two protocols.
+
 Prompt caching is on by default on every backend that supports it: the stable prefix is cached automatically, as on OpenAI, and cached tokens are reported in `usage.input_tokens_details.cached_tokens`. A `prompt_cache_breakpoint` on an input content part marks the end of a reusable prefix: GPT-5.6 and later take it natively, Claude backends receive it as a cache breakpoint, and other backends keep caching implicitly.
 
 Processing tier preferences use `Tier` internally and `service_tier` on the OpenAI-compatible wire. `auto`, omission, and unknown values keep the backend's default and share the empty internal value. `default` explicitly requests standard processing. Known values map as follows; unsupported preferences are omitted:
@@ -566,7 +570,7 @@ references distinguish several kinds of options:
 | Additional behavior or output | Exa deep search, answers/summaries, images, streaming, structured output, freshness/snapshots, subpages, strict language or moderation controls | Ignored; the response contains only Wingman's supported retrieval fields. |
 | Optional metadata or future fields | User attribution, usage, favicons, newly introduced parameters | Ignored. |
 
-Checked against Exa 3.0 on 2026-10-20 and the official Exa SDKs 2.26.0.
+Checked against Exa 3.0 on 2026-10-20. The SDK probes use version 2.30.0 of both official Exa clients.
 The portable endpoint retains its 20-result and 300/150-hostname limits;
 the Exa provider itself supports 100 results and 1200 included/excluded domains.
 Exa's domain paths, location objects, `objective`, synthesized
@@ -632,7 +636,7 @@ searcher-plus-scraper fallback. An unavailable page
 must retain its retrieval failure rather than silently substituting a snippet
 for full text or initiating an unrequested fresh crawl.
 
-Exa SDK 2.26.0 defaults `search()` to requesting text, even though its HTTP
+Exa SDK 2.30.0 defaults `search()` to requesting text, even though its HTTP
 content controls are optional. The official SDK probes explicitly request
 both text and dynamic highlights through each backend.
 Absent or empty search `contents` does not request text in Wingman. The

@@ -225,6 +225,8 @@ func TestConvertMessages_RejectsInvalidContent(t *testing.T) {
 		{{Role: provider.MessageRoleAssistant, Content: []provider.Content{provider.ToolCallContent(provider.ToolCall{ID: "c1", Name: "lookup", Arguments: `[1]`})}}},
 		{{Role: provider.MessageRoleAssistant, Content: []provider.Content{provider.ToolCallContent(provider.ToolCall{ID: "c1", Name: "lookup", Arguments: `{} {}`})}}},
 		{{Role: provider.MessageRoleUser, Content: []provider.Content{provider.FileContent(&provider.File{ContentType: "application/octet-stream", Content: []byte("binary")})}}},
+		{{Role: provider.MessageRoleUser, Content: []provider.Content{provider.FileContent(&provider.File{ContentType: "audio/pcm", Content: []byte{0, 1}})}}},
+		{{Role: provider.MessageRoleUser, Content: []provider.Content{provider.FileContent(&provider.File{ContentType: "audio/pcm;rate=16000;channels=2", Content: []byte{0, 1, 2, 3}})}}},
 		{{Role: provider.MessageRoleUser, Content: []provider.Content{provider.ToolResultContent(provider.ToolResult{ID: "c1", Parts: []provider.Part{{File: &provider.File{ContentType: "application/zip", Content: []byte("archive")}}}})}}},
 	} {
 		if _, err := convertMessages(messages); err == nil {

@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@tavily/core": "0.7.14",
-    "exa-js": "2.26.0"
+    "@tavily/core": "1.1.0",
+    "exa-js": "2.30.0"
   }
 }

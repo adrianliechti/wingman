@@ -1,5 +1,10 @@
 package provider
 
+import (
+	"errors"
+	"strconv"
+)
+
 type Model struct {
 	ID string
 }
@@ -8,11 +13,21 @@ type File struct {
 	Name string
 
 	Content     []byte
-	ContentType string
-	// AudioSampleRate describes raw PCM audio. Container formats carry their own rate.
-	AudioSampleRate int
+	ContentType string // Raw mono PCM16 carries its rate here, e.g. audio/pcm;rate=16000.
 	// ImageDetail selects the image resolution profile when supported.
 	ImageDetail ImageDetail
+}
+
+// PCMRate reads the MIME parameters of a raw mono PCM16 input.
+func PCMRate(params map[string]string) (int, error) {
+	if channels := params["channels"]; channels != "" && channels != "1" {
+		return 0, errors.New("PCM audio must be mono")
+	}
+	rate, err := strconv.Atoi(params["rate"])
+	if err != nil || rate < 8000 || rate > 48000 {
+		return 0, errors.New("PCM audio requires a sample rate from 8000 to 48000 Hz")
+	}
+	return rate, nil
 }
 
 // ImageDetail selects how much visual detail a provider uses for an image.

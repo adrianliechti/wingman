@@ -1146,41 +1146,28 @@ func toInputContent(items []InputContent) ([]provider.Content, error) {
 				return nil, err
 			}
 		}
+		var part provider.Content
+		var err error
 		switch c.Type {
 		case InputContentText, OutputContentText:
-			part := provider.TextContent(c.Text)
-			part.CacheControl = inputCacheControl(c.PromptCacheBreakpoint)
-			result = append(result, part)
-
+			part = provider.TextContent(c.Text)
 		case InputContentRefusal:
 			result = append(result, provider.RefusalContent(c.Refusal))
-
+			continue
 		case InputContentImage:
-			file, err := imageFromInputContent(c)
-			if err != nil {
-				return nil, err
-			}
-
-			part := provider.FileContent(file)
-			part.CacheControl = inputCacheControl(c.PromptCacheBreakpoint)
-			result = append(result, part)
-
+			part.File, err = imageFromInputContent(c)
 		case InputContentAudio:
-			file, err := audioFromInputContent(c)
-			if err != nil {
-				return nil, err
-			}
-			result = append(result, provider.FileContent(file))
-
+			part.File, err = audioFromInputContent(c)
 		case InputContentFile:
-			file, err := fileFromInputContent(c)
-			if err != nil {
-				return nil, err
-			}
-			part := provider.FileContent(file)
-			part.CacheControl = inputCacheControl(c.PromptCacheBreakpoint)
-			result = append(result, part)
+			part.File, err = fileFromInputContent(c)
+		default:
+			continue
 		}
+		if err != nil {
+			return nil, err
+		}
+		part.CacheControl = inputCacheControl(c.PromptCacheBreakpoint)
+		result = append(result, part)
 	}
 
 	return result, nil
@@ -1194,12 +1181,12 @@ func audioFromInputContent(c InputContent) (*provider.File, error) {
 	if err != nil {
 		return nil, &shared.Error{Param: "audio_url", Message: err.Error()}
 	}
-	if file.ContentType == "audio/pcm" {
+	if strings.EqualFold(file.ContentType, "audio/pcm") {
 		format := c.AudioFormat
 		if format == nil || format.Type != "audio/pcm" || format.SampleRate < 8000 || format.SampleRate > 48000 {
 			return nil, &shared.Error{Param: "format", Message: "PCM audio requires format.type audio/pcm and format.sample_rate from 8000 to 48000 Hz"}
 		}
-		file.AudioSampleRate = format.SampleRate
+		file.ContentType = fmt.Sprintf("audio/pcm;rate=%d", format.SampleRate)
 	}
 	return file, nil
 }
