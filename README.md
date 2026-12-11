@@ -884,13 +884,22 @@ extractors:
 
 #### Docling Extractor
 
-[Docling Serve](https://github.com/docling-project/docling-serve). When API-key authentication is enabled, `token` supplies `X-Api-Key` for conversion, polling, and results.
+Wingman uses the Docling Serve v1 async file API and requests Markdown in the response body. The format list follows Docling Serve 1.42.0, which ships Docling 2.158.0. It includes Office and OpenDocument files, EPUB, email, calendars, audio, and video. Conversion depends on the backends enabled on your server. JSON input must be a Docling document. [Docling Serve 1.42.0 release](https://github.com/docling-project/docling-serve/releases/tag/v1.42.0)
+
+Set `url` to the service base URL. If authentication is enabled, `token` supplies the `X-Api-Key` header on uploads, status checks, and result downloads.
 
 ```yaml
 extractors:
   docling:
     type: docling
-    url: http://localhost:5000
+    url: http://localhost:5001
+    token: ${DOCLING_SERVE_API_KEY} # optional
+```
+
+To check a running release, run the live conversion test. It uses `DOCLING_SERVE_API_KEY` when set.
+
+```sh
+DOCLING_TEST_URL=http://localhost:5001 go test -count=1 -run TestDoclingServeLive ./pkg/extractor/docling
 ```
 
 
