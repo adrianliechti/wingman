@@ -18,7 +18,8 @@ import (
 )
 
 type routerConfig struct {
-	Type string `yaml:"type"`
+	Type       string          `yaml:"type"`
+	Visibility modelVisibility `yaml:"visibility"`
 
 	Models   []string `yaml:"models"`
 	Fallback string   `yaml:"fallback"`
@@ -60,7 +61,10 @@ func (cfg *Config) registerRouters(f *configFile) error {
 	ids := configIDs(&f.Routers)
 	waiting := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if _, ok := configs[id]; ok {
+		if config, ok := configs[id]; ok {
+			if err := cfg.registerModelVisibility(id, config.Visibility); err != nil {
+				return err
+			}
 			waiting[id] = true
 		}
 	}

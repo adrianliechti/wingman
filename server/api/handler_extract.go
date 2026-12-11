@@ -134,7 +134,7 @@ func (h *Handler) handleExtract(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if err := h.Policy.Verify(r.Context(), policy.ResourceModel, "", policy.ActionAccess); err != nil {
+		if err := h.VerifyCompleterAccess(r.Context(), ""); err != nil {
 			writeError(w, http.StatusNotFound, err)
 			return
 		}

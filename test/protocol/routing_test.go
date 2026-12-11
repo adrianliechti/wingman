@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -91,17 +93,19 @@ func TestAuthenticationOnPublicRoutes(t *testing.T) {
 	equal(t, "authenticated status", resp.StatusCode, 200)
 }
 
-type modelPolicy struct{}
+type modelPolicy struct {
+	deniedID string
+}
 
-func (modelPolicy) Verify(_ context.Context, _ policy.Resource, id string, _ policy.Action) error {
-	if id == "hidden" {
+func (p modelPolicy) Verify(_ context.Context, _ policy.Resource, id string, _ policy.Action) error {
+	if id == p.deniedID {
 		return policy.ErrAccessDenied
 	}
 	return nil
 }
 
 func TestModelsRespectPolicy(t *testing.T) {
-	cfg := &config.Config{Policy: modelPolicy{}}
+	cfg := &config.Config{Policy: modelPolicy{deniedID: "hidden"}}
 	cfg.RegisterModel("visible")
 	cfg.RegisterModel("hidden")
 	local := configuredGateway(t, cfg)
@@ -122,6 +126,185 @@ func TestModelsRespectPolicy(t *testing.T) {
 			requireStatus(t, status, 404, raw)
 		}
 	}
+}
+
+func TestHiddenModelsStayCallable(t *testing.T) {
+	upstream := httptest.NewServer(textUpstream(t, "stop"))
+	t.Cleanup(upstream.Close)
+	t.Setenv("WINGMAN_TEST_UPSTREAM_URL", upstream.URL)
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`
+providers:
+  - type: openai-compatible
+    url: ${WINGMAN_TEST_UPSTREAM_URL}
+    token: synthetic
+    models:
+      chat-backend:
+        id: gpt-4o
+        visibility: hidden
+      gpt-4o-mini:
+routers:
+  chat:
+    type: roundrobin
+    models: [chat-backend]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := configuredGateway(t, cfg)
+
+	status, _, raw := request(t, local, http.MethodGet, "/v1/models", "", nil)
+	requireStatus(t, status, 200, raw)
+	models, ok := object(t, raw)["data"].([]any)
+	if !ok || len(models) != 2 {
+		t.Fatalf("unexpected model listing: %s", raw)
+	}
+	equal(t, "first listed model", at(models[0], "id"), "chat")
+	equal(t, "second listed model", at(models[1], "id"), "gpt-4o-mini")
+
+	status, _, raw = request(t, local, http.MethodGet, "/v1/models/chat-backend", "", nil)
+	requireStatus(t, status, 200, raw)
+	equal(t, "model id", object(t, raw)["id"], "chat-backend")
+
+	for _, id := range []string{"chat-backend", "chat"} {
+		status, _, raw := post(t, local, "/v1/chat/completions", map[string]any{
+			"model": id,
+			"messages": []map[string]string{
+				{"role": "user", "content": "hello"},
+			},
+		})
+		requireStatus(t, status, 200, raw)
+		equal(t, id+" completion", at(object(t, raw), "choices", 0, "message", "content"), answer)
+	}
+}
+
+func TestInternalModelAccess(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		if err := json.UnmarshalRead(r.Body, &req); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid upstream request", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeChunk(w, map[string]any{"role": "assistant", "content": req.Model}, nil, nil)
+		writeChunk(w, map[string]any{}, "stop", nil)
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+	t.Setenv("WINGMAN_TEST_UPSTREAM_URL", upstream.URL)
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`
+providers:
+  - type: openai-compatible
+    url: ${WINGMAN_TEST_UPSTREAM_URL}
+    token: synthetic
+    models:
+      internal-chat:
+        id: gpt-4o
+        type: [completer, embedder, realtime]
+        visibility: internal
+      gpt-4.1-nano:
+      gpt-4o-mini:
+        visibility: public
+        default: true
+routers:
+  internal-pool:
+    type: roundrobin
+    models: [internal-chat]
+    visibility: internal
+  team-chat:
+    type: roundrobin
+    models: [internal-pool]
+agents:
+  internal-assistant:
+    type: assistant
+    model: internal-chat
+    visibility: internal
+  assistant:
+    type: assistant
+    model: internal-assistant
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := configuredGateway(t, cfg)
+
+	status, _, raw := request(t, local, http.MethodGet, "/v1/models", "", nil)
+	requireStatus(t, status, http.StatusOK, raw)
+	models, ok := object(t, raw)["data"].([]any)
+	if !ok || len(models) != 4 {
+		t.Fatalf("unexpected model listing: %s", raw)
+	}
+	for i, id := range []string{"assistant", "gpt-4.1-nano", "gpt-4o-mini", "team-chat"} {
+		equal(t, "listed model", at(models[i], "id"), id)
+	}
+
+	for _, id := range []string{"internal-chat", "internal-pool", "internal-assistant"} {
+		status, _, raw := request(t, local, http.MethodGet, "/v1/models/"+id, "", nil)
+		requireStatus(t, status, http.StatusNotFound, raw)
+
+		p := protocols(false)[0]
+		p.body["model"] = id
+		status, _, raw = post(t, local, p.path, p.body)
+		requireStatus(t, status, http.StatusNotFound, raw)
+	}
+
+	status, _, raw = request(t, local, http.MethodGet, "/v1/realtime?model=internal-chat", "", nil)
+	requireStatus(t, status, http.StatusNotFound, raw)
+
+	for _, p := range protocols(false)[1:] {
+		p.body["model"] = "internal-chat"
+		path := strings.ReplaceAll(p.path, "contract-model", "internal-chat")
+		status, _, raw := post(t, local, path, p.body)
+		requireStatus(t, status, http.StatusNotFound, raw)
+	}
+
+	status, _, raw = post(t, local, "/v1/embeddings", map[string]any{"model": "internal-chat", "input": "hello"})
+	requireStatus(t, status, http.StatusNotFound, raw)
+	status, _, raw = post(t, local, "/v1/rerank", map[string]any{"model": "internal-chat", "query": "hello", "texts": []string{"hello"}})
+	requireStatus(t, status, http.StatusNotFound, raw)
+
+	for _, tc := range []struct{ model, backend string }{
+		{"", "gpt-4o-mini"},
+		{"assistant", "gpt-4o"},
+		{"gpt-4.1-nano", "gpt-4.1-nano"},
+		{"team-chat", "gpt-4o"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			p := protocols(false)[0]
+			if tc.model == "" {
+				delete(p.body, "model")
+			} else {
+				p.body["model"] = tc.model
+			}
+			status, _, raw := post(t, local, p.path, p.body)
+			requireStatus(t, status, http.StatusOK, raw)
+			equal(t, "selected backend", at(object(t, raw), "choices", 0, "message", "content"), tc.backend)
+		})
+	}
+
+	restricted := *cfg
+	restricted.Policy = modelPolicy{deniedID: "gpt-4o-mini"}
+	restrictedGateway := configuredGateway(t, &restricted)
+	for _, p := range protocols(false)[:2] {
+		delete(p.body, "model")
+		status, _, raw := post(t, restrictedGateway, p.path, p.body)
+		requireStatus(t, status, http.StatusNotFound, raw)
+	}
+	status, _, raw = post(t, restrictedGateway, "/v1/responses/input_tokens", map[string]any{"input": "hello"})
+	requireStatus(t, status, http.StatusNotFound, raw)
 }
 
 func TestTokenCountRoutesStayLocal(t *testing.T) {

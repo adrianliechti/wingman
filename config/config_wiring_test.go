@@ -69,8 +69,10 @@ translators: *llm_providers
 agents:
   assistant:
     type: assistant
+    model: test-model
   react:
     type: react
+    model: test-model
 `)
 	if err != nil {
 		t.Fatal(err)
@@ -91,12 +93,54 @@ agents:
 	}
 }
 
+func TestWorkflowsRequireExplicitReferencesToInternalModels(t *testing.T) {
+	const providers = `
+providers:
+  - type: openai-compatible
+    models:
+      internal-model:
+        id: gpt-6-luna
+        type: [completer, decider]
+        visibility: internal
+`
+	for _, tc := range []struct{ name, config, field, want string }{
+		{"extractor", `
+extractors:
+  notes:
+    type: llm
+    model: internal-model
+`, "model", "completer not found"},
+		{"router", `
+routers:
+  chat:
+    type: auto
+    decider: internal-model
+    routes:
+      - model: internal-model
+        when: Summaries
+`, "decider", "no decision model configured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseTestConfig(t, providers+tc.config); err != nil {
+				t.Fatal(err)
+			}
+			omitted := strings.Replace(tc.config, "    "+tc.field+": internal-model\n", "", 1)
+			_, err := parseTestConfig(t, providers+omitted)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestConfigRejectsMissingProviderReferences(t *testing.T) {
 	for _, tt := range []struct{ name, config, want string }{
 		{"extractor model", "extractors:\n  test: {type: llm, model: missing}\n", "completer not found: missing"},
 		{"translator model", "translators:\n  test: {type: llm, model: missing}\n", "completer not found: missing"},
 		{"summarizer model", "summarizers:\n  test: {type: llm, model: missing}\n", "completer not found: missing"},
 		{"agent model", "agents:\n  test: {type: react, model: missing}\n", "completer not found: missing"},
+		{"agent model omitted", "agents:\n  test: {type: assistant}\n", `agent "test": model is required`},
+		{"agent model empty", "agents:\n  test: {type: react, model: ''}\n", `agent "test": model is required`},
 		{"researcher model", "researchers:\n  test: {type: agent, model: missing}\n", "completer not found: missing"},
 		{"researcher scraper", "searchers:\n  search: {type: duckduckgo}\nresearchers:\n  test: {type: agent, scraper: missing}\n", "scraper not found: missing"},
 		{"researcher searcher", "researchers:\n  test: {type: agent, searcher: missing}\n", "searcher not found: missing"},

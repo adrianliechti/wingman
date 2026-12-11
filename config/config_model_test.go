@@ -35,6 +35,47 @@ providers:
 	}
 }
 
+func TestModelVisibilityValidation(t *testing.T) {
+	for _, tc := range []struct{ config, want string }{
+		{`
+providers:
+  - type: openai-compatible
+    models:
+      gpt-4o:
+        visibility: private
+`, `model "gpt-4o": invalid visibility "private"`},
+		{`
+providers:
+  - type: openai-compatible
+    models: [gpt-4o]
+routers:
+  gpt-4o:
+    type: roundrobin
+    models: [gpt-4o]
+    visibility: internal
+`, `model "gpt-4o" has conflicting visibility "public" and "internal"`},
+	} {
+		_, err := parseTestConfig(t, tc.config)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("got %v, want error containing %q", err, tc.want)
+		}
+	}
+}
+
+func TestDefaultCompleterValidation(t *testing.T) {
+	const provider = "providers:\n  - type: openai-compatible\n    models: "
+	for _, tc := range []struct{ models, want string }{
+		{"{gpt-4o: {default: true}, gpt-4o-mini: {default: true}}", "both set default: true"},
+		{"{gpt-4o: {default: true, visibility: internal}}", "default requires public or hidden visibility"},
+		{"{text-embedding-3-small: {default: true}}", "default requires a completion model"},
+	} {
+		_, err := parseTestConfig(t, provider+tc.models)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("models %s: got %v, want error containing %q", tc.models, err, tc.want)
+		}
+	}
+}
+
 func TestDetectDecisionModels(t *testing.T) {
 	for _, tt := range []struct {
 		id   string

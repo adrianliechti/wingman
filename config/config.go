@@ -30,10 +30,11 @@ type Config struct {
 	Authorizers []auth.Provider
 	Budget      budget.Provider
 
-	models map[string]provider.Model
+	models          map[string]provider.Model
+	modelVisibility map[string]modelVisibility
 
-	completer   map[string]provider.Completer
-	decider     map[string]registeredDecider
+	completer   modelRegistry[provider.Completer]
+	decider     modelRegistry[provider.Decider]
 	embedder    map[string]provider.Embedder
 	renderer    map[string]provider.Renderer
 	reranker    map[string]provider.Reranker
@@ -82,7 +83,8 @@ func Parse(path string) (*Config, error) {
 	}
 
 	c := &Config{
-		Address: ":8080",
+		Address:         ":8080",
+		modelVisibility: make(map[string]modelVisibility),
 	}
 
 	if err := c.registerAuthorizer(file); err != nil {

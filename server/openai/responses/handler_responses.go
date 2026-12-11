@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
-	"github.com/adrianliechti/wingman/pkg/policy"
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/server/openai/shared"
 
@@ -42,7 +41,7 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.Policy.Verify(r.Context(), policy.ResourceModel, req.Model, policy.ActionAccess); err != nil {
+	if err := h.VerifyCompleterAccess(r.Context(), req.Model); err != nil {
 		writeError(w, http.StatusNotFound, shared.ModelNotFound(req.Model))
 		return
 	}

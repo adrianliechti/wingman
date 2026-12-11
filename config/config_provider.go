@@ -2,6 +2,8 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/budget"
@@ -15,6 +17,7 @@ import (
 
 func (cfg *Config) registerProviders(f *configFile) error {
 	var firstReranker provider.Reranker
+	var explicitDefault string
 
 	for _, p := range f.Providers {
 		models := map[string]modelConfig{}
@@ -53,6 +56,10 @@ func (cfg *Config) registerProviders(f *configFile) error {
 				continue
 			}
 
+			if err := cfg.registerModelVisibility(id, m.Visibility); err != nil {
+				return err
+			}
+
 			if m.ID == "" {
 				m.ID = id
 			}
@@ -73,6 +80,18 @@ func (cfg *Config) registerProviders(f *configFile) error {
 
 			if len(types) == 0 {
 				return errors.New("invalid model type: " + id)
+			}
+
+			if m.Default {
+				switch {
+				case !slices.Contains(types, ModelTypeCompleter):
+					return fmt.Errorf("model %q: default requires a completion model", id)
+				case cfg.isInternalModel(id):
+					return fmt.Errorf("model %q: default requires public or hidden visibility", id)
+				case explicitDefault != "" && explicitDefault != id:
+					return fmt.Errorf("models %q and %q both set default: true", explicitDefault, id)
+				}
+				explicitDefault = id
 			}
 
 			maxRetries := m.MaxRetries
@@ -174,7 +193,7 @@ func (cfg *Config) registerProviders(f *configFile) error {
 
 					cfg.RegisterReranker(id, reranker)
 
-					if firstReranker == nil {
+					if firstReranker == nil && !cfg.isInternalModel(id) {
 						firstReranker = reranker
 					}
 
@@ -243,6 +262,10 @@ func (cfg *Config) registerProviders(f *configFile) error {
 				}
 			}
 		}
+	}
+
+	if explicitDefault != "" {
+		cfg.completer.defaultID = explicitDefault
 	}
 
 	if firstReranker != nil {

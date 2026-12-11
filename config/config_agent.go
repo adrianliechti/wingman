@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -24,7 +25,8 @@ func (cfg *Config) RegisterAgent(id string, p provider.Completer) {
 }
 
 type agentConfig struct {
-	Type string `yaml:"type"`
+	Type       string          `yaml:"type"`
+	Visibility modelVisibility `yaml:"visibility"`
 
 	Model string `yaml:"model"`
 
@@ -64,6 +66,14 @@ func (cfg *Config) registerAgents(f *configFile) error {
 
 		if !ok {
 			continue
+		}
+
+		if strings.TrimSpace(config.Model) == "" {
+			return fmt.Errorf("agent %q: model is required", id)
+		}
+
+		if err := cfg.registerModelVisibility(id, config.Visibility); err != nil {
+			return err
 		}
 
 		context := agentContext{

@@ -720,6 +720,45 @@ Decision models are listed in `/v1/models` and used through `/v1/systemone` or
 > **Provider interfaces.** Each model serves one of seven roles, inferred from its `type` or set explicitly per model: **completer** (chat/reason), **decider** (typed decisions), **embedder** (vectors), **renderer** (text→image), **synthesizer** (text→speech), **transcriber** (speech→text), **reranker** (relevance). See [`docs/architecture.png`](docs/architecture.png) for the interface × backend matrix.
 
 
+### Model visibility
+
+Set `visibility` on a provider model, router, or agent in `config.yaml`.
+
+| Visibility | Listed in `GET /v1/models` | Direct API access |
+|------------|---------------------------|-------------------|
+| `public` (default) | Yes | Yes |
+| `hidden` | Omitted | Yes |
+| `internal` | Omitted | Blocked |
+
+Access policies still apply. Configured agents, routers, and other workflows
+can name internal models explicitly. When a request or workflow allows an
+omitted model, Wingman uses the first eligible `public` or `hidden` model
+unless you configure a default. Entries that share a Wingman model ID must
+use the same visibility.
+
+Use the mapping form for a provider with model-level settings. The shorthand
+list uses the default visibility for each model. Set `default: true` on one
+text-generation model with `public` or `hidden` visibility. Wingman uses it
+where an API endpoint or workflow allows the completion model to be omitted.
+Agents always require an explicit `model`.
+
+```yaml
+providers:
+  - type: openai
+    token: ${OPENAI_API_KEY}
+    models:
+      gpt-5.4:
+        default: true
+      agent-backend:
+        id: gpt-5.4-mini
+        visibility: internal
+
+agents:
+  assistant:
+    type: assistant
+    model: agent-backend
+```
+
 ### Routers
 
 A router exposes several models under one model ID. With `type: auto`, Wingman asks a configured decision model which healthy route best matches the request. Clients select the router by its ID, for example `"model": "auto"`.
@@ -994,7 +1033,9 @@ segmenters:
 
 ### AI Agents
 
-Agents wrap a completer with a system prompt, tools and a control loop, and are then exposed as a regular model id (use the agent's key as the `model` in any request). Two loop types are available:
+Agents wrap a completer with a system prompt, tools, and a control loop. Each
+agent requires a `model` ID for a configured completer, router, or agent. API
+clients can call the agent by its own ID. Wingman supports two loop types.
 
 - **`assistant`** — a tool-calling loop that runs tools until the model produces a final answer.
 - **`react`** — an explicit reason → act → observe loop.

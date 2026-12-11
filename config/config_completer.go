@@ -1,9 +1,11 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"strings"
 
+	"github.com/adrianliechti/wingman/pkg/policy"
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/anthropic"
 	"github.com/adrianliechti/wingman/pkg/provider/bedrock"
@@ -14,32 +16,34 @@ import (
 
 func (cfg *Config) RegisterCompleter(id string, p provider.Completer) {
 	cfg.RegisterModel(id)
+	cfg.completer.register(id, p, !cfg.isInternalModel(id))
+}
 
-	if cfg.completer == nil {
-		cfg.completer = make(map[string]provider.Completer)
-	}
-
-	if _, ok := cfg.completer[""]; !ok {
-		cfg.completer[""] = p
-	}
-
-	cfg.completer[id] = p
+// CompletionModelID returns the requested ID or the selected default.
+func (cfg *Config) CompletionModelID(id string) string {
+	return cfg.completer.resolveID(id)
 }
 
 func (cfg *Config) Completer(id string) (provider.Completer, error) {
-	if cfg.completer != nil {
-		if c, ok := cfg.completer[id]; ok {
-			return c, nil
-		}
+	if _, c, ok := cfg.completer.lookup(id); ok {
+		return c, nil
 	}
-
-	if cfg.agents != nil {
-		if c, ok := cfg.agents[id]; ok {
-			return c, nil
-		}
+	if c, ok := cfg.agents[id]; ok {
+		return c, nil
 	}
 
 	return nil, errors.New("completer not found: " + id)
+}
+
+// VerifyCompleterAccess checks API access to the request and its configured default.
+func (cfg *Config) VerifyCompleterAccess(ctx context.Context, id string) error {
+	if err := cfg.Policy.Verify(ctx, policy.ResourceModel, id, policy.ActionAccess); err != nil {
+		return err
+	}
+	if model := cfg.CompletionModelID(id); model != id {
+		return cfg.Policy.Verify(ctx, policy.ResourceModel, model, policy.ActionAccess)
+	}
+	return nil
 }
 
 func createCompleter(cfg providerConfig, model modelContext) (provider.Completer, error) {

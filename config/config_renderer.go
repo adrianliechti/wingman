@@ -18,7 +18,7 @@ func (cfg *Config) RegisterRenderer(id string, p provider.Renderer) {
 		cfg.renderer = make(map[string]provider.Renderer)
 	}
 
-	if _, ok := cfg.renderer[""]; !ok {
+	if _, ok := cfg.renderer[""]; !ok && !cfg.isInternalModel(id) {
 		cfg.renderer[""] = p
 	}
 
