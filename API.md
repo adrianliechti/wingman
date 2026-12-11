@@ -227,10 +227,12 @@ curl --fail-with-body http://localhost:8080/v1/audio/speech \
 | `quality`          | String | `low`, `medium`, `high`, `xhigh`, `max` (`standard`/`hd` accepted) |
 | `resolution`       | String | `512`, `1K`, `2K`, `4K`                                |
 | `background`       | String | `transparent` or `opaque`                             |
-| `output_format`    | String | `png`, `jpeg`, or `webp`                              |
+| `output_format`    | String | `png`, `jpeg`, `webp`, or `svg` on supported models   |
 | `response_format`  | String | url or b64_json                                       |
 
 Geometry and quality are provider-neutral: `size`/`aspect_ratio`/`quality`/`resolution` are mapped to each model's supported values (aspect ratios snap to the nearest available, unsupported options are dropped), so the same request works across providers. The extreme ratios `1:4`, `4:1`, `1:8` and `8:1` are native on Nano Banana 2.1 and Gemini 3.1 Flash Image; other models snap to their nearest ratio (GPT Image 2.5 clamps to 1:3 / 3:1).
+
+GPT Image 2.6 Flare and Sunburst and Gemini Nano Banana 3 support SVG generation. OpenAI projects with SVG model selection can set `svg.model` and optionally `svg.reasoning.effort`. Nano Banana 3 also supports `8K` resolution and the extreme aspect ratios listed above.
 
 ## Image Edit
 
@@ -248,10 +250,12 @@ Geometry and quality are provider-neutral: `size`/`aspect_ratio`/`quality`/`reso
 | `quality`          | String | `low`, `medium`, `high`, `xhigh`, `max` (`standard`/`hd` accepted) |
 | `resolution`       | String | `512`, `1K`, `2K`, `4K`                                |
 | `background`       | String | `transparent` or `opaque`                             |
-| `output_format`    | String | `png`, `jpeg`, or `webp`                              |
+| `output_format`    | String | `png`, `jpeg`, `webp`, or `svg` on supported models   |
 | `response_format`  | String | url or b64_json                                       |
 
 `mask` and `markup` must be PNG files matching the first image's dimensions. Only fully transparent mask pixels (alpha = 0) mark editable regions. OpenAI sends masks natively. Google and OpenRouter emulate masks with a black-and-white reference and prompt instructions; adherence is best effort. xAI rejects masks because this adapter sends only one edit image. Markup is composited onto the first image; when combined with a mask, it is sent as a separate annotated reference so the original stays intact. Native OpenAI markup remains disabled after the endpoint rejected the field on 2026-11-04.
+
+For OpenAI SVG edits, upload a PNG, JPEG, or WebP reference as multipart form data. Projects with SVG model selection can send `svg[model]` and optionally `svg[reasoning][effort]`.
 
 ---
 
@@ -402,7 +406,7 @@ Generate images from text descriptions.
 | `resolution`    | String   | `512`, `1K`, `2K`, `4K`                              |
 | `background`    | String   | `transparent` or `opaque`                           |
 
-Returns the raw image bytes. The output format is negotiated via the `Accept` header (`image/png`, `image/jpeg`, `image/webp`). Geometry and quality options are mapped to each model's supported values (see [Image Generation](#image-generation)).
+Returns the raw image bytes. The output format is negotiated via the `Accept` header (`image/png`, `image/jpeg`, `image/webp`, `image/svg+xml`). For OpenAI SVG model selection, use the `svg_model` and `svg_reasoning_effort` form fields. Geometry and quality options are mapped to each model's supported values (see [Image Generation](#image-generation)).
 
 ```bash
 curl -X POST -F "input=a sunset over mountains" -F "aspect_ratio=16:9" \

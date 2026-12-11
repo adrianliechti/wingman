@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -62,32 +63,23 @@ func (r *Renderer) Render(ctx context.Context, input string, options *provider.R
 		return nil, err
 	}
 
-	if len(options.Images) > 0 && (options.Format == provider.ImageFormatGIF || options.Format == provider.ImageFormatSVG) {
-		return nil, errors.New("GIF and SVG output are only supported for image generation")
+	if len(options.Images) > 0 && options.Format == provider.ImageFormatGIF {
+		return nil, errors.New("GIF output is only supported for image generation")
 	}
 	if (options.FrameCount != nil || options.FrameDuration != nil) && options.Format != provider.ImageFormatGIF {
 		return nil, errors.New("frame_count and frame_duration_ms require GIF output")
 	}
-	if options.SVGModel != "" && options.Format != provider.ImageFormatSVG {
-		return nil, errors.New("svg.model requires SVG output")
+	if options.SVGModel != "" || options.SVGEffort != "" {
+		if options.Format != provider.ImageFormatSVG {
+			return nil, errors.New("svg options require SVG output")
+		}
+		if options.SVGModel == "" {
+			return nil, errors.New("svg.reasoning requires svg.model")
+		}
 	}
 
-	// The pinned SDK does not yet expose GPT Image 2.6's request fields.
-	extra := map[string]any{}
-	if options.Complexity != "" {
-		extra["complexity"] = options.Complexity
-	}
-	if options.FrameCount != nil {
-		extra["frame_count"] = *options.FrameCount
-	}
-	if options.FrameDuration != nil {
-		if *options.FrameDuration <= 0 || *options.FrameDuration%time.Millisecond != 0 {
-			return nil, errors.New("frame_duration_ms must be a positive whole number of milliseconds")
-		}
-		extra["frame_duration_ms"] = options.FrameDuration.Milliseconds()
-	}
-	if options.SVGModel != "" {
-		extra["svg"] = map[string]any{"model": options.SVGModel}
+	if duration := options.FrameDuration; duration != nil && (*duration <= 0 || *duration%time.Millisecond != 0) {
+		return nil, errors.New("frame_duration_ms must be a positive whole number of milliseconds")
 	}
 
 	transparent := r.supportsTransparent()
@@ -96,10 +88,20 @@ func (r *Renderer) Render(ctx context.Context, input string, options *provider.R
 
 	if len(options.Images) == 0 {
 		params := openai.ImageGenerateParams{
-			Model:  r.model,
-			Prompt: input,
+			Model:      r.model,
+			Prompt:     input,
+			Complexity: openai.ImageGenerateParamsComplexity(options.Complexity),
 		}
-		params.SetExtraFields(extra)
+		if options.SVGModel != "" {
+			params.Svg.Model = options.SVGModel
+			params.Svg.Reasoning.Effort = string(options.SVGEffort)
+		}
+		if options.FrameCount != nil {
+			params.FrameCount = openai.Int(*options.FrameCount)
+		}
+		if options.FrameDuration != nil {
+			params.FrameDurationMs = openai.Int(options.FrameDuration.Milliseconds())
+		}
 
 		if options.Format == provider.ImageFormatGIF {
 			params.Size = openai.ImageGenerateParamsSize(gifSize(options.Aspect, options.Quality))
@@ -198,14 +200,18 @@ func (r *Renderer) Render(ctx context.Context, input string, options *provider.R
 		}
 
 		params := openai.ImageEditParams{
-			Model:  r.model,
-			Prompt: prompt,
+			Model:      r.model,
+			Prompt:     prompt,
+			Complexity: openai.ImageEditParamsComplexity(options.Complexity),
 
 			Image: openai.ImageEditParamsImageUnion{
 				OfFileArray: files,
 			},
 		}
-		params.SetExtraFields(extra)
+		if options.SVGModel != "" {
+			params.Svg.Model = openai.String(options.SVGModel)
+			params.Svg.Reasoning.Effort = string(options.SVGEffort)
+		}
 
 		if mask := options.Mask; mask != nil {
 			params.Mask = openai.File(bytes.NewReader(mask.Content), "mask.png", "image/png")
@@ -244,6 +250,12 @@ func (r *Renderer) Render(ctx context.Context, input string, options *provider.R
 	result.Content = data
 	result.ContentType = http.DetectContentType(data)
 	if options.Format == provider.ImageFormatSVG {
+		var document struct {
+			XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
+		}
+		if err := xml.Unmarshal(data, &document); err != nil {
+			return nil, &provider.ProviderError{Kind: provider.ErrorKindInternal, Type: "server_error", Message: "upstream returned invalid SVG"}
+		}
 		result.ContentType = "image/svg+xml"
 	}
 

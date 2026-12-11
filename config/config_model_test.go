@@ -147,6 +147,11 @@ func TestDetectModelTypes(t *testing.T) {
 		{"openrouter", "thinkingmachines/inkling-2-small", []ModelType{ModelTypeCompleter}},
 		{"mistral", "voxtral-mini-transcribe", []ModelType{ModelTypeTranscriber}},
 		{"gemini", "gemini-3.5-transcribe", []ModelType{ModelTypeTranscriber}},
+		{"gemini", "gemini-transcribe-1", []ModelType{ModelTypeTranscriber}},
+		{"gemini", "gemini-transcribe-live-1", []ModelType{ModelTypeRealtime}},
+		{"gemini", "gemini-4-live", []ModelType{ModelTypeRealtime}},
+		{"gemini", "gemini-4-live-translate", []ModelType{ModelTypeRealtime}},
+		{"gemini", "gemini-nano-banana-3", []ModelType{ModelTypeRenderer}},
 		{"gemini", "lyria-3-clip-preview", []ModelType{ModelTypeSynthesizer}},
 		{"openai", "unknown-model", nil},
 	} {

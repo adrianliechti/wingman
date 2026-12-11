@@ -77,6 +77,8 @@ func (h *Handler) handleImageEdit(w http.ResponseWriter, r *http.Request) {
 		Quality:    parseQuality(r.FormValue("quality")),
 		Resolution: provider.ParseResolution(r.FormValue("resolution")),
 		Complexity: r.FormValue("complexity"),
+		SVGModel:   r.FormValue("svg[model]"),
+		SVGEffort:  provider.Effort(r.FormValue("svg[reasoning][effort]")),
 
 		Background: provider.ParseBackground(r.FormValue("background")),
 		Format:     provider.ParseFormat(r.FormValue("output_format")),

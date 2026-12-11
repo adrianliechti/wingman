@@ -12,6 +12,10 @@ var LiveTranscriptionModels = []string{
 	"transcribe-live",
 }
 
+var liveTranslationModels = []string{
+	"gemini-4-live-translate",
+}
+
 var AffectiveDialogModels = []string{
 	"gemini-2.5-flash-native-audio",
 	"gemini-2.5-flash-live",

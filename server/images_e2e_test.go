@@ -431,7 +431,7 @@ func TestGPTImage26GenerationEndToEnd(t *testing.T) {
 						}
 						want := map[string]any{"model": model, "prompt": "draw a loop", "output_format": tt.format, "complexity": "low", "size": tt.wantSize}
 						if tt.format == "svg" {
-							want["svg"] = map[string]any{"model": "gpt-6.1-sol"}
+							want["svg"] = map[string]any{"model": "gpt-6.1-sol", "reasoning": map[string]any{"effort": "low"}}
 						} else if body["svg"] != nil {
 							t.Errorf("unexpected SVG options: %v", body["svg"])
 						}
@@ -455,7 +455,7 @@ func TestGPTImage26GenerationEndToEnd(t *testing.T) {
 					})
 					fields := map[string]any{"model": "image-test", "prompt": "draw a loop", "output_format": tt.format, "complexity": "low", "response_format": response}
 					if tt.format == "svg" {
-						fields["svg"] = map[string]string{"model": "gpt-6.1-sol"}
+						fields["svg"] = map[string]any{"model": "gpt-6.1-sol", "reasoning": map[string]any{"effort": "low"}}
 					}
 					for key, value := range map[string]string{"size": tt.size, "aspect_ratio": tt.aspect, "quality": tt.quality} {
 						if value != "" {
@@ -480,6 +480,7 @@ func TestGPTImage26GenerationEndToEnd(t *testing.T) {
 						}
 						if tt.format == "svg" {
 							form.Set("svg_model", "gpt-6.1-sol")
+							form.Set("svg_reasoning_effort", "low")
 						}
 						r = httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(form.Encode()))
 						r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -520,26 +521,39 @@ func TestGPTImage26EditEndToEnd(t *testing.T) {
 	for _, model := range []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"} {
 		for _, format := range []string{"png", "gif", "svg"} {
 			t.Run(model+"/"+format, func(t *testing.T) {
+				content := base
+				fields := map[string]string{"model": "image-test", "prompt": "draw", "complexity": "medium", "quality": "xhigh", "aspect_ratio": "16:9", "resolution": "2K", "background": "transparent", "output_format": format}
+				wantFields := map[string]string{"model": model, "quality": "xhigh", "complexity": "medium", "background": "transparent", "output_format": format, "size": "2560x1440"}
+				if format == "svg" {
+					content = []byte(`<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>`)
+					delete(fields, "background")
+					delete(wantFields, "background")
+					fields["svg[model]"], wantFields["svg[model]"] = "gpt-6.1-sol", "gpt-6.1-sol"
+					fields["svg[reasoning][effort]"], wantFields["svg[reasoning][effort]"] = "low", "low"
+				}
 				calls := 0
 				s := imageServer(t, model, func(w http.ResponseWriter, r *http.Request) {
 					calls++
 					wire := readImageWire(t, "openai", r)
-					for key, want := range map[string]string{"model": model, "quality": "xhigh", "complexity": "medium", "background": "transparent", "output_format": "png", "size": "2560x1440"} {
+					for key, want := range wantFields {
 						if wire.fields[key] != want {
 							t.Errorf("%s = %q, want %q", key, wire.fields[key], want)
 						}
 					}
 					w.Header().Set("Content-Type", "application/json")
-					fmt.Fprintf(w, `{"data":[{"b64_json":%q}]}`, base64.StdEncoding.EncodeToString(base))
+					fmt.Fprintf(w, `{"data":[{"b64_json":%q}]}`, base64.StdEncoding.EncodeToString(content))
 				})
 				w := httptest.NewRecorder()
-				s.ServeHTTP(w, imageRequest(t, "/v1/images/edits", map[string]string{"model": "image-test", "prompt": "draw", "complexity": "medium", "quality": "xhigh", "aspect_ratio": "16:9", "resolution": "2K", "background": "transparent", "output_format": format}, []imageUpload{{"image", base}}))
+				s.ServeHTTP(w, imageRequest(t, "/v1/images/edits", fields, []imageUpload{{"image", base}}))
 				wantStatus, wantCalls := 200, 1
-				if format != "png" {
+				if format == "gif" {
 					wantStatus, wantCalls = 400, 0
 				}
 				if w.Code != wantStatus || calls != wantCalls {
 					t.Fatalf("response = %d %s, calls = %d", w.Code, w.Body.String(), calls)
+				}
+				if format == "svg" && !strings.Contains(w.Body.String(), base64.StdEncoding.EncodeToString(content)) {
+					t.Errorf("response did not preserve SVG bytes: %s", w.Body.String())
 				}
 			})
 		}

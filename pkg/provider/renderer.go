@@ -38,6 +38,7 @@ type RenderOptions struct {
 	// FrameDuration is the animated GIF time per frame; nil uses the model default.
 	FrameDuration *time.Duration
 	SVGModel      string
+	SVGEffort     Effort
 
 	Background Background
 	Format     RenderFormat
@@ -90,6 +91,7 @@ const (
 	Resolution1K    Resolution = "1K"
 	Resolution2K    Resolution = "2K"
 	Resolution4K    Resolution = "4K"
+	Resolution8K    Resolution = "8K"
 )
 
 type Background string
@@ -165,6 +167,8 @@ func ParseResolution(value string) Resolution {
 		return Resolution2K
 	case "4K":
 		return Resolution4K
+	case "8K":
+		return Resolution8K
 	}
 
 	return ""

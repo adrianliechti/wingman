@@ -42,9 +42,14 @@ func (r *Renderer) Render(ctx context.Context, input string, options *provider.R
 	if err := provider.ValidateImageRenderOptions(options); err != nil {
 		return nil, err
 	}
+	model := strings.ToLower(strings.TrimPrefix(r.model, "models/"))
+	nanoBanana3 := model == "gemini-nano-banana-3"
+	svg := options.Format == provider.ImageFormatSVG
+	if svg && !nanoBanana3 {
+		return nil, errors.New("gemini: SVG output requires gemini-nano-banana-3")
+	}
 
-	// Gemini has no mask or markup field (inpainting is prompt-driven), so
-	// both guides become input images with an instruction.
+	// Use the shared alpha mask and markup conventions as reference images.
 	prompt, images, err := provider.EmulateEditGuides(input, options.Images, options.Mask, options.Markup)
 
 	if err != nil {
@@ -73,19 +78,48 @@ func (r *Renderer) Render(ctx context.Context, input string, options *provider.R
 		genai.NewContentFromParts(parts, genai.RoleUser),
 	}
 
-	image, err := client.Models.GenerateContent(ctx, r.model, contents, imageConfig(options, r.aspects()))
+	config := imageConfig(options, r.aspects())
+	if nanoBanana3 {
+		if size := options.Resolution; size == provider.Resolution8K || size == provider.Resolution512 {
+			if config.ImageConfig == nil {
+				config.ImageConfig = &genai.ImageConfig{}
+			}
+			config.ImageConfig.ImageSize = "1K"
+			if size == provider.Resolution8K {
+				config.ImageConfig.ImageSize = "8K"
+			}
+		}
+		// The SDK does not expose imageConfig.background or imageConfig.task.
+		fields := map[string]any{}
+		if options.Background != "" {
+			fields["background"] = strings.ToUpper(string(options.Background))
+		}
+		if svg {
+			config.ResponseModalities = []string{"TEXT", "IMAGE"}
+			fields["task"] = "SVG_LAYERING"
+		}
+		if len(fields) > 0 {
+			config.HTTPOptions = &genai.HTTPOptions{ExtraBody: map[string]any{
+				"generationConfig": map[string]any{"imageConfig": fields},
+			}}
+		}
+	}
+	image, err := client.Models.GenerateContent(ctx, r.model, contents, config)
 
 	if err != nil {
 		return nil, convertError(err)
 	}
 
 	for _, candidate := range image.Candidates {
-		if candidate.Content == nil {
+		if candidate == nil || candidate.Content == nil {
 			continue
 		}
 
 		for _, part := range candidate.Content.Parts {
-			if part.InlineData == nil {
+			if part == nil || part.Thought || part.InlineData == nil || len(part.InlineData.Data) == 0 {
+				continue
+			}
+			if svg && part.InlineData.MIMEType != "image/svg+xml" {
 				continue
 			}
 
@@ -101,18 +135,21 @@ func (r *Renderer) Render(ctx context.Context, input string, options *provider.R
 
 	// A blocked prompt or a refused candidate carries no image.
 	reason := "no image in response"
+	if svg {
+		reason = "no SVG in response"
+	}
 
 	if feedback := image.PromptFeedback; feedback != nil && feedback.BlockReason != "" {
 		reason = "prompt blocked: " + string(feedback.BlockReason)
-	} else if len(image.Candidates) > 0 && image.Candidates[0].FinishReason != "" {
-		reason = "no image in response: " + string(image.Candidates[0].FinishReason)
+	} else if len(image.Candidates) > 0 && image.Candidates[0] != nil && image.Candidates[0].FinishReason != "" {
+		reason += ": " + string(image.Candidates[0].FinishReason)
 	}
 
 	return nil, errors.New("gemini: " + reason)
 }
 
 // googleAspects are the ratios every Gemini image model accepts.
-// googleAspectsExtended adds the extreme ratios of Nano Banana 2.1 and
+// googleAspectsExtended adds the extreme ratios of Nano Banana 2.1, 3, and
 // Gemini 3.1 Flash Image, which Gemini 3 Pro Image and 2.5 Flash Image reject.
 var (
 	googleAspects = []provider.AspectRatio{
@@ -139,7 +176,7 @@ var (
 func (r *Renderer) aspects() []provider.AspectRatio {
 	model := strings.ToLower(r.model)
 
-	if strings.Contains(model, "nano-banana-2.1") || strings.Contains(model, "3.1-flash-image") || strings.Contains(model, "3.1-flash-lite-image") {
+	if strings.Contains(model, "nano-banana-2.1") || strings.Contains(model, "nano-banana-3") || strings.Contains(model, "3.1-flash-image") || strings.Contains(model, "3.1-flash-lite-image") {
 		return googleAspectsExtended
 	}
 

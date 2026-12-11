@@ -53,6 +53,7 @@ func (h *Handler) handleImageGeneration(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.SVG != nil {
 		options.SVGModel = req.SVG.Model
+		options.SVGEffort = provider.Effort(req.SVG.Reasoning.Effort)
 	}
 
 	image, err := renderer.Render(r.Context(), req.Prompt, options)

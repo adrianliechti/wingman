@@ -521,15 +521,23 @@ providers:
       - gemini-4-neon
       - gemini-4-hydrogen
       - gemini-3.8-flash
+      - gemini-4-live
+      - gemini-4-live-translate
       - gemini-3.8-flash-tts
       - lyria-3.5 # music generation via /v1/audio/speech
-      - gemini-3.5-transcribe
+      - gemini-transcribe-1
+      - gemini-transcribe-live-1
+      - gemini-nano-banana-3
       - gemini-nano-banana-2.1
       - gemini-3.1-flash-lite-image
       - gemini-omni-1.2-flash # video renderer
       - gemini-embedding-2
       - gemini-decision-1 # native decisions, detected automatically
 ```
+
+`gemini-4-live-translate` uses `/v1/realtime/translations`.
+For Nano Banana 3, request SVG with `output_format: "svg"` on the images
+endpoint or `Accept: image/svg+xml` on `/v1/render`.
 
 [Lyria 3.5](https://aistudio.google.com/docs/music-generation) uses the Gemini
 Interactions API with `store=false`. It needs a paid-tier Gemini API key and

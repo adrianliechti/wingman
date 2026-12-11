@@ -77,6 +77,7 @@ func TestGeminiLiveThinkingSetup(t *testing.T) {
 		level string
 	}{
 		{"gemini-3.8-live", ""},
+		{"gemini-4-live", ""},
 		{"gemini-3.8-live-extended-thinking", "LOW"},
 		{"models/gemini-3.8-live-extended-thinking", "LOW"},
 		{"MODELS/GEMINI-3.8-LIVE-EXTENDED-THINKING", "LOW"},
@@ -100,6 +101,36 @@ func TestGeminiLiveThinkingSetup(t *testing.T) {
 				t.Fatalf("unexpected thinkingConfig for %s: %#v", tc.model, thinking)
 			}
 		})
+	}
+}
+
+func TestGeminiLiveTranslation(t *testing.T) {
+	client, err := NewRealtime("", "gemini-4-live-translate", WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !client.RealtimeCapabilities().TranslationOnly {
+		t.Fatal("translation session must be marked as dedicated")
+	}
+	options := client.Defaults()
+	options.Output.Language = "fr"
+	options.Input.Transcription = &provider.RealtimeTranscription{}
+	setup := client.setup(options)["setup"].(map[string]any)
+	generation := setup["generationConfig"].(map[string]any)
+	if config := generation["translationConfig"].(map[string]any); config["targetLanguageCode"] != "fr" {
+		t.Fatalf("translationConfig = %v", config)
+	}
+	if generation["speechConfig"] != nil || setup["realtimeInputConfig"] != nil {
+		t.Fatalf("unexpected voice or activity override: %v", setup)
+	}
+	var message geminiServerMessage
+	if err := json.Unmarshal([]byte(`{"serverContent":{"turnComplete":true,"inputTranscription":{"text":"hello"},"outputTranscription":{"text":"bonjour"},"modelTurn":{"parts":[{"inlineData":{"data":"AAAAAA==","mimeType":"audio/pcm;rate=24000"}}]}}}`), &message); err != nil {
+		t.Fatal(err)
+	}
+	session := &geminiRealtimeSession{translation: true}
+	events := session.translate(message)
+	if len(events) != 3 || events[0].Type != provider.RealtimeEventAudioDelta || len(events[0].Audio) != 4 || events[1].Role != provider.MessageRoleUser || events[1].Text != "hello" || events[2].Role != provider.MessageRoleAssistant || events[2].Text != "bonjour" {
+		t.Fatalf("translated events = %+v", events)
 	}
 }
 

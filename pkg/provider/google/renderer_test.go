@@ -1,10 +1,50 @@
 package google
 
 import (
+	"encoding/json/v2"
+	"io"
+	"net/http"
+	"reflect"
 	"testing"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 )
+
+func TestNanoBanana3SVG(t *testing.T) {
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1beta/models/gemini-nano-banana-3:generateContent" {
+			t.Error(r.URL.Path)
+		}
+		var body struct {
+			GenerationConfig struct {
+				ResponseModalities []string
+				ImageConfig        map[string]string
+			}
+		}
+		if err := json.UnmarshalRead(r.Body, &body, json.MatchCaseInsensitiveNames(true)); err != nil {
+			t.Error(err)
+		}
+		want := map[string]string{"task": "SVG_LAYERING", "aspectRatio": "8:1", "imageSize": "8K", "background": "TRANSPARENT"}
+		if !reflect.DeepEqual(body.GenerationConfig.ImageConfig, want) || !reflect.DeepEqual(body.GenerationConfig.ResponseModalities, []string{"TEXT", "IMAGE"}) {
+			t.Errorf("generationConfig = %+v", body.GenerationConfig)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"cHJldmlldw=="}},{"thought":true,"inlineData":{"mimeType":"image/svg+xml","data":"dGhvdWdodA=="}},{"inlineData":{"mimeType":"image/svg+xml","data":"PHN2Zy8+"}}]}}]}`)
+	})
+	r, err := NewRenderer("gemini-nano-banana-3", WithToken("test"), WithClient(client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := r.Render(t.Context(), "Draw a mountain", &provider.RenderOptions{
+		Format: provider.ImageFormatSVG, Resolution: provider.Resolution8K, Aspect: provider.AspectRatio8x1, Background: provider.BackgroundTransparent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(result.Content) != "<svg/>" || result.ContentType != "image/svg+xml" {
+		t.Fatalf("result type %q, content %q", result.ContentType, result.Content)
+	}
+}
 
 func TestRendererAspects(t *testing.T) {
 	tests := []struct {
