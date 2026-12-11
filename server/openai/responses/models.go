@@ -769,6 +769,9 @@ type InputContent struct {
 	ImageURL string                `json:"image_url,omitzero"`
 	Detail   *provider.ImageDetail `json:"detail,omitzero"`
 
+	AudioURL    string            `json:"audio_url,omitzero"`
+	AudioFormat *InputAudioFormat `json:"format,omitzero"`
+
 	Filename string `json:"filename,omitzero"`
 	FileURL  string `json:"file_url,omitzero"`
 	FileData string `json:"file_data,omitzero"`
@@ -776,11 +779,17 @@ type InputContent struct {
 	PromptCacheBreakpoint *PromptCacheBreakpoint `json:"prompt_cache_breakpoint,omitzero"`
 }
 
+type InputAudioFormat struct {
+	Type       string `json:"type"`
+	SampleRate int    `json:"sample_rate,omitzero"`
+}
+
 type InputContentType string
 
 const (
 	InputContentText    InputContentType = "input_text"
 	InputContentImage   InputContentType = "input_image"
+	InputContentAudio   InputContentType = "input_audio"
 	InputContentFile    InputContentType = "input_file"
 	InputContentRefusal InputContentType = "refusal"
 

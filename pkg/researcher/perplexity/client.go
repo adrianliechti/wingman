@@ -11,7 +11,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/researcher"
 
-	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v4"
 )
 
 var _ researcher.Provider = &Client{}

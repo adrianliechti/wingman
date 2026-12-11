@@ -14,8 +14,8 @@ import (
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/packages/ssestream"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/packages/ssestream"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -456,13 +456,18 @@ func isGPT62(model string) bool {
 	return strings.HasPrefix(m, "gpt-6.2-astra") || strings.HasPrefix(m, "gpt-6.2-sol")
 }
 
+func isGPT63Astra(model string) bool {
+	m := strings.ToLower(model)
+	return m == "gpt-6.3-astra" || strings.HasPrefix(m, "gpt-6.3-astra-")
+}
+
 func compatibleReasoningEffort(model string, effort provider.Effort) provider.Effort {
 	m := strings.ToLower(model)
 
 	switch effort {
 	case "none":
 		if strings.HasPrefix(m, "gpt-6-astra") || strings.HasPrefix(m, "gpt-6.1-sol") ||
-			isGPT62(m) {
+			isGPT62(m) || isGPT63Astra(m) {
 			return provider.EffortLow
 		}
 	case provider.EffortMinimal:

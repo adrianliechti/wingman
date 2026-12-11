@@ -122,8 +122,10 @@ func TestResponderAdditionalToolsPosition(t *testing.T) {
 	}{
 		{"https://api.openai.com/v1", "gpt-6.2-astra", true},
 		{"https://api.openai.com/v1", "gpt-6.2-sol", true},
+		{"https://api.openai.com/v1", "gpt-6.3-astra", true},
 		{"https://api.openai.com/v1", "gpt-4o", false},
 		{"https://example.test/v1", "gpt-6.2-sol", false},
+		{"https://example.test/v1", "gpt-6.3-astra", false},
 	} {
 		t.Run(tc.endpoint+"/"+tc.model, func(t *testing.T) {
 			responder, err := NewResponder(tc.endpoint, tc.model)

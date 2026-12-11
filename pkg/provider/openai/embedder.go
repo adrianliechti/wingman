@@ -5,7 +5,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 
-	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v4"
 )
 
 var _ provider.Embedder = (*Embedder)(nil)
@@ -77,7 +77,7 @@ func (e *Embedder) Embed(ctx context.Context, texts []string, options *provider.
 			return nil, &provider.ProviderError{Kind: provider.ErrorKindInternal, Type: "server_error", Message: "upstream returned invalid or duplicate embedding indices"}
 		}
 		seen[e.Index] = true
-		result.Embeddings[e.Index] = toFloat32(e.Embedding)
+		result.Embeddings[e.Index] = toFloat32(e.Embedding.OfFloatArray)
 	}
 
 	return result, nil

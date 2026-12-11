@@ -9,6 +9,8 @@ type File struct {
 
 	Content     []byte
 	ContentType string
+	// AudioSampleRate describes raw PCM audio. Container formats carry their own rate.
+	AudioSampleRate int
 	// ImageDetail selects the image resolution profile when supported.
 	ImageDetail ImageDetail
 }

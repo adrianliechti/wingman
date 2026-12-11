@@ -18,10 +18,10 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/packages/param"
-	"github.com/openai/openai-go/v3/responses"
-	"github.com/openai/openai-go/v3/shared"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/packages/param"
+	"github.com/openai/openai-go/v4/responses"
+	"github.com/openai/openai-go/v4/shared"
 )
 
 var _ provider.Completer = (*Responder)(nil)
@@ -853,6 +853,10 @@ func containsCompactionTrigger(messages []provider.Message) bool {
 	return false
 }
 
+func (r *Responder) supportsAdditionalTools() bool {
+	return r.isOpenAI() && (isGPT62(r.model) || isGPT63Astra(r.model))
+}
+
 func (r *Responder) convertResponsesInput(messages []provider.Message, freeformPatch bool) (responses.ResponseNewParamsInputUnion, error) {
 	var separated []provider.Message
 	for _, message := range sanitizeToolIDs(messages) {
@@ -878,7 +882,7 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 					}
 				}
 			}
-			if addition := content.AdditionalTools; addition != nil && r.isOpenAI() && isGPT62(r.model) {
+			if addition := content.AdditionalTools; addition != nil && r.supportsAdditionalTools() {
 				tools, err := r.convertResponsesTools(addition.Tools)
 				if err != nil {
 					return responses.ResponseNewParamsInputUnion{}, err
@@ -980,6 +984,13 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 							part.PromptCacheBreakpoint = inputImageBreakpoint(c.CacheControl)
 						}
 						message.Content = append(message.Content, responses.ResponseInputContentUnionParam{OfInputImage: part})
+
+					case isGPT63Astra(r.model) && strings.HasPrefix(c.File.ContentType, "audio/"):
+						part, err := responseAudioParam(c.File, url)
+						if err != nil {
+							return responses.ResponseNewParamsInputUnion{}, err
+						}
+						message.Content = append(message.Content, part)
 
 					default:
 						// Forward as a generic input_file — OpenAI Responses' wire
@@ -1358,6 +1369,22 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 	}, nil
 }
 
+func responseAudioParam(file *provider.File, url string) (responses.ResponseInputContentUnionParam, error) {
+	// The installed SDK's message content union predates Responses audio URLs.
+	part := map[string]any{"type": "input_audio", "audio_url": url}
+	if file.ContentType == "audio/pcm" {
+		if file.AudioSampleRate < 8000 || file.AudioSampleRate > 48000 {
+			return responses.ResponseInputContentUnionParam{}, fmt.Errorf("PCM audio needs an audio sample rate from 8000 to 48000 Hz")
+		}
+		part["format"] = map[string]any{"type": "audio/pcm", "sample_rate": file.AudioSampleRate}
+	}
+	data, err := json.Marshal(part)
+	if err != nil {
+		return responses.ResponseInputContentUnionParam{}, err
+	}
+	return param.Override[responses.ResponseInputContentUnionParam](jsontext.Value(data)), nil
+}
+
 func responseFunctionCallParam(call provider.ToolCall, name, arguments string) *responses.ResponseFunctionToolCallParam {
 	item := &responses.ResponseFunctionToolCallParam{
 		CallID:    call.ID,
@@ -1518,7 +1545,7 @@ func (r *Responder) convertResponsesTools(tools []provider.Tool) ([]responses.To
 	var result []responses.ToolUnionParam
 
 	for _, t := range tools {
-		if t.InputScoped && r.isOpenAI() && isGPT62(r.model) {
+		if t.InputScoped && r.supportsAdditionalTools() {
 			continue
 		}
 

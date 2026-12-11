@@ -1165,6 +1165,13 @@ func toInputContent(items []InputContent) ([]provider.Content, error) {
 			part.CacheControl = inputCacheControl(c.PromptCacheBreakpoint)
 			result = append(result, part)
 
+		case InputContentAudio:
+			file, err := audioFromInputContent(c)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, provider.FileContent(file))
+
 		case InputContentFile:
 			file, err := fileFromInputContent(c)
 			if err != nil {
@@ -1177,6 +1184,24 @@ func toInputContent(items []InputContent) ([]provider.Content, error) {
 	}
 
 	return result, nil
+}
+
+func audioFromInputContent(c InputContent) (*provider.File, error) {
+	if !strings.HasPrefix(c.AudioURL, "data:audio/") {
+		return nil, &shared.Error{Param: "audio_url", Message: "input_audio requires a base64 audio data URL"}
+	}
+	file, err := files.FromURL(c.AudioURL)
+	if err != nil {
+		return nil, &shared.Error{Param: "audio_url", Message: err.Error()}
+	}
+	if file.ContentType == "audio/pcm" {
+		format := c.AudioFormat
+		if format == nil || format.Type != "audio/pcm" || format.SampleRate < 8000 || format.SampleRate > 48000 {
+			return nil, &shared.Error{Param: "format", Message: "PCM audio requires format.type audio/pcm and format.sample_rate from 8000 to 48000 Hz"}
+		}
+		file.AudioSampleRate = format.SampleRate
+	}
+	return file, nil
 }
 
 // inputCacheControl turns a prompt_cache_breakpoint into the provider's

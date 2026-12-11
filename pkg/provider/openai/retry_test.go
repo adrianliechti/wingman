@@ -11,7 +11,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 
-	"github.com/openai/openai-go/v3/packages/ssestream"
+	"github.com/openai/openai-go/v4/packages/ssestream"
 )
 
 func TestResponderFailedRetryAdvice(t *testing.T) {

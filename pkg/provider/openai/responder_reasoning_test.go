@@ -7,7 +7,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 
-	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v4/responses"
 )
 
 func TestRequiredReasoningRequestCompatibility(t *testing.T) {
@@ -30,7 +30,7 @@ func TestRequiredReasoningRequestCompatibility(t *testing.T) {
 		})
 	}
 
-	for _, model := range []string{"gpt-6-astra", "gpt-6.1-sol", "GPT-6.1-SOL", "gpt-6.2-astra", "gpt-6.2-sol"} {
+	for _, model := range []string{"gpt-6-astra", "gpt-6.1-sol", "GPT-6.1-SOL", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra", "GPT-6.3-ASTRA-2026-12-11"} {
 		for _, tt := range tests {
 			t.Run(model+"/"+tt.name, func(t *testing.T) {
 				options := &provider.CompleteOptions{ReasoningOptions: tt.reasoning}
@@ -203,8 +203,8 @@ func TestGPT6AstraResponsesFeaturesRoundTrip(t *testing.T) {
 	}
 }
 
-func TestGPT62ConfigurationUpdateReasoningEffort(t *testing.T) {
-	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
+func TestRequiredReasoningConfigurationUpdate(t *testing.T) {
+	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"} {
 		t.Run(model, func(t *testing.T) {
 			responder, err := NewResponder("", model)
 			if err != nil {

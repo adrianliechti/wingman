@@ -140,6 +140,7 @@ func TestDetectModelTypes(t *testing.T) {
 		{"openai", "gpt-6-luna", []ModelType{ModelTypeCompleter, ModelTypeDecider}},
 		{"openai", "gpt-6.2-astra", []ModelType{ModelTypeCompleter}},
 		{"openai", "gpt-6.2-sol", []ModelType{ModelTypeCompleter}},
+		{"openai", "gpt-6.3-astra", []ModelType{ModelTypeCompleter}},
 		{"openai", "gpt-6-sol", []ModelType{ModelTypeCompleter}},
 		{"openai-compatible", "gpt-6-luna", []ModelType{ModelTypeCompleter}},
 		{"openai-compatible", "whisper-large-v3", []ModelType{ModelTypeTranscriber}},

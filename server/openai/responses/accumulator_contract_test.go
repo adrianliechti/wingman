@@ -16,7 +16,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/test/harness"
 
-	sdk "github.com/openai/openai-go/v3/responses"
+	sdk "github.com/openai/openai-go/v4/responses"
 )
 
 type responsesContractCompleter struct {

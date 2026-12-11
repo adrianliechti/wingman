@@ -11,7 +11,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/researcher"
 
-	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v4/responses"
 )
 
 func TestOutputTextUsesFinalMessageAndItsSources(t *testing.T) {
