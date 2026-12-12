@@ -16,7 +16,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/openai/openai-go/v4"
-	"github.com/openai/openai-go/v4/packages/param"
 )
 
 var _ provider.Completer = (*Completer)(nil)
@@ -135,6 +134,8 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 
 				if choice.Delta.JSON.Content.Valid() {
 					delta.Message.Content = append(delta.Message.Content, provider.TextContent(choice.Delta.Content))
+				} else if text := chunksText(choice.Delta.JSON.Content.Raw()); text != "" {
+					delta.Message.Content = append(delta.Message.Content, provider.TextContent(text))
 				}
 
 				if choice.Delta.JSON.Refusal.Valid() {
@@ -229,6 +230,30 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 			})
 		}
 	}
+}
+
+// chunksText returns the text of a content chunk list. Mistral reasoning
+// models stream content as a list of chunks while thinking, and the list that
+// ends the thinking can already hold answer text. Thinking is dropped.
+func chunksText(raw string) string {
+	var chunks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+
+	if raw == "" || json.Unmarshal([]byte(raw), &chunks) != nil {
+		return ""
+	}
+
+	var text strings.Builder
+
+	for _, chunk := range chunks {
+		if chunk.Type == "text" {
+			text.WriteString(chunk.Text)
+		}
+	}
+
+	return text.String()
 }
 
 func (c *Completer) convertCompletionRequest(input []provider.Message, options *provider.CompleteOptions) (*openai.ChatCompletionNewParams, error) {
@@ -358,15 +383,6 @@ func (c *Completer) convertCompletionRequest(input []provider.Message, options *
 		}
 	}
 
-	if strings.Contains(c.url, "api.mistral.ai") {
-		req.StreamOptions = openai.ChatCompletionStreamOptionsParam{}
-
-		if req.MaxCompletionTokens.Valid() {
-			req.MaxTokens = req.MaxCompletionTokens
-			req.MaxCompletionTokens = param.Opt[int64]{}
-		}
-	}
-
 	return req, nil
 }
 
@@ -390,13 +406,9 @@ func (c *Completer) convertMessages(input []provider.Message) ([]openai.ChatComp
 				}
 			}
 
-			message := openai.SystemMessage(parts)
-
-			if !isLegacyModel(c.model) {
-				message = openai.DeveloperMessage(parts)
-			}
-
-			result = append(result, message)
+			// Compatible servers such as Mistral reject the developer role;
+			// OpenAI treats system messages the same way.
+			result = append(result, openai.SystemMessage(parts))
 
 		case provider.MessageRoleUser:
 			var parts []openai.ChatCompletionContentPartUnionParam
@@ -623,7 +635,7 @@ func convertToolChoice(opts *provider.ToolOptions) openai.ChatCompletionToolChoi
 // downstream.
 func toCompletionStatus(finishReason string) provider.CompletionStatus {
 	switch finishReason {
-	case "length":
+	case "length", "model_length": // Mistral: model_length when the context window is full
 		return provider.CompletionStatusIncomplete
 	case "content_filter":
 		return provider.CompletionStatusRefused
