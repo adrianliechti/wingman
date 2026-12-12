@@ -14,7 +14,6 @@ import (
 	"github.com/adrianliechti/wingman/pkg/researcher/custom"
 	"github.com/adrianliechti/wingman/pkg/researcher/exa"
 	"github.com/adrianliechti/wingman/pkg/researcher/openai"
-	"github.com/adrianliechti/wingman/pkg/researcher/perplexity"
 	"github.com/adrianliechti/wingman/pkg/scraper"
 	"github.com/adrianliechti/wingman/pkg/searcher"
 )
@@ -168,9 +167,6 @@ func createResearcher(cfg researcherConfig, context researcherContext) (research
 	case "openai":
 		return openaiResearcher(cfg, context)
 
-	case "perplexity":
-		return perplexityResearcher(cfg, context)
-
 	case "custom", "wingman-researcher":
 		return customResearcher(cfg)
 
@@ -232,19 +228,6 @@ func openaiResearcher(cfg researcherConfig, context researcherContext) (research
 	}
 
 	return openai.New(cfg.Token, options...)
-}
-
-func perplexityResearcher(cfg researcherConfig, context researcherContext) (researcher.Provider, error) {
-	var options []perplexity.Option
-	if cfg.Model != "" {
-		options = append(options, perplexity.WithModel(cfg.Model))
-	}
-
-	if context.Client != nil {
-		options = append(options, perplexity.WithClient(context.Client))
-	}
-
-	return perplexity.New(cfg.Token, options...)
 }
 
 func customResearcher(cfg researcherConfig) (researcher.Provider, error) {

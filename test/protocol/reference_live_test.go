@@ -128,18 +128,23 @@ type liveBackend struct {
 const (
 	liveOpenAIModel    = "gpt-6.2-sol"
 	liveAnthropicModel = "claude-sonnet-5-5"
-	liveGeminiModel    = "gemini-4-argon"
+	liveGeminiModel    = "gemini-4-carbon"
 )
 
 func referenceBackends(t *testing.T) (*config.Config, []liveBackend) {
 	t.Helper()
-	cfg := &config.Config{Policy: noop.New()}
 	backends := []liveBackend{
 		{name: "openai-responses", protocol: "responses", model: liveOpenAIModel},
 		{name: "openai-chat", protocol: "chat", model: liveOpenAIModel},
 		{name: "anthropic", protocol: "anthropic", model: liveAnthropicModel},
 		{name: "gemini", protocol: "interactions", model: liveGeminiModel},
 	}
+	return configureReferenceBackends(t, backends), backends
+}
+
+func configureReferenceBackends(t *testing.T, backends []liveBackend) *config.Config {
+	t.Helper()
+	cfg := &config.Config{Policy: noop.New()}
 	for i := range backends {
 		b := &backends[i]
 		b.capture = &nativeCapture{}
@@ -161,7 +166,7 @@ func referenceBackends(t *testing.T) (*config.Config, []liveBackend) {
 		}
 		cfg.RegisterCompleter(b.name, signatures.ScopedTo(b.model, backend))
 	}
-	return cfg, backends
+	return cfg
 }
 
 func TestLiveNativeResponseParity(t *testing.T) {

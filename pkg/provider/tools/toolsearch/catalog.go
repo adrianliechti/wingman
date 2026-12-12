@@ -3,6 +3,7 @@ package toolsearch
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"slices"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 )
@@ -13,34 +14,52 @@ import (
 func Payload(tools []provider.Tool) ([]byte, error) {
 	items := make([]map[string]any, 0, len(tools))
 	for _, tool := range tools {
-		item := map[string]any{"type": "function", "name": tool.Name, "defer_loading": true}
-		if tool.Description != "" {
-			item["description"] = tool.Description
-		}
-		if tool.Parameters != nil {
-			item["parameters"] = tool.Parameters
-		}
-		if tool.Strict != nil {
-			item["strict"] = *tool.Strict
-		}
-		if len(tool.Tools) > 0 {
+		item := map[string]any{"name": tool.Name}
+		if len(tool.Tools) == 0 {
+			item["type"] = "function"
+			setDefinition(item, tool)
+		} else {
 			children, err := Payload(tool.Tools)
 			if err != nil {
 				return nil, err
 			}
 			item["type"], item["tools"] = "namespace", jsontext.Value(children)
-			delete(item, "defer_loading")
+			if tool.Description != "" {
+				item["description"] = tool.Description
+			}
 		}
 		items = append(items, item)
 	}
 	return json.Marshal(items, json.Deterministic(true))
 }
 
-func Resolve(tools, catalog []provider.Tool) []provider.Tool {
+// Use the same fields for inline definitions and expanded references.
+func setDefinition(item map[string]any, tool provider.Tool) {
+	item["defer_loading"] = true
+	if tool.Description != "" {
+		item["description"] = tool.Description
+	}
+	if tool.Parameters != nil {
+		item["parameters"] = tool.Parameters
+	}
+	if tool.Strict != nil {
+		item["strict"] = *tool.Strict
+	}
+	if tool.Async != nil {
+		item["async"] = *tool.Async
+	}
+}
+
+func indexCatalog(catalog []provider.Tool) map[string]provider.Tool {
 	definitions := map[string]provider.Tool{}
 	for _, tool := range provider.FlattenTools(catalog) {
 		definitions[tool.Name] = tool
 	}
+	return definitions
+}
+
+func Resolve(tools, catalog []provider.Tool) []provider.Tool {
+	definitions := indexCatalog(catalog)
 	result := make([]provider.Tool, len(tools))
 	for i, tool := range tools {
 		if len(tool.Tools) > 0 {
@@ -55,11 +74,43 @@ func Resolve(tools, catalog []provider.Tool) []provider.Tool {
 	return result
 }
 
-func ResolveResults(messages []provider.Message, catalog []provider.Tool) ([]provider.Message, error) {
-	definitions := map[string]provider.Tool{}
-	for _, tool := range provider.FlattenTools(catalog) {
-		definitions[tool.Name] = tool
+func hasSearchHistory(messages []provider.Message) bool {
+	for _, message := range messages {
+		for i := range message.Content {
+			p := &message.Content[i]
+			if p.ToolCall != nil && p.ToolCall.Kind == provider.ToolKindToolSearch ||
+				p.ToolResult != nil && p.ToolResult.Kind == provider.ToolKindToolSearch {
+				return true
+			}
+		}
 	}
+	return false
+}
+
+// HasAsyncResults checks declarations supplied by a search, which need not
+// appear in the request's top-level tools.
+func HasAsyncResults(messages []provider.Message) bool {
+	for _, message := range messages {
+		for i := range message.Content {
+			result := message.Content[i].ToolResult
+			if result == nil || result.Kind != provider.ToolKindToolSearch {
+				continue
+			}
+			for _, tool := range provider.FlattenTools(Tools(result.Payload)) {
+				if tool.Async != nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func ResolveResults(messages []provider.Message, catalog []provider.Tool) ([]provider.Message, error) {
+	if !hasSearchHistory(messages) {
+		return messages, nil
+	}
+	definitions := indexCatalog(catalog)
 	aliases := provider.ToolAliases(catalog)
 	namespaces := map[string]provider.Tool{}
 	for _, tool := range catalog {
@@ -71,7 +122,7 @@ func ResolveResults(messages []provider.Message, catalog []provider.Tool) ([]pro
 	for i, message := range messages {
 		message.Content = append([]provider.Content(nil), message.Content...)
 		for j, part := range message.Content {
-			if output := part.ToolResult; output != nil && output.Kind == provider.ToolKindToolSearch && !output.IsError {
+			if output := part.ToolResult; output != nil && output.Kind == provider.ToolKindToolSearch && output.Status == provider.ToolResultCompleted {
 				copy := *output
 				var items []map[string]any
 				if err := decodeJSON(output.Payload, &items); err != nil {
@@ -89,12 +140,7 @@ func ResolveResults(messages []provider.Message, catalog []provider.Tool) ([]pro
 					}
 					name, _ := item["name"].(string)
 					if definition, ok := definitions[name]; ok && item["parameters"] == nil {
-						item["parameters"] = definition.Parameters
-						item["description"] = definition.Description
-						if definition.Strict != nil {
-							item["strict"] = *definition.Strict
-						}
-						item["defer_loading"] = true
+						setDefinition(item, definition)
 						changed = true
 					}
 					if alias, ok := aliases[name]; ok {
@@ -160,9 +206,12 @@ func Inline(messages []provider.Message, options *provider.CompleteOptions) ([]p
 	if options == nil {
 		return messages, &provider.CompleteOptions{}
 	}
+	history := hasSearchHistory(messages)
+	if !history && !needsInline(options.Tools) {
+		return messages, options
+	}
 	cloned := *options
 	cloned.Tools = nil
-	defined := map[string]bool{}
 	for _, tool := range options.Tools {
 		if tool.Kind == provider.ToolKindToolSearch {
 			if tool.Execution != "client" {
@@ -170,11 +219,19 @@ func Inline(messages []provider.Message, options *provider.CompleteOptions) ([]p
 			}
 			tool = FunctionTool(tool)
 		}
-		cloned.Tools = append(cloned.Tools, tool)
-		for _, flat := range provider.FlattenTools([]provider.Tool{tool}) {
-			defined[flat.Name] = true
+		tool.Deferred = nil
+		if len(tool.Tools) > 0 {
+			tool.Tools = slices.Clone(tool.Tools)
+			for i := range tool.Tools {
+				tool.Tools[i].Deferred = nil
+			}
 		}
+		cloned.Tools = append(cloned.Tools, tool)
 	}
+	if !history {
+		return messages, &cloned
+	}
+	defined := indexCatalog(cloned.Tools)
 	result := make([]provider.Message, 0, len(messages))
 	for _, message := range messages {
 		var content []provider.Content
@@ -189,9 +246,10 @@ func Inline(messages []provider.Message, options *provider.CompleteOptions) ([]p
 			}
 			if output := part.ToolResult; output != nil && output.Kind == provider.ToolKindToolSearch {
 				for _, tool := range provider.FlattenTools(Resolve(Tools(output.Payload), options.Tools)) {
-					if !defined[tool.Name] && tool.Parameters != nil {
+					if _, ok := defined[tool.Name]; !ok && tool.Parameters != nil {
+						tool.Deferred = nil
 						cloned.Tools = append(cloned.Tools, tool)
-						defined[tool.Name] = true
+						defined[tool.Name] = tool
 					}
 				}
 				if output.Execution != "client" {
@@ -210,4 +268,13 @@ func Inline(messages []provider.Message, options *provider.CompleteOptions) ([]p
 		}
 	}
 	return result, &cloned
+}
+
+func needsInline(tools []provider.Tool) bool {
+	for _, tool := range tools {
+		if tool.Kind == provider.ToolKindToolSearch || tool.Deferred != nil || needsInline(tool.Tools) {
+			return true
+		}
+	}
+	return false
 }

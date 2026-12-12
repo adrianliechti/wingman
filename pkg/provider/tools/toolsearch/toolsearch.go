@@ -16,6 +16,28 @@ import (
 
 const Name = "tool_search"
 
+// Result translates a finished Responses tool_search_output. An incomplete
+// search is terminal and must not make its partial definitions available.
+func Result(id, execution, status string, payload []byte) provider.ToolResult {
+	result := provider.ToolResult{ID: id, Kind: provider.ToolKindToolSearch, Execution: execution, Payload: payload}
+	if status == "incomplete" {
+		result.Status = provider.ToolResultFailed
+		result.Payload = nil
+	}
+	return result
+}
+
+// Output maps a terminal search back to the Responses status and tools array.
+func Output(result provider.ToolResult) (status string, tools []byte) {
+	if result.Status == provider.ToolResultFailed {
+		return "incomplete", []byte("[]")
+	}
+	if len(result.Payload) == 0 {
+		return "completed", []byte("[]")
+	}
+	return "completed", result.Payload
+}
+
 // FunctionTool renders a client-executed tool_search tool as a plain function
 // tool, for backends without a native equivalent.
 func FunctionTool(t provider.Tool) provider.Tool {
@@ -48,65 +70,49 @@ func FunctionTool(t provider.Tool) provider.Tool {
 	}
 }
 
-// Tools decodes a tool_search_output payload (a list of tools in the OpenAI
-// Responses wire format) into provider tools.
+type function struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+	Strict      *bool          `json:"strict"`
+	Async       *bool          `json:"async"`
+}
+
+func (f function) tool() provider.Tool {
+	return provider.Tool{
+		Name: f.Name, Description: f.Description, Parameters: f.Parameters,
+		Strict: f.Strict, Async: f.Async,
+	}
+}
+
+// Tools decodes the top-level and namespaced functions in a tool_search_output.
 func Tools(payload []byte) []provider.Tool {
 	var raw []struct {
-		Type        string         `json:"type"`
-		Name        string         `json:"name"`
-		Description string         `json:"description"`
-		Parameters  map[string]any `json:"parameters"`
-		Strict      *bool          `json:"strict"`
-
-		Tools []struct {
-			Name        string         `json:"name"`
-			Description string         `json:"description"`
-			Parameters  map[string]any `json:"parameters"`
-			Strict      *bool          `json:"strict"`
-		} `json:"tools"`
+		function
+		Type  string     `json:"type"`
+		Tools []function `json:"tools"`
 	}
-
 	if err := decodeJSON(payload, &raw); err != nil {
 		return nil
 	}
 
 	var result []provider.Tool
-
 	for _, t := range raw {
-		if t.Type == "namespace" {
-			namespace := provider.Tool{
-				Name:        t.Name,
-				Description: t.Description,
+		if t.Type != "namespace" {
+			if t.Name != "" {
+				result = append(result, t.tool())
 			}
-
-			for _, inner := range t.Tools {
-				namespace.Tools = append(namespace.Tools, provider.Tool{
-					Name:        inner.Name,
-					Description: inner.Description,
-					Parameters:  inner.Parameters,
-					Strict:      inner.Strict,
-				})
-			}
-
-			if len(namespace.Tools) > 0 {
-				result = append(result, namespace)
-			}
-
 			continue
 		}
-
-		if t.Name == "" {
+		if len(t.Tools) == 0 {
 			continue
 		}
-
-		result = append(result, provider.Tool{
-			Name:        t.Name,
-			Description: t.Description,
-			Parameters:  t.Parameters,
-			Strict:      t.Strict,
-		})
+		namespace := provider.Tool{Name: t.Name, Description: t.Description}
+		for _, child := range t.Tools {
+			namespace.Tools = append(namespace.Tools, child.tool())
+		}
+		result = append(result, namespace)
 	}
-
 	return result
 }
 

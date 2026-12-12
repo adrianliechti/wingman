@@ -188,10 +188,10 @@ func TestResponderInput_ApplyPatchReplayFailed(t *testing.T) {
 			Role: provider.MessageRoleUser,
 			Content: []provider.Content{
 				provider.ToolResultContent(provider.ToolResult{
-					ID:      "call_1",
-					Kind:    provider.ToolKindTextEditor,
-					IsError: true,
-					Parts:   []provider.Part{{Text: "Could not apply patch to main.go - file not found"}},
+					ID:     "call_1",
+					Kind:   provider.ToolKindTextEditor,
+					Status: provider.ToolResultFailed,
+					Parts:  []provider.Part{{Text: "Could not apply patch to main.go - file not found"}},
 				}),
 			},
 		},
@@ -316,6 +316,7 @@ func TestResponderTools_ApplyPatchFreeformPassthrough(t *testing.T) {
 		Tools: []provider.Tool{{
 			Kind:   provider.ToolKindTextEditor,
 			Name:   texteditor.NameApplyPatch,
+			Async:  new(true),
 			Format: &provider.ToolFormat{Type: "grammar", Syntax: "lark", Definition: "start: x"},
 		}},
 	}
@@ -326,6 +327,7 @@ func TestResponderTools_ApplyPatchFreeformPassthrough(t *testing.T) {
 			Content: []provider.Content{
 				provider.ToolCallContent(provider.ToolCall{
 					ID:        "call_patch_multi",
+					Async:     true,
 					Kind:      provider.ToolKindTextEditor,
 					Name:      texteditor.NameApplyPatch,
 					Arguments: multiFileEnvelope,
@@ -347,7 +349,7 @@ func TestResponderTools_ApplyPatchFreeformPassthrough(t *testing.T) {
 	body := responsesRequestBody(t, responder, messages, options)
 
 	tools := requestTools(t, body)
-	if len(tools) != 1 || tools[0]["type"] != "custom" || tools[0]["name"] != "apply_patch" {
+	if len(tools) != 1 || tools[0]["type"] != "custom" || tools[0]["name"] != "apply_patch" || tools[0]["async"] != true {
 		t.Fatalf("tools = %+v, want custom apply_patch passthrough", tools)
 	}
 
@@ -357,7 +359,7 @@ func TestResponderTools_ApplyPatchFreeformPassthrough(t *testing.T) {
 	}
 
 	call := items[0].(map[string]any)
-	if call["type"] != "custom_tool_call" || call["input"] != multiFileEnvelope {
+	if call["type"] != "custom_tool_call" || call["input"] != multiFileEnvelope || call["async"] != true {
 		t.Fatalf("call item = %+v", call)
 	}
 

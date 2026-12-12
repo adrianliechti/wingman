@@ -71,8 +71,8 @@ type Tool struct {
 	Description string
 
 	Strict   *bool
-	Deferred *bool
-	Async    *bool
+	Deferred *bool // Load the schema on discovery.
+	Async    *bool // Allow a later result. Nil keeps the provider default.
 
 	Execution  string
 	Parameters map[string]any
@@ -82,7 +82,8 @@ type Tool struct {
 	Format  *ToolFormat
 	Display *Display
 
-	MaxCharacters int
+	MaxCharacters  int
+	MaxWaitSeconds *int
 }
 
 type ToolFormat struct {
@@ -100,6 +101,7 @@ const (
 	ToolKindComputer   ToolKind = "computer"
 	ToolKindShell      ToolKind = "shell"
 	ToolKindToolSearch ToolKind = "tool_search"
+	ToolKindWait       ToolKind = "wait"
 )
 
 type Display struct {
@@ -111,12 +113,20 @@ type Display struct {
 	Environment string
 }
 
+// ToolResultStatus describes one result. Only a running result leaves the
+// call open for further updates on the same ID.
+type ToolResultStatus uint8
+
+const (
+	ToolResultCompleted ToolResultStatus = iota // The zero value is a successful final result.
+	ToolResultRunning
+	ToolResultFailed
+)
+
 type ToolResult struct {
-	ID string
-
-	Kind ToolKind
-
-	IsError bool
+	ID     string
+	Kind   ToolKind
+	Status ToolResultStatus
 
 	// Execution is set on tool_search_output results to indicate "server"
 	// (hosted) or "client" (BYOT) execution.

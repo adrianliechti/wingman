@@ -10,11 +10,8 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
+	"github.com/adrianliechti/wingman/pkg/provider/tools"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
 	"github.com/google/uuid"
 	"github.com/openai/openai-go/v4"
@@ -45,10 +42,12 @@ func NewCompleter(url, model string, options ...Option) (*Completer, error) {
 }
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+	adapter := tools.Adapter{}
+	return adapter.Complete(ctx, messages, options, c.complete)
+}
+
+func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
 	return func(yield func(*provider.Completion, error) bool) {
-		if options == nil {
-			options = new(provider.CompleteOptions)
-		}
 		emitted := false
 		forward := yield
 		yield = func(delta *provider.Completion, err error) bool {
@@ -215,7 +214,7 @@ func (c *Completer) Complete(ctx context.Context, messages []provider.Message, o
 			if !emitted && req.ServiceTier != "" && unsupportedTier(err) {
 				fallback := *options
 				fallback.Tier = ""
-				c.Complete(ctx, messages, &fallback)(yield)
+				c.complete(ctx, messages, &fallback)(yield)
 				return
 			}
 			yield(nil, convertError(err))
@@ -235,7 +234,6 @@ func (c *Completer) Complete(ctx context.Context, messages []provider.Message, o
 func (c *Completer) convertCompletionRequest(input []provider.Message, options *provider.CompleteOptions) (*openai.ChatCompletionNewParams, error) {
 	input = provider.ResolveInstructions(input)
 	input, options = provider.ResolveConfigurationUpdates(input, options)
-	input, options = toolsearch.Inline(input, options)
 	tools, err := convertTools(provider.FlattenTools(options.Tools))
 
 	if err != nil {
@@ -543,32 +541,13 @@ func toFileContentPart(file *provider.File) (openai.ChatCompletionContentPartUni
 	}
 }
 
-func convertTools(tools []provider.Tool) ([]openai.ChatCompletionToolUnionParam, error) {
+func convertTools(definitions []provider.Tool) ([]openai.ChatCompletionToolUnionParam, error) {
 	var result []openai.ChatCompletionToolUnionParam
 
-	for _, t := range tools {
-		if t.Kind == provider.ToolKindTextEditor {
-			// no native editor tool at the Chat Completions wire — emulate as a
-			// function tool in the client's dialect
-			t = texteditor.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindComputer {
-			t = computeruse.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindShell {
-			t = shell.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindCustom {
-			// Chat Completions has no freeform tool type — carry the text in a
-			// single string parameter and unwrap it at the stream boundary
-			t = custom.FunctionTool(t)
-		}
-
-		if t.Kind != provider.ToolKindFunction {
-			return nil, provider.UnsupportedToolError(t)
+	for _, t := range definitions {
+		t, err := tools.Function(t)
+		if err != nil {
+			return nil, err
 		}
 
 		if t.Name == "" {
@@ -581,7 +560,7 @@ func convertTools(tools []provider.Tool) ([]openai.ChatCompletionToolUnionParam,
 			parameters = ensureStrictSchema(parameters)
 		}
 
-		parameters, err := schemaFields(parameters)
+		parameters, err = schemaFields(parameters)
 		if err != nil {
 			return nil, err
 		}

@@ -7,7 +7,6 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/openai"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 )
 
 var _ provider.Completer = (*Completer)(nil)
@@ -59,7 +58,6 @@ func (c *Completer) Complete(ctx context.Context, messages []provider.Message, o
 	}
 	messages = provider.ResolveInstructions(messages)
 	messages, options = provider.ResolveConfigurationUpdates(messages, options)
-	messages, options = toolsearch.Inline(messages, options)
 	messages = consolidateSystemMessages(messages)
 	return c.responder.Complete(ctx, messages, options)
 }

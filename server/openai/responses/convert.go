@@ -13,6 +13,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 	"github.com/adrianliechti/wingman/pkg/tool"
 	"github.com/adrianliechti/wingman/server/files"
 	"github.com/adrianliechti/wingman/server/openai/shared"
@@ -312,12 +313,11 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 				return nil, err
 			}
 
-			pendingResults = append(pendingResults, provider.ToolResultContent(provider.ToolResult{
-				ID:      output.CallID,
-				Kind:    provider.ToolKindTextEditor,
-				IsError: output.Status == "failed",
-				Parts:   parts,
-			}))
+			result := provider.ToolResult{ID: output.CallID, Kind: provider.ToolKindTextEditor, Parts: parts}
+			if output.Status == "failed" {
+				result.Status = provider.ToolResultFailed
+			}
+			pendingResults = append(pendingResults, provider.ToolResultContent(result))
 
 		case InputItemTypeCustomToolCall:
 			if item.InputCustomToolCall == nil {
@@ -513,12 +513,8 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 				id = searchCallID
 			}
 
-			pendingResults = append(pendingResults, provider.ToolResultContent(provider.ToolResult{
-				ID:        id,
-				Kind:      provider.ToolKindToolSearch,
-				Execution: output.Execution,
-				Payload:   []byte(output.Tools),
-			}))
+			result := toolsearch.Result(id, output.Execution, output.Status, output.Tools)
+			pendingResults = append(pendingResults, provider.ToolResultContent(result))
 
 		case InputItemTypeCompactionTrigger:
 			flushCalls()
@@ -589,56 +585,48 @@ func missingNamespaceToolName(index, inner int) error {
 	}
 }
 
+// Functions and custom tools carry the same execution and discovery
+// settings at the top level and inside a namespace.
+func clientTool(t Tool) provider.Tool {
+	result := provider.Tool{
+		Name: t.Name, Description: t.Description,
+		Deferred: t.DeferLoading, Async: t.Async,
+	}
+	if t.Type == ToolTypeCustom {
+		result.Kind = provider.ToolKindCustom
+		if t.Format != nil {
+			result.Format = &provider.ToolFormat{
+				Type: t.Format.Type, Syntax: t.Format.Syntax, Definition: t.Format.Definition,
+			}
+		}
+	} else {
+		result.Strict = t.Strict
+		result.Parameters = tool.NormalizeSchema(t.Parameters)
+	}
+	return result
+}
+
 func toTools(tools []Tool) ([]provider.Tool, error) {
 	var result []provider.Tool
 
 	for i, t := range tools {
 		switch t.Type {
-		case ToolTypeFunction:
+		case ToolTypeFunction, ToolTypeCustom:
 			if t.Name == "" {
 				return nil, missingToolName(i)
 			}
-			result = append(result, provider.Tool{
-				Name:        t.Name,
-				Description: t.Description,
-				Strict:      t.Strict,
-				Deferred:    t.DeferLoading,
-				Async:       t.Async,
-				Parameters:  tool.NormalizeSchema(t.Parameters),
-			})
+			converted := clientTool(t)
+			// Codex's top-level freeform patch tool keeps its grammar.
+			if t.Type == ToolTypeCustom && t.Name == texteditor.NameApplyPatch {
+				converted.Kind = provider.ToolKindTextEditor
+			}
+			result = append(result, converted)
 
 		case ToolTypeApplyPatch:
 			result = append(result, provider.Tool{
 				Name: "apply_patch",
 				Kind: provider.ToolKindTextEditor,
 			})
-
-		case ToolTypeCustom:
-			if t.Name == "" {
-				return nil, missingToolName(i)
-			}
-			kind := provider.ToolKindCustom
-			if t.Name == "apply_patch" {
-				kind = provider.ToolKindTextEditor
-			}
-			tool := provider.Tool{
-				Name:        t.Name,
-				Description: t.Description,
-				Kind:        kind,
-				Deferred:    t.DeferLoading,
-				Async:       t.Async,
-			}
-			// kept for apply_patch too: the format marks the freeform (Codex)
-			// declaration, which providers with a native custom tool pass
-			// through so multi-file envelopes survive verbatim
-			if t.Format != nil {
-				tool.Format = &provider.ToolFormat{
-					Type:       t.Format.Type,
-					Syntax:     t.Format.Syntax,
-					Definition: t.Format.Definition,
-				}
-			}
-			result = append(result, tool)
 
 		case ToolTypeComputer:
 			result = append(result, provider.Tool{
@@ -686,37 +674,11 @@ func toTools(tools []Tool) ([]provider.Tool, error) {
 			var children []provider.Tool
 			for j, inner := range t.Tools {
 				switch inner.Type {
-				case ToolTypeFunction, "":
+				case ToolTypeFunction, ToolTypeCustom, "":
 					if inner.Name == "" {
 						return nil, missingNamespaceToolName(i, j)
 					}
-					children = append(children, provider.Tool{
-						Name:        inner.Name,
-						Description: inner.Description,
-						Strict:      inner.Strict,
-						Deferred:    inner.DeferLoading,
-						Async:       inner.Async,
-						Parameters:  tool.NormalizeSchema(inner.Parameters),
-					})
-				case ToolTypeCustom:
-					if inner.Name == "" {
-						return nil, missingNamespaceToolName(i, j)
-					}
-					custom := provider.Tool{
-						Name:        inner.Name,
-						Description: inner.Description,
-						Kind:        provider.ToolKindCustom,
-						Deferred:    inner.DeferLoading,
-						Async:       inner.Async,
-					}
-					if inner.Format != nil {
-						custom.Format = &provider.ToolFormat{
-							Type:       inner.Format.Type,
-							Syntax:     inner.Format.Syntax,
-							Definition: inner.Format.Definition,
-						}
-					}
-					children = append(children, custom)
+					children = append(children, clientTool(inner))
 				}
 			}
 			if len(children) == 0 {
@@ -997,14 +959,7 @@ func toolCallToToolSearchCall(call provider.ToolCall, status string) *ToolSearch
 }
 
 func toolResultToToolSearchOutput(result provider.ToolResult) *InputToolSearchOutput {
-	status := "completed"
-	tools := result.Payload
-	if len(tools) == 0 || result.IsError {
-		tools = []byte("[]")
-	}
-	if result.IsError {
-		status = "incomplete"
-	}
+	status, tools := toolsearch.Output(result)
 	execution := result.Execution
 	if execution == "" {
 		execution = "server"

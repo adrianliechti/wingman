@@ -111,7 +111,8 @@ type ContentBlockParam struct {
 	// For tool_result blocks (in user messages)
 	ToolUseID string `json:"tool_use_id,omitzero"`
 	Content   any    `json:"content,omitzero"` // string or []ContentBlockParam
-	IsError   bool   `json:"is_error,omitzero"`
+	IsError   *bool  `json:"is_error,omitzero"`
+	Status    string `json:"status,omitzero"`
 
 	// For thinking blocks (assistant messages, reasoning round-trip)
 	Thinking  string `json:"thinking,omitzero"`
@@ -176,7 +177,8 @@ type ToolParam struct {
 	InputSchema map[string]any `json:"input_schema,omitempty"`
 	Strict      *bool          `json:"strict,omitzero"`
 
-	DeferLoading bool `json:"defer_loading,omitzero"`
+	DeferLoading   bool `json:"defer_loading,omitzero"`
+	MaxWaitSeconds *int `json:"max_wait_seconds,omitzero"`
 
 	// For computer_* tool types
 	DisplayWidthPx  int `json:"display_width_px,omitzero"`

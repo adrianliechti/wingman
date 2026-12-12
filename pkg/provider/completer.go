@@ -232,7 +232,8 @@ const (
 )
 
 type ToolCall struct {
-	ID    string
+	ID string
+	// Async allows a later result. It does not say whether the call has finished.
 	Async bool
 
 	Kind ToolKind

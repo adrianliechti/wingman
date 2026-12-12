@@ -8,10 +8,8 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
+	"github.com/adrianliechti/wingman/pkg/provider/tools"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
 
 	"google.golang.org/genai/interactions/models/interactions"
 )
@@ -277,7 +275,7 @@ func convertMessages(messages []provider.Message) ([]interactions.Step, error) {
 					output = interactions.NewFunctionResultStepResultUnion(parts)
 				}
 				response := interactions.FunctionResultStep{
-					CallID: id, IsError: new(result.IsError),
+					CallID: id, IsError: new(result.Status == provider.ToolResultFailed),
 					Result: output,
 				}
 				if name != "" {
@@ -364,21 +362,12 @@ func fileContent(file *provider.File) (interactions.Content, error) {
 	}
 }
 
-func convertTools(tools []provider.Tool) ([]interactions.Tool, error) {
+func convertTools(definitions []provider.Tool) ([]interactions.Tool, error) {
 	var functions []interactions.Tool
-	for _, tool := range tools {
-		switch tool.Kind {
-		case provider.ToolKindTextEditor:
-			tool = texteditor.FunctionTool(tool)
-		case provider.ToolKindComputer:
-			tool = computeruse.FunctionTool(tool)
-		case provider.ToolKindShell:
-			tool = shell.FunctionTool(tool)
-		case provider.ToolKindCustom:
-			tool = custom.FunctionTool(tool)
-		}
-		if tool.Kind != provider.ToolKindFunction {
-			return nil, provider.UnsupportedToolError(tool)
+	for _, tool := range definitions {
+		tool, err := tools.Function(tool)
+		if err != nil {
+			return nil, err
 		}
 		functions = append(functions, interactions.NewTool(interactions.Function{
 			Name: new(tool.Name), Description: new(tool.Description), Parameters: tool.Parameters,

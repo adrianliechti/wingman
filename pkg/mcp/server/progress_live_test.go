@@ -21,7 +21,6 @@ import (
 	"github.com/adrianliechti/wingman/pkg/researcher/anthropic"
 	"github.com/adrianliechti/wingman/pkg/researcher/exa"
 	"github.com/adrianliechti/wingman/pkg/researcher/openai"
-	"github.com/adrianliechti/wingman/pkg/researcher/perplexity"
 	scrapeexa "github.com/adrianliechti/wingman/pkg/scraper/exa"
 	searchexa "github.com/adrianliechti/wingman/pkg/searcher/exa"
 	"github.com/adrianliechti/wingman/pkg/tool/research"
@@ -108,7 +107,6 @@ func TestLiveResearchProgress(t *testing.T) {
 		{"anthropic", "ANTHROPIC_API_KEY", func(key string) (researcher.Provider, error) {
 			return anthropic.New(key, anthropic.WithModel(claudeModel))
 		}},
-		{"perplexity", "PERPLEXITY_API_KEY", func(key string) (researcher.Provider, error) { return perplexity.New(key) }},
 		{"exa", "EXA_API_KEY", func(key string) (researcher.Provider, error) { return exa.New(key) }},
 		{"agent", "OPENAI_API_KEY", func(key string) (researcher.Provider, error) {
 			completer, err := modelopenai.NewResponder("https://api.openai.com/v1/", model, modelopenai.WithToken(key))

@@ -31,7 +31,7 @@ func ParseToolSearchResult(id string, data []byte, catalog []provider.Tool) (pro
 		result.Payload = payload
 		return result, err
 	case "tool_search_tool_result_error":
-		result.IsError = true
+		result.Status = provider.ToolResultFailed
 		result.Payload, _ = json.Marshal(map[string]string{"code": string(content.ErrorCode), "message": content.ErrorMessage})
 		result.Parts = []provider.Part{{Text: content.ErrorMessage}}
 		return result, nil
@@ -41,7 +41,7 @@ func ParseToolSearchResult(id string, data []byte, catalog []provider.Tool) (pro
 }
 
 func ToolSearchResultContent(result provider.ToolResult) anthropic.BetaToolSearchToolResultBlockParamContentUnion {
-	if result.IsError {
+	if result.Status == provider.ToolResultFailed {
 		var detail struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`

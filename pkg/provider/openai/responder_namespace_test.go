@@ -20,6 +20,7 @@ func TestResponderTools_NamespaceCustomChild(t *testing.T) {
 					{
 						Kind:        provider.ToolKindCustom,
 						Name:        "exec",
+						Async:       new(true),
 						Description: "Run JavaScript code.",
 						Format: &provider.ToolFormat{
 							Type:       "grammar",
@@ -29,6 +30,7 @@ func TestResponderTools_NamespaceCustomChild(t *testing.T) {
 					},
 					{
 						Name:        "wait",
+						Async:       new(false),
 						Description: "Waits on a yielded exec cell.",
 						Parameters:  map[string]any{"type": "object"},
 					},
@@ -61,7 +63,7 @@ func TestResponderTools_NamespaceCustomChild(t *testing.T) {
 	}
 
 	exec := byName["exec"]
-	if exec == nil || exec["type"] != "custom" {
+	if exec == nil || exec["type"] != "custom" || exec["async"] != true {
 		t.Fatalf("exec child: %+v", exec)
 	}
 	format := exec["format"].(map[string]any)
@@ -70,7 +72,7 @@ func TestResponderTools_NamespaceCustomChild(t *testing.T) {
 	}
 
 	wait := byName["wait"]
-	if wait == nil || wait["type"] != "function" {
+	if wait == nil || wait["type"] != "function" || wait["async"] != false {
 		t.Fatalf("wait child: %+v", wait)
 	}
 }

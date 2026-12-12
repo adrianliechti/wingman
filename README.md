@@ -859,7 +859,7 @@ scrapers:
 
 #### Researchers
 
-Run an end-to-end research workflow. Types: `exa`, `openai`, `anthropic`, `perplexity`, `custom`, or the built-in `agent` that orchestrates your own model with a searcher + scraper.
+Run an end-to-end research workflow with `exa`, `openai`, `anthropic`, or `custom`. The built-in `agent` can also coordinate your own model, searcher and scraper.
 
 ```yaml
 researchers:
@@ -1174,11 +1174,10 @@ Clients can include `_meta.progressToken` in `tools/call` to receive `notificati
 | `agent` | Planning, search queries and source URLs, retrieval counts, evidence review. |
 | `openai` | Queue/planning, native web search stages, queries and page URLs when supplied by the API, report drafting. The completed response supplies the report and citations. |
 | `anthropic` | Search queries, fetched URLs, search results and tool errors, code analysis, report drafting. Paused server-tool turns continue automatically; cited fetch documents retain their source URLs. |
-| `perplexity` | Source discovery counts, analysis, report drafting. Reasoning text is omitted and numbered citations retain their source URLs. |
 | `exa` | Search/synthesis, streamed report drafting and character milestones, source counts. Non-streaming responses remain supported. |
 | `custom` | Waiting for the remote report. The existing unary gRPC protocol supplies no intermediate events. |
 
-The streaming providers stop when the consumer ends iteration and report incomplete or truncated streams as errors. OpenAI and Perplexity honor the configured `model`.
+The streaming providers stop when the consumer ends iteration and report incomplete or truncated streams as errors. OpenAI honors the configured `model`.
 
 ```json
 {
@@ -1239,7 +1238,7 @@ Live comparison on 2026-10-13, using two runs of each task over HTTP MCP (all ti
 | Hosted Exa deep-reasoning | 7.8–9.9 s | 11.8–14.1 s | 2/4; unrelated source URLs |
 | Hosted Anthropic, claude-sonnet-4-6 | 10.5–10.9 s | 25.3–27.2 s | 2/4; both broader reports too long |
 
-Manual review found additional issues outside the literal grader: Exa overstated disconnect handling from SHOULD NOT to MUST NOT, Anthropic described SSE and resumability recommendations as stronger requirements, and one OpenAI paragraph attached a cancellation citation to a transport-specific disconnect claim. Both production-agent broader reports kept the normative distinctions and cited the relevant sources. Perplexity was not tested live because no API key was available. These are small-sample observations, not universal provider rankings. The routing evaluation used the actual `config.yaml` instructions: 24/24 initial mode choices passed; after correcting invented dates and batch-query syntax observed in earlier runs, all 24 argument checks passed too.
+Manual review found additional issues outside the literal grader: Exa overstated disconnect handling from SHOULD NOT to MUST NOT, Anthropic described SSE and resumability recommendations as stronger requirements, and one OpenAI paragraph attached a cancellation citation to a transport-specific disconnect claim. Both production-agent broader reports kept the normative distinctions and cited the relevant sources. These are small-sample observations, not universal provider rankings. The routing evaluation used the actual `config.yaml` instructions: 24/24 initial mode choices passed; after correcting invented dates and batch-query syntax observed in earlier runs, all 24 argument checks passed too.
 
 Exa extraction is independent of tool context limits. `web_fetch` receives all returned Exa text before applying local pagination or passage selection. The agent uses 6,000-character reads and can select evidence anywhere in the extracted document or continue with `start_index`. Exa can still omit page sections upstream: on Blick, full/HTML/section options mostly added image markup without recovering missing headlines. A longer MCP transports page returned 12,326 characters with both default and full extraction. The production scraper remains Exa with no fallback. Compare extraction modes with `EXA_EXTRACTION_LIVE=1 EXA_EXTRACTION_URL=https://example.com go test ./pkg/scraper/exa -run TestLiveExtractionModes -v`; set `EXA_EXTRACTION_OUTPUT` to save the source text and timings.
 

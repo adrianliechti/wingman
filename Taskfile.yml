@@ -78,6 +78,15 @@ tasks:
     cmds:
       - go test -v -count=1 -timeout 15m ./server -run 'TestSDKReasoningReplayLive|TestUpstreamErrorKindLive'
 
+  test:async:
+    desc: Check async tool calls and late results against paid live APIs
+    dotenv: ['.env']
+    env:
+      PROTOCOL_REFERENCE_LIVE: '1'
+      WINGMAN_ASYNC_REALTIME_LIVE: '1'
+    cmds:
+      - go test -v -count=1 -timeout 5m ./test/protocol ./server/openai/realtime -run '^TestLiveAsync(Completers|Realtime)$'
+
   test:compatibility:
     desc: Compare current API contracts against OpenAI, Anthropic, and local Wingman
     dotenv: ['.env']

@@ -17,6 +17,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/internal/claude"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/schema"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/toolid"
+	"github.com/adrianliechti/wingman/pkg/provider/tools"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
@@ -57,11 +58,15 @@ func NewCompleter(url, model string, options ...Option) (*Completer, error) {
 }
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	return func(yield func(*provider.Completion, error) bool) {
-		if options == nil {
-			options = new(provider.CompleteOptions)
-		}
+	adapter := tools.Adapter{NativeSearch: claude.MatchesModel(c.model, claude.ToolSearchModels)}
+	if claude.MatchesModel(c.model, claude.AsyncToolModels) {
+		adapter.Async = provider.AsyncByResult
+	}
+	return adapter.Complete(ctx, messages, options, c.complete)
+}
 
+func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+	return func(yield func(*provider.Completion, error) bool) {
 		req, err := c.convertMessageRequest(messages, options)
 
 		if err != nil {
@@ -834,7 +839,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 								{OfText: &anthropic.BetaTextBlockParam{Text: string(c.ToolResult.Payload)}},
 							},
 						}
-						if c.ToolResult.IsError {
+						if c.ToolResult.Status == provider.ToolResultFailed {
 							result.IsError = anthropic.Bool(true)
 						}
 						if mark(c) {
@@ -890,7 +895,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 						}
 					}
 
-					if len(parts) == 0 {
+					if len(parts) == 0 && c.ToolResult.Status != provider.ToolResultRunning {
 						parts = []anthropic.BetaToolResultBlockParamContentUnion{
 							{OfText: &anthropic.BetaTextBlockParam{Text: ""}},
 						}
@@ -900,7 +905,10 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 						ToolUseID: toolid.Sanitize(c.ToolResult.ID, 128),
 						Content:   parts,
 					}
-					if c.ToolResult.IsError {
+					switch c.ToolResult.Status {
+					case provider.ToolResultRunning:
+						result.Status = anthropic.BetaToolResultBlockParamStatusRunning
+					case provider.ToolResultFailed:
 						result.IsError = anthropic.Bool(true)
 					}
 					if mark(c) {
@@ -1031,6 +1039,14 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 	}
 
 	for _, t := range toolList {
+		if t.Kind == provider.ToolKindWait {
+			wait := &anthropic.BetaWaitTool20261101Param{}
+			if t.MaxWaitSeconds != nil {
+				wait.MaxWaitSeconds = anthropic.Int(int64(*t.MaxWaitSeconds))
+			}
+			tools = append(tools, anthropic.BetaToolUnionParam{OfWaitTool20261101: wait})
+			continue
+		}
 		if t.Kind == provider.ToolKindToolSearch {
 			if t.Execution == "client" {
 				t = toolsearch.FunctionTool(t)

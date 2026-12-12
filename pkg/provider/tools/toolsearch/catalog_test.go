@@ -24,17 +24,31 @@ func TestResolveReferencesPreservesLoadedDefinitions(t *testing.T) {
 	}
 	result := provider.ToolResult{Kind: provider.ToolKindToolSearch, Payload: []byte(`[{"type":"function","name":"lookup"}]`)}
 	input := []provider.Message{{Content: []provider.Content{provider.ToolResultContent(result)}}}
-	resolved, err := ResolveResults(input, []provider.Tool{{Name: "lookup", Parameters: map[string]any{"type": "object"}}})
+	resolved, err := ResolveResults(input, []provider.Tool{{Name: "lookup", Parameters: map[string]any{"type": "object"}, Async: new(true)}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var loaded []map[string]any
 	json.Unmarshal(resolved[0].Content[0].ToolResult.Payload, &loaded)
-	if loaded[0]["parameters"] == nil || loaded[0]["defer_loading"] != true {
+	if loaded[0]["parameters"] == nil || loaded[0]["defer_loading"] != true || loaded[0]["async"] != true {
 		t.Fatalf("unusable loaded tool: %v", loaded)
 	}
 	if string(input[0].Content[0].ToolResult.Payload) != string(result.Payload) {
 		t.Fatal("mutated source references")
+	}
+}
+
+func TestAsyncToolSearchPayload(t *testing.T) {
+	tools := []provider.Tool{
+		{Name: "lookup", Async: new(true)},
+		{Name: "project", Tools: []provider.Tool{{Name: "update", Async: new(false)}, {Name: "status"}}},
+	}
+	payload, err := Payload(tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(Tools(payload), tools) {
+		t.Fatalf("async declarations changed during discovery: %s", payload)
 	}
 }
 
@@ -58,16 +72,33 @@ func TestInlineSearchHistory(t *testing.T) {
 			before, _ := json.Marshal(messages)
 			resolved, updated := Inline(messages, options)
 			if execution == "server" {
-				if !reflect.DeepEqual(updated.Tools, options.Tools[1:]) || len(resolved[1].Content) != 1 || resolved[1].Content[0].ToolCall.ID != "call" {
+				if len(updated.Tools) != 1 || updated.Tools[0].Name != "lookup" || len(resolved[1].Content) != 1 || resolved[1].Content[0].ToolCall.ID != "call" {
 					t.Fatal("hosted fallback lost the catalog or executable call")
 				}
 			} else if updated.Tools[0].Kind != provider.ToolKindFunction || updated.Tools[0].Name != Name || resolved[1].Content[1].ToolResult.Parts[0].Text == "" {
 				t.Fatal("client fallback lost its search function or output")
 			}
 			after, _ := json.Marshal(messages)
+			if updated.Tools[len(updated.Tools)-1].Deferred != nil || options.Tools[1].Deferred == nil {
+				t.Fatal("deferred loading leaked upstream or was removed from the original catalog")
+			}
 			if string(before) != string(after) || options.Tools[0].Kind != provider.ToolKindToolSearch {
 				t.Fatal("mutated original search history or tools")
 			}
 		})
+	}
+}
+
+func TestInlineNamespace(t *testing.T) {
+	options := &provider.CompleteOptions{Tools: []provider.Tool{
+		{Name: "tasks", Tools: []provider.Tool{{Name: "lookup", Deferred: new(true), Async: new(true)}}},
+	}}
+	_, adapted := Inline(nil, options)
+	child := adapted.Tools[0].Tools[0]
+	if child.Deferred != nil || child.Async == nil || options.Tools[0].Tools[0].Deferred == nil {
+		t.Fatal("inlining must isolate namespaces and preserve execution settings")
+	}
+	if _, same := Inline(nil, adapted); same != adapted {
+		t.Fatal("copied ordinary declarations")
 	}
 }

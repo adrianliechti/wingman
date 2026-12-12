@@ -2,6 +2,61 @@ package provider
 
 import "testing"
 
+func TestAsyncToolSupport(t *testing.T) {
+	wait := Tool{Name: "wait", Kind: ToolKindWait}
+	lookup := Tool{Name: "lookup", Deferred: new(true)}
+	if err := NoAsyncTools.Validate([]Tool{lookup}, nil); err != nil {
+		t.Fatalf("schema discovery should be independent of execution: %v", err)
+	}
+	namespace := Tool{Name: "project", Tools: []Tool{{Name: "lookup", Async: new(true)}}}
+	if err := AsyncByDeclaration.Validate([]Tool{namespace}, nil); err != nil {
+		t.Fatal(err)
+	}
+	call := func(name string) Message {
+		return Message{Role: MessageRoleAssistant, Content: []Content{ToolCallContent(ToolCall{ID: "a", Name: name})}}
+	}
+	progress := ToolMessage("a", "progress")
+	progress.Content[0].ToolResult.Status = ToolResultRunning
+	turn := AssistantMessage("Still working.")
+	if err := AsyncByResult.Validate([]Tool{wait, lookup}, []Message{call("lookup"), progress, turn, progress, turn, ToolMessage("a", "done")}); err != nil {
+		t.Fatalf("valid progress across turns: %v", err)
+	}
+	failure := ToolMessage("a", "failed")
+	failure.Content[0].ToolResult.Status = ToolResultFailed
+	unknown := ToolMessage("a", "invalid")
+	unknown.Content[0].ToolResult.Status = ToolResultStatus(255)
+	for _, tt := range []struct {
+		name    string
+		mode    AsyncToolSupport
+		tools   []Tool
+		history []Message
+	}{
+		{"nested async", NoAsyncTools, []Tool{namespace}, nil},
+		{"declaration with wait", AsyncByResult, []Tool{wait, namespace}, nil},
+		{"unsupported wait", AsyncByDeclaration, []Tool{wait}, nil},
+		{"duplicate wait", AsyncByResult, []Tool{wait, wait}, nil},
+		{"short timeout", AsyncByResult, []Tool{{Name: "wait", Kind: ToolKindWait, MaxWaitSeconds: new(0)}}, nil},
+		{"long timeout", AsyncByResult, []Tool{{Name: "wait", Kind: ToolKindWait, MaxWaitSeconds: new(86401)}}, nil},
+		{"missing wait", AsyncByResult, []Tool{lookup}, []Message{call("lookup"), progress}},
+		{"missing call", AsyncByResult, []Tool{wait, lookup}, []Message{progress}},
+		{"missing declaration", AsyncByResult, []Tool{wait}, []Message{call("lookup"), progress}},
+		{"running wait", AsyncByResult, []Tool{wait, lookup}, []Message{call("wait"), progress}},
+		{"late first progress", AsyncByResult, []Tool{wait, lookup}, []Message{call("lookup"), turn, progress}},
+		{"two updates in one turn", AsyncByResult, []Tool{wait, lookup}, []Message{call("lookup"), progress, progress}},
+		{"two results in one message", AsyncByResult, []Tool{wait, lookup}, []Message{call("lookup"), {Role: MessageRoleUser, Content: []Content{progress.Content[0], failure.Content[0]}}}},
+		{"duplicate final", AsyncByResult, []Tool{wait, lookup}, []Message{call("lookup"), progress, turn, failure, turn, ToolMessage("a", "done")}},
+		{"already final", AsyncByResult, []Tool{wait, lookup}, []Message{call("lookup"), ToolMessage("a", "done"), progress}},
+		{"already failed", AsyncByResult, []Tool{wait, lookup}, []Message{call("lookup"), progress, turn, failure, turn, progress}},
+		{"unknown status", NoAsyncTools, nil, []Message{call("lookup"), unknown}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.mode.Validate(tt.tools, tt.history); err == nil {
+				t.Fatal("invalid async request accepted")
+			}
+		})
+	}
+}
+
 func TestToolFlattenRoundTrip(t *testing.T) {
 	tools := []Tool{
 		{Name: "plain_tool"},

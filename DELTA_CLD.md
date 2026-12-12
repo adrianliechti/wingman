@@ -65,12 +65,6 @@ Out of scope: Files/Skills, Managed Agents, admin endpoints, advisor pairings.
 
 ## P2
 
-- [ ] **[Async tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools).**
-      Support `wait_20261101` and preserve `tool_result.status` across turns.
-      A `running` result leaves the original `tool_use_id` open for progress
-      updates until `completed` or `failed`. The client answers each wait
-      call separately. OpenAI's `Tool.Async` flag only indicates that a
-      tool can return a result later.
 - [ ] **Tool additions/removals** (`tool_addition` / `tool_removal`, incl.
       inline definitions from `inline-tools-2026-09-15`). Extend conversation
       updates with the active tool set; resolve it into `Tools` for backends
