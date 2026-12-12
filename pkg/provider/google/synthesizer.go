@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"iter"
 	"mime"
 	"strconv"
@@ -40,9 +41,8 @@ func NewSynthesizer(model string, options ...Option) (*Synthesizer, error) {
 // streamGenerateContent with an AUDIO response modality. Gemini TTS produces
 // uncompressed audio:
 // headerless 16-bit PCM chunks, on newer models led by a chunk carrying a WAV
-// header. A pcm request forwards the samples as they arrive; every other
-// format is collected into a single WAV result, since mp3, opus, aac and flac
-// are not available. Instructions and speed have no counterpart on this API
+// header. PCM streams the samples directly. WAV (the default) collects
+// them into one file. Instructions and speed have no counterpart on this API
 // (system instructions are rejected by TTS models) and are ignored.
 func (s *Synthesizer) Synthesize(ctx context.Context, content string, options *provider.SynthesizeOptions) iter.Seq2[*provider.Synthesis, error] {
 	return func(yield func(*provider.Synthesis, error) bool) {
@@ -53,6 +53,13 @@ func (s *Synthesizer) Synthesize(ctx context.Context, content string, options *p
 		if strings.EqualFold(strings.TrimPrefix(s.model, "models/"), "lyria-3.5") {
 			result, err := s.synthesizeMusic(ctx, content, options.Format)
 			yield(result, err)
+			return
+		}
+
+		switch strings.ToLower(options.Format) {
+		case "", "pcm", "wav":
+		default:
+			yield(nil, provider.InvalidRequest(fmt.Errorf("gemini: unsupported response_format %q, use pcm or wav", options.Format)))
 			return
 		}
 

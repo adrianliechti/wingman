@@ -14,32 +14,7 @@ import (
 const maxCallID = 64
 
 func sanitizeToolIDs(messages []provider.Message) []provider.Message {
-	result := make([]provider.Message, 0, len(messages))
-
-	for _, m := range messages {
-		content := make([]provider.Content, 0, len(m.Content))
-
-		for _, c := range m.Content {
-			if c.ToolCall != nil {
-				call := *c.ToolCall
-				call.ID = toolid.Sanitize(call.ID, maxCallID)
-				c.ToolCall = &call
-			}
-
-			if c.ToolResult != nil {
-				res := *c.ToolResult
-				res.ID = toolid.Sanitize(res.ID, maxCallID)
-				c.ToolResult = &res
-			}
-
-			content = append(content, c)
-		}
-
-		m.Content = content
-		result = append(result, m)
-	}
-
-	return result
+	return toolid.Messages(messages, maxCallID)
 }
 
 // stopFilter emulates stop sequences for backends without a native

@@ -93,6 +93,24 @@ The response's `service_tier` reports the provider's effective tier, including d
 
 References (checked 2026-10-16): [OpenAI Flex](https://developers.openai.com/api/docs/guides/flex-processing), [OpenAI Priority/Fast](https://developers.openai.com/api/docs/guides/fast-mode), [Azure](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/flex-processing), [Gemini Flex](https://ai.google.dev/gemini-api/docs/flex-inference?hl=en), [Gemini Priority](https://ai.google.dev/gemini-api/docs/priority-inference), [Bedrock](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ServiceTier.html), [Claude](https://platform.claude.com/docs/en/api/service-tiers), [xAI](https://docs.x.ai/developers/advanced-api-usage/priority-processing), [OpenRouter](https://openrouter.ai/docs/guides/features/service-tiers), [Mistral](https://docs.mistral.ai/inference/priority-tier).
 
+## Switching completion providers
+
+Wingman checks completed strict JSON answers against the original schema before
+returning them. Gemini and Anthropic response schemas use strict validation by
+default. Streaming clients receive the answer after validation. A failed check
+can trigger failover before any answer is sent. Refusals, incomplete turns and tool requests keep their normal
+completion status.
+
+Function allowlists apply even when the upstream lacks a native allowlist.
+Wingman limits the declarations and checks returned calls. The application
+remains responsible for authorizing and executing tools.
+
+When replaying compacted history on another model, include the readable
+summary. Wingman can forward it as conversation text. Encrypted-only history
+requires the original model. Once output reaches a streaming client, Wingman
+cannot switch models. Chat, Messages and Gemini streams report an error if a
+terminal correction would require replacing text or calls already sent.
+
 ## Asynchronous tools
 
 Your application runs each tool and returns the result with its original call ID. Keep the full history when continuing a request. A router can switch upstreams between turns without changing the client API. The independent `defer_loading` option controls when the model sees a tool's schema.
@@ -230,6 +248,9 @@ To start an isolated server instead, append
 | `speed`            | Float  | Playback speed       |
 | `response_format`  | String | Audio format         |
 | `instructions`     | String | Voice instructions   |
+
+Gemini TTS returns WAV by default. Set `response_format` to `pcm` for streaming
+raw samples. Other explicit formats return HTTP 400.
 
 Select `lyria-3.5` to generate music from a text prompt. Describe the genre,
 instrumentation, tempo, and any vocals in `input`. Lyria ignores `voice`,
@@ -374,7 +395,8 @@ The tier is a top-level request field for both `generateContent` and `streamGene
 |----------------------|---------|---------------------------------------------|
 | `stopSequences`      | Array   | Stop sequences                              |
 | `maxOutputTokens`    | Integer | Maximum tokens to generate                  |
-| `candidateCount`     | Integer | Number of candidates to generate            |
+| `candidateCount`     | Integer | Only 1 candidate is supported               |
+| `responseModalities` | Array   | Text, image, audio or video on supported Gemini models |
 | `responseMimeType`   | String  | Response MIME type                          |
 | `responseSchema`     | Object  | JSON schema for structured output           |
 | `responseJsonSchema` | Object  | JSON schema (alternative format)            |

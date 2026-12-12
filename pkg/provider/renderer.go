@@ -3,7 +3,9 @@ package provider
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +13,36 @@ import (
 
 type Renderer interface {
 	Render(ctx context.Context, input string, options *RenderOptions) (*Rendering, error)
+}
+
+// DownloadImage fetches a generated image. A failed or expired download is
+// an upstream failure, even if the original generation request succeeded.
+func DownloadImage(ctx context.Context, client *http.Client, url string, format ImageFormat) ([]byte, error) {
+	// Transport errors can include a signed download URL.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, InvalidResponse("invalid image download URL")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, InvalidResponse("image download failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, InvalidResponse("image download failed with HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, InvalidResponse("incomplete image download")
+	}
+	// SVG is validated by the SVG decoder in the renderer.
+	if len(data) == 0 || format != ImageFormatSVG && !strings.HasPrefix(http.DetectContentType(data), "image/") {
+		return nil, InvalidResponse("image download returned invalid image data")
+	}
+	return data, nil
 }
 
 type RenderOptions struct {

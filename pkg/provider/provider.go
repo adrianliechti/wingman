@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"errors"
 	"strconv"
 )
@@ -16,6 +17,14 @@ type File struct {
 	ContentType string // Raw mono PCM16 carries its rate here, e.g. audio/pcm;rate=16000.
 	// ImageDetail selects the image resolution profile when supported.
 	ImageDetail ImageDetail
+}
+
+// URI returns the reference carried in Content for URI-only media.
+func (f File) URI() string {
+	if bytes.HasPrefix(f.Content, []byte("https://")) || bytes.HasPrefix(f.Content, []byte("http://")) || bytes.HasPrefix(f.Content, []byte("gs://")) {
+		return string(f.Content)
+	}
+	return ""
 }
 
 // PCMRate reads the MIME parameters of a raw mono PCM16 input.
@@ -152,6 +161,8 @@ type Part struct {
 	File *File
 }
 
+// Schema requests structured output. Nil Properties selects JSON object
+// mode. A schema name is only a label and never selects a format.
 type Schema struct {
 	Name        string
 	Description string

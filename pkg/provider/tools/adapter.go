@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"slices"
 
@@ -18,25 +19,52 @@ import (
 // Adapter describes features that the target protocol can carry directly.
 // The zero value works with ordinary JSON function tools.
 type Adapter struct {
-	NativeSearch bool
-	Async        provider.AsyncToolSupport
+	NativeSearch  bool
+	NativeAllowed bool
+	Async         provider.AsyncToolSupport
 }
 
-type completeFunc func(context.Context, []provider.Message, *provider.CompleteOptions) iter.Seq2[*provider.Completion, error]
+type CompleteFunc func(context.Context, []provider.Message, *provider.CompleteOptions) iter.Seq2[*provider.Completion, error]
 
-func (a Adapter) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions, next completeFunc) iter.Seq2[*provider.Completion, error] {
+func (a Adapter) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions, next CompleteFunc) iter.Seq2[*provider.Completion, error] {
 	return func(yield func(*provider.Completion, error) bool) {
 		input, opts, async, err := a.prepare(messages, options)
 		if err != nil {
 			yield(nil, provider.InvalidRequest(err))
 			return
 		}
-		if len(async) == 0 {
+		choice := opts.ToolOptions
+		restricted := choice != nil && (len(choice.Allowed) > 0 || choice.Choice == provider.ToolChoiceNone)
+		if restricted && !a.NativeAllowed && len(choice.Allowed) > 0 {
+			opts = new(*opts)
+			opts.Tools = allowedTools(opts.Tools, choice.Allowed)
+			if len(opts.Tools) == 0 {
+				yield(nil, provider.InvalidRequest(errors.New("tool_choice does not match any declared tool")))
+				return
+			}
+		}
+		if len(async) == 0 && !restricted {
 			next(ctx, input, opts)(yield)
 			return
 		}
+		var calls map[string]bool
+		if restricted {
+			calls = make(map[string]bool)
+		}
 		for delta, err := range next(ctx, input, opts) {
-			if delta != nil {
+			if delta != nil && err == nil && restricted {
+				if delta.Message != nil {
+					err = checkCalls(delta.Message.Content, choice, calls)
+				}
+				if err == nil && delta.Output != nil {
+					err = checkCalls(delta.Output, choice, nil)
+				}
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+			}
+			if delta != nil && len(async) > 0 {
 				// An upstream can replace streamed content with a final snapshot.
 				// Keep the same client declaration on both representations.
 				if delta.Message != nil {
@@ -56,6 +84,49 @@ func (a Adapter) Complete(ctx context.Context, messages []provider.Message, opti
 			}
 		}
 	}
+}
+
+// Keep namespaces intact so the stream decoder can restore the client name.
+func allowedTools(tools []provider.Tool, names []string) []provider.Tool {
+	var result []provider.Tool
+	for _, t := range tools {
+		if len(t.Tools) == 0 {
+			if slices.Contains(names, t.Name) {
+				result = append(result, t)
+			}
+			continue
+		}
+		children := t.Tools
+		t.Tools = nil
+		for _, child := range children {
+			name := provider.FlattenToolName(provider.ToolCall{Namespace: t.Name, Name: child.Name})
+			if slices.Contains(names, name) {
+				t.Tools = append(t.Tools, child)
+			}
+		}
+		if len(t.Tools) > 0 {
+			result = append(result, t)
+		}
+	}
+	return result
+}
+
+// Argument fragments may omit the name only after an authorized call.
+// Terminal snapshots are independent, so recheck every name there.
+func checkCalls(parts []provider.Content, choice *provider.ToolOptions, calls map[string]bool) error {
+	for _, part := range parts {
+		call := part.ToolCall
+		if call == nil || call.Name == "" && calls[call.ID] {
+			continue
+		}
+		if choice.Choice == provider.ToolChoiceNone || !slices.Contains(choice.Allowed, provider.FlattenToolName(*call)) {
+			return provider.InvalidResponse("upstream returned a tool call outside tool_choice")
+		}
+		if calls != nil {
+			calls[call.ID] = true
+		}
+	}
+	return nil
 }
 
 type asyncNames map[string]bool
@@ -80,7 +151,8 @@ func (a Adapter) prepare(messages []provider.Message, options *provider.Complete
 	}
 	// A search result may introduce a new async declaration. Expose that
 	// catalog as functions when the upstream can't replay the declaration.
-	if !a.NativeSearch || a.Async != provider.AsyncByDeclaration && toolsearch.HasAsyncResults(messages) {
+	filter := !a.NativeAllowed && options.ToolOptions != nil && len(options.ToolOptions.Allowed) > 0
+	if filter || !a.NativeSearch || a.Async != provider.AsyncByDeclaration && toolsearch.HasAsyncResults(messages) {
 		messages, options = toolsearch.Inline(messages, options)
 	}
 

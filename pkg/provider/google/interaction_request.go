@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"mime"
+	"slices"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
@@ -87,12 +88,36 @@ func convertInteraction(model string, messages []provider.Message, options *prov
 	if len(instructions) > 0 {
 		request.SystemInstruction = new(strings.Join(instructions, "\n\n"))
 	}
+	var formats []interactions.ResponseFormat
+	if options.OutputOptions != nil {
+		for _, modality := range options.OutputOptions.Modalities {
+			switch modality {
+			case provider.OutputText:
+				formats = append(formats, interactions.NewResponseFormat(interactions.TextResponseFormat{}))
+			case provider.OutputImage:
+				formats = append(formats, interactions.NewResponseFormat(interactions.ImageResponseFormat{}))
+			case provider.OutputAudio:
+				formats = append(formats, interactions.NewResponseFormat(interactions.AudioResponseFormat{}))
+			case provider.OutputVideo:
+				formats = append(formats, interactions.NewResponseFormat(interactions.VideoResponseFormat{}))
+			default:
+				return nil, fmt.Errorf("gemini: unsupported response modality %q", modality)
+			}
+		}
+	}
 	if options.Schema != nil {
+		if len(formats) > 0 && !slices.Equal(options.OutputOptions.Modalities, []provider.OutputModality{provider.OutputText}) {
+			return nil, fmt.Errorf("gemini: JSON output requires the text modality")
+		}
 		format := interactions.NewResponseFormat(interactions.TextResponseFormat{
 			MimeType: new(interactions.TextResponseFormatMimeTypeApplicationJSON),
 			Schema:   options.Schema.Properties,
 		})
 		request.ResponseFormat = new(interactions.NewCreateModelInteractionResponseFormat(format))
+	} else if len(formats) == 1 {
+		request.ResponseFormat = new(interactions.NewCreateModelInteractionResponseFormat(formats[0]))
+	} else if len(formats) > 1 {
+		request.ResponseFormat = new(interactions.NewCreateModelInteractionResponseFormat(formats))
 	}
 	return request, nil
 }
@@ -327,10 +352,7 @@ func fileContent(file *provider.File) (interactions.Content, error) {
 		return interactions.Content{}, fmt.Errorf("gemini: invalid file content type %q", file.ContentType)
 	}
 	var data, uri *string
-	// Generated URI-only media is kept in File.Content by the shared provider
-	// convention. Replay the reference rather than base64-encoding the URL.
-	reference := string(file.Content)
-	if strings.HasPrefix(reference, "https://") || strings.HasPrefix(reference, "http://") || strings.HasPrefix(reference, "gs://") {
+	if reference := file.URI(); reference != "" {
 		uri = &reference
 	} else {
 		content := file.Content

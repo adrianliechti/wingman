@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -145,6 +146,10 @@ func (h *Handler) parseGenerateRequest(r *http.Request) (provider.Completer, []p
 		return nil, nil, nil, err
 	}
 
+	if cfg := req.GenerationConfig; cfg != nil && cfg.CandidateCount != nil && *cfg.CandidateCount != 1 {
+		return nil, nil, nil, errors.New("candidateCount must be 1")
+	}
+
 	completer, err := h.Completer(model)
 	if err != nil {
 		return nil, nil, nil, modelNotFound(r, model)
@@ -191,6 +196,12 @@ func (h *Handler) parseGenerateRequest(r *http.Request) (provider.Completer, []p
 	}
 
 	if req.GenerationConfig != nil {
+		if len(req.GenerationConfig.ResponseModalities) > 0 {
+			options.OutputOptions = &provider.OutputOptions{}
+			for _, m := range req.GenerationConfig.ResponseModalities {
+				options.OutputOptions.Modalities = append(options.OutputOptions.Modalities, provider.OutputModality(strings.ToLower(m)))
+			}
+		}
 		options.Stop = req.GenerationConfig.StopSequences
 		options.MaxTokens = req.GenerationConfig.MaxOutputTokens
 

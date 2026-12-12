@@ -265,6 +265,17 @@ func (c *Completer) stream(ctx context.Context, member provider.Completer, messa
 	start := time.Now()
 	var pending []*provider.Completion
 	started, notified, interrupted := false, false, false
+	// A strict answer can be buffered for validation past the first-token
+	// deadline. Its first actual content still counts as activity.
+	attemptCtx = provider.OnPending(attemptCtx, func() {
+		if !started && wait.meet() {
+			started, ttft = true, time.Since(start)
+		}
+		if started && !notified {
+			notified = true
+			provider.NotifyPending(ctx)
+		}
+	})
 	for chunk, streamErr := range member.Complete(attemptCtx, messages, options) {
 		if attemptCtx.Err() != nil {
 			interrupted = true
@@ -272,6 +283,16 @@ func (c *Completer) stream(ctx context.Context, member provider.Completer, messa
 		}
 		if streamErr != nil {
 			err = streamErr
+			break
+		}
+		// Some protocols end with a failed status instead of a stream
+		// error. Never count that as a successful empty turn.
+		if chunk != nil && chunk.Status == provider.CompletionStatusFailed {
+			message := "upstream completion failed"
+			if details := chunk.StopDetails; details != nil && details.Type != "" {
+				message += ": " + details.Type
+			}
+			err = provider.InvalidResponse("%s", message)
 			break
 		}
 		if !started && hasActivity(chunk) {
@@ -287,8 +308,7 @@ func (c *Completer) stream(ctx context.Context, member provider.Completer, messa
 					pending = append(pending, chunk)
 				}
 				if started && !notified {
-					notified = true
-					provider.NotifyPending(ctx)
+					provider.NotifyPending(attemptCtx)
 				}
 				continue
 			}

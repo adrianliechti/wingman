@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/adapter"
 	"github.com/adrianliechti/wingman/pkg/provider/tools"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
 
@@ -42,8 +43,7 @@ func NewCompleter(url, model string, options ...Option) (*Completer, error) {
 }
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	adapter := tools.Adapter{}
-	return adapter.Complete(ctx, messages, options, c.complete)
+	return adapter.Protocol{}.Complete(ctx, messages, options, c.complete)
 }
 
 func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
@@ -308,7 +308,7 @@ func (c *Completer) convertCompletionRequest(input []provider.Message, options *
 	}
 
 	if options.Schema != nil {
-		if options.Schema.Name == "json_object" {
+		if options.Schema.Properties == nil {
 			req.ResponseFormat = openai.ChatCompletionNewParamsResponseFormatUnion{
 				OfJSONObject: &openai.ResponseFormatJSONObjectParam{},
 			}

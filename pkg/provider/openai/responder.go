@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/adapter"
 	"github.com/adrianliechti/wingman/pkg/provider/tools"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
@@ -50,13 +51,14 @@ func NewResponder(url, model string, options ...Option) (*Responder, error) {
 }
 
 func (r *Responder) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	return responseTools(r.model).Complete(ctx, messages, options, r.complete)
+	protocol := adapter.Protocol{Tools: responseTools(r.model), Compaction: adapter.EncryptedCompaction}
+	return protocol.Complete(ctx, messages, options, r.complete)
 }
 
 // Responses-compatible endpoints and opaque deployment names default to
 // ordinary functions. A proxy may also expose a known OpenAI model ID.
 func responseTools(model string) tools.Adapter {
-	var adapter tools.Adapter
+	adapter := tools.Adapter{NativeAllowed: true}
 	model, ok := strings.CutPrefix(strings.ToLower(model), "gpt-")
 	if !ok {
 		return adapter
@@ -799,7 +801,7 @@ func (r *Responder) convertResponsesRequest(messages []provider.Message, options
 	}
 
 	if options.Schema != nil {
-		if options.Schema.Name == "json_object" {
+		if options.Schema.Properties == nil {
 			req.Text.Format = responses.ResponseFormatTextConfigUnionParam{
 				OfJSONObject: &responses.ResponseFormatJSONObjectParam{},
 			}

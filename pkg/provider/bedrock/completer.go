@@ -14,6 +14,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/adapter"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/claude"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/schema"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/toolid"
@@ -69,8 +70,7 @@ func NewCompleter(model string, options ...Option) (*Completer, error) {
 }
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	adapter := tools.Adapter{}
-	return adapter.Complete(ctx, messages, options, c.complete)
+	return adapter.Protocol{}.Complete(ctx, messages, options, c.complete)
 }
 
 func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
@@ -920,6 +920,7 @@ func (c *Completer) convertMessages(messages []provider.Message) ([]types.Messag
 func (c *Completer) convertMessagesPolicy(messages []provider.Message, cache cachePolicy) ([]types.Message, error) {
 	var result []types.Message
 
+	messages = toolid.Messages(messages, 64)
 	// Merge consecutive turns after hoisting system instructions.
 	var merged []provider.Message
 	for _, m := range messages {
@@ -1082,7 +1083,7 @@ func convertUserContent(m provider.Message, cache cachePolicy, model string) ([]
 				Value: types.ToolResultBlock{
 					Status: status,
 
-					ToolUseId: aws.String(toolid.Sanitize(c.ToolResult.ID, 64)),
+					ToolUseId: aws.String(c.ToolResult.ID),
 
 					Content: blocks,
 				},
@@ -1155,7 +1156,7 @@ func convertAssistantContent(m provider.Message) ([]types.ContentBlock, error) {
 
 			content = append(content, &types.ContentBlockMemberToolUse{
 				Value: types.ToolUseBlock{
-					ToolUseId: aws.String(toolid.Sanitize(c.ToolCall.ID, 64)),
+					ToolUseId: aws.String(c.ToolCall.ID),
 
 					Name:  aws.String(provider.FlattenToolName(*c.ToolCall)),
 					Input: newDocument(data),

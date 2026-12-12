@@ -151,3 +151,40 @@ func TestAsyncDynamicDeclarations(t *testing.T) {
 		t.Fatalf("discovered async function was not adapted: %v, %v", opts, err)
 	}
 }
+
+func TestAllowedCallsAndSnapshots(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		opts := &provider.CompleteOptions{
+			Tools:       []provider.Tool{{Name: "fs", Tools: []provider.Tool{{Name: "read"}, {Name: "write"}}}},
+			ToolOptions: &provider.ToolOptions{Choice: provider.ToolChoiceAuto, Allowed: []string{"fs_read"}},
+		}
+		next := func(_ context.Context, _ []provider.Message, request *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+			if n := len(request.Tools[0].Tools); (!native && n != 1) || (native && n != 2) {
+				t.Fatalf("unexpected declarations for native=%t: %+v", native, request.Tools)
+			}
+			return func(yield func(*provider.Completion, error) bool) {
+				for _, call := range []provider.ToolCall{{ID: "a", Namespace: "fs", Name: "read"}, {ID: "a", Arguments: "{}"}} {
+					if !yield(&provider.Completion{Message: &provider.Message{Content: []provider.Content{provider.ToolCallContent(call)}}}, nil) {
+						return
+					}
+				}
+				yield(&provider.Completion{Output: []provider.Content{provider.ToolCallContent(provider.ToolCall{ID: "a", Namespace: "fs", Name: "write"})}}, nil)
+			}
+		}
+		count := 0
+		var failed error
+		for delta, err := range (Adapter{NativeAllowed: native}).Complete(t.Context(), nil, opts, next) {
+			if err != nil {
+				failed = err
+				break
+			}
+			if delta.Output != nil {
+				t.Fatal("disallowed final call was forwarded")
+			}
+			count++
+		}
+		if count != 2 || provider.KindFromError(failed) != provider.ErrorKindInternal || len(opts.Tools[0].Tools) != 2 {
+			t.Fatalf("native=%t: count=%d failure=%v options=%v", native, count, failed, opts)
+		}
+	}
+}

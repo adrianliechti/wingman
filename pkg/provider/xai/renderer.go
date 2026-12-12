@@ -173,21 +173,7 @@ func (r *Renderer) getData(ctx context.Context, image imageData) ([]byte, error)
 	}
 
 	if image.URL != "" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, image.URL, nil)
-
-		if err != nil {
-			return nil, err
-		}
-
-		resp, err := r.client.Do(req)
-
-		if err != nil {
-			return nil, err
-		}
-
-		defer resp.Body.Close()
-
-		return io.ReadAll(resp.Body)
+		return provider.DownloadImage(ctx, r.client, image.URL, "")
 	}
 
 	return nil, errors.New("no image data in response")

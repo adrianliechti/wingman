@@ -243,7 +243,7 @@ func (r *Renderer) Render(ctx context.Context, input string, options *provider.R
 	if image == nil || len(image.Data) == 0 {
 		return nil, &provider.ProviderError{Kind: provider.ErrorKindInternal, Type: "server_error", Message: "upstream returned no images"}
 	}
-	data, err := r.getData(ctx, image.Data[0])
+	data, err := r.getData(ctx, image.Data[0], options.Format)
 	if err != nil {
 		return nil, err
 	}
@@ -599,7 +599,7 @@ func outputFormat(format provider.ImageFormat, background string) string {
 	return ""
 }
 
-func (r *Renderer) getData(ctx context.Context, image openai.Image) ([]byte, error) {
+func (r *Renderer) getData(ctx context.Context, image openai.Image, format provider.ImageFormat) ([]byte, error) {
 	if image.URL != "" {
 		if strings.HasPrefix(image.URL, "data:") {
 			re := regexp.MustCompile(`data:([a-zA-Z]+\/[a-zA-Z0-9.+_-]+);base64,\s*(.+)`)
@@ -613,21 +613,7 @@ func (r *Renderer) getData(ctx context.Context, image openai.Image) ([]byte, err
 			return base64.StdEncoding.DecodeString(match[2])
 		}
 
-		req, err := http.NewRequestWithContext(ctx, "GET", image.URL, nil)
-
-		if err != nil {
-			return nil, err
-		}
-
-		resp, err := r.client.Do(req)
-
-		if err != nil {
-			return nil, err
-		}
-
-		defer resp.Body.Close()
-
-		return io.ReadAll(resp.Body)
+		return provider.DownloadImage(ctx, r.client, image.URL, format)
 	}
 
 	if image.B64JSON != "" {
