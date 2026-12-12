@@ -30,7 +30,7 @@ The platform integrates with a wide range of LLM providers:
 - Custom embedders via gRPC
 
 **Media Processing:**
-- Image generation: OpenAI DALL-E, Google Gemini, xAI
+- Image generation: OpenAI DALL-E, Google Gemini, xAI, Microsoft MAI-Image (Azure AI Foundry)
 - Speech-to-text: OpenAI Whisper, Mistral, Azure Speech, Microsoft MAI-Transcribe (realtime)
 - Text-to-speech: OpenAI TTS, Azure Speech, xAI
 - Music generation: Google Lyria 3.5
@@ -665,6 +665,28 @@ providers:
 ```
 
 
+#### Azure MAI Image
+
+https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-mai-image
+
+MAI-Image models on an Azure AI Foundry resource. They use their own `/mai/v1/images` API rather than the OpenAI-compatible one, so configure them on an `azure` provider, not an `openai` one. Set `url` to the resource's base URL without an API path; `token` is the resource key, sent as `api-key`. The model `id` is the deployment name. Names containing `image` are detected as renderers.
+
+```yaml
+providers:
+  - type: azure
+    url: https://YOUR_RESOURCE.services.ai.azure.com
+    token: ${AZURE_FOUNDRY_KEY}
+    models:
+      mai-image-2.6:
+        id: MAI-Image-2.6
+      mai-image-2.6-flash:
+        id: MAI-Image-2.6-Flash
+```
+
+Generation requests `/mai/v1/images/generations`. Aspect ratio and resolution become `width` and `height`: every edge is at least 768 px, the aspect ratio is clamped to 1:4–4:1, `1K` (the default once an aspect ratio is given) targets 1024² pixels, the limit of MAI-Image-2.5, and `2K` and above target 1536², the limit of MAI-Image-2.6. Without either, the model picks the size. `background: transparent` is only sent to deployments whose name contains `2.7`, since only MAI-Image-2.7 documents transparency; elsewhere it is dropped. Output is always PNG; `quality` and `output_format` are ignored.
+
+Edits go to `/mai/v1/images/edits` with up to five JPEG or PNG images. Masks and markup are emulated with extra reference images and prompt instructions, and these count toward the five. Size options aren't sent with edits. `auto_aspect_ratio` and `web_grounding` (MAI-Image-2.6) aren't exposed.
+
 #### xAI
 
 https://x.ai/api
@@ -979,13 +1001,24 @@ extractors:
 
 #### Mistral Extractor
 
-Supports PDF, DOCX, PPTX, PNG, JPEG, and AVIF using the fixed Mistral API endpoint. `model` selects the OCR model and defaults to `mistral-ocr-latest`.
+Supports PDF, DOCX, PPTX, PNG, JPEG, and AVIF. `model` selects the OCR model and defaults to `mistral-ocr-latest`. `url` defaults to `https://api.mistral.ai/v1/`; requests go to `{url}/ocr`.
 
 ```yaml
 extractors:
   mistral:
     type: mistral
     token: ${MISTRAL_API_KEY}
+```
+
+Azure AI Foundry serves the same OCR API under `/providers/mistral/azure/ocr`. For `azure.com` hosts the key is sent as `api-key` instead of a bearer token. Set `model` to the deployment's model name, since `mistral-ocr-latest` isn't offered there.
+
+```yaml
+extractors:
+  mistral:
+    type: mistral
+    url: https://YOUR_RESOURCE.services.ai.azure.com/providers/mistral/azure
+    token: ${AZURE_FOUNDRY_KEY}
+    model: mistral-ocr-4-0
 ```
 
 

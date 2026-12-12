@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/azure"
 	"github.com/adrianliechti/wingman/pkg/provider/google"
 	"github.com/adrianliechti/wingman/pkg/provider/openai"
 	"github.com/adrianliechti/wingman/pkg/provider/openrouter"
@@ -37,6 +38,9 @@ func (cfg *Config) Renderer(id string) (provider.Renderer, error) {
 
 func createRenderer(cfg providerConfig, model modelContext) (provider.Renderer, error) {
 	switch strings.ToLower(cfg.Type) {
+	case "azure":
+		return azureRenderer(cfg, model)
+
 	case "gemini", "google":
 		return googleRenderer(cfg, model)
 
@@ -52,6 +56,20 @@ func createRenderer(cfg providerConfig, model modelContext) (provider.Renderer, 
 	default:
 		return nil, errors.New("invalid renderer type: " + cfg.Type)
 	}
+}
+
+func azureRenderer(cfg providerConfig, model modelContext) (provider.Renderer, error) {
+	var options []azure.Option
+
+	if cfg.Token != "" {
+		options = append(options, azure.WithToken(cfg.Token))
+	}
+
+	if model.Client != nil {
+		options = append(options, azure.WithClient(model.Client))
+	}
+
+	return azure.NewRenderer(cfg.URL, model.ID, options...)
 }
 
 func googleRenderer(cfg providerConfig, model modelContext) (provider.Renderer, error) {
