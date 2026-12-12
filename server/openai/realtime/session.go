@@ -315,6 +315,9 @@ func (s *openAISession) updateSession(ctx context.Context, event clientEvent) er
 	if err := updated.apply(event.Session); err != nil {
 		return err
 	}
+	if err := s.capabilities.AsyncTools.Validate(updated.Tools, nil); err != nil {
+		return err
+	}
 
 	// The transcription model selects the provider.
 	if s.transcribing() && updated.Transcription != nil && updated.Transcription.Model != s.model {
@@ -492,6 +495,9 @@ func (s *openAISession) createConversationItem(ctx context.Context, data jsontex
 		if item.CallID == "" {
 			return errors.New("function call output requires call_id")
 		}
+		if item.Status == "running" || item.Status == "in_progress" {
+			return errors.New("realtime function call output must be final")
+		}
 		if s.upstream == nil {
 			return errors.New("function output received before a realtime provider session exists")
 		}
@@ -650,6 +656,11 @@ func (s *openAISession) createResponse(ctx context.Context, data jsontext.Value)
 			tools, err := parseTools(raw)
 			if err != nil {
 				return err
+			}
+			for _, tool := range tools {
+				if tool.Async != nil {
+					return provider.UnsupportedRealtimeOperation("per-response async tool settings; use session.update")
+				}
 			}
 			options.Tools = tools
 		}

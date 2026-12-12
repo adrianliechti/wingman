@@ -46,7 +46,9 @@ func (s *StreamingAccumulator) Add(c provider.Completion) error {
 		s.model = c.Model
 	}
 
-	s.accumulator.Add(c)
+	if err := s.accumulator.AddStream(c); err != nil {
+		return err
+	}
 	return s.addContent(c, s.replay.Add(c))
 }
 
@@ -81,6 +83,12 @@ func (s *StreamingAccumulator) addContent(c provider.Completion, ordered []provi
 		}
 		if text := content.Text + content.Refusal; text != "" {
 			parts = append(parts, &Part{Text: text, ThoughtSignature: thoughtSignature(s.reasoning)})
+			s.reasoning = provider.Reasoning{}
+		}
+		if content.File != nil {
+			part := filePart(content.File)
+			part.ThoughtSignature = thoughtSignature(s.reasoning)
+			parts = append(parts, part)
 			s.reasoning = provider.Reasoning{}
 		}
 		if content.ToolCall != nil {

@@ -26,7 +26,6 @@ import (
 	"github.com/adrianliechti/wingman/pkg/researcher/anthropic"
 	"github.com/adrianliechti/wingman/pkg/researcher/exa"
 	"github.com/adrianliechti/wingman/pkg/researcher/openai"
-	"github.com/adrianliechti/wingman/pkg/researcher/perplexity"
 	"github.com/adrianliechti/wingman/pkg/scraper"
 	scrapeexa "github.com/adrianliechti/wingman/pkg/scraper/exa"
 	"github.com/adrianliechti/wingman/pkg/scraper/fetch"
@@ -211,12 +210,6 @@ func TestInternetBenchmark(t *testing.T) {
 	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		p, err := anthropic.New(key, anthropic.WithModel(claude))
 		addResearch("anthropic-"+claude, p, err)
-	}
-	if key := os.Getenv("PERPLEXITY_API_KEY"); key != "" {
-		p, err := perplexity.New(key)
-		addResearch("perplexity-deep", p, err)
-	} else {
-		t.Log("Perplexity skipped: missing PERPLEXITY_API_KEY")
 	}
 	var runs []internetBenchmarkRun
 	selected := strings.Split(os.Getenv("INTERNET_BENCHMARK_PROVIDERS"), ",")

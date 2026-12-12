@@ -10,15 +10,12 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
+	"github.com/adrianliechti/wingman/pkg/provider/adapter"
+	"github.com/adrianliechti/wingman/pkg/provider/tools"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
 	"github.com/google/uuid"
 	"github.com/openai/openai-go/v4"
-	"github.com/openai/openai-go/v4/packages/param"
 )
 
 var _ provider.Completer = (*Completer)(nil)
@@ -45,10 +42,11 @@ func NewCompleter(url, model string, options ...Option) (*Completer, error) {
 }
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+	return adapter.Protocol{}.Complete(ctx, messages, options, c.complete)
+}
+
+func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
 	return func(yield func(*provider.Completion, error) bool) {
-		if options == nil {
-			options = new(provider.CompleteOptions)
-		}
 		emitted := false
 		forward := yield
 		yield = func(delta *provider.Completion, err error) bool {
@@ -136,6 +134,8 @@ func (c *Completer) Complete(ctx context.Context, messages []provider.Message, o
 
 				if choice.Delta.JSON.Content.Valid() {
 					delta.Message.Content = append(delta.Message.Content, provider.TextContent(choice.Delta.Content))
+				} else if text := chunksText(choice.Delta.JSON.Content.Raw()); text != "" {
+					delta.Message.Content = append(delta.Message.Content, provider.TextContent(text))
 				}
 
 				if choice.Delta.JSON.Refusal.Valid() {
@@ -215,7 +215,7 @@ func (c *Completer) Complete(ctx context.Context, messages []provider.Message, o
 			if !emitted && req.ServiceTier != "" && unsupportedTier(err) {
 				fallback := *options
 				fallback.Tier = ""
-				c.Complete(ctx, messages, &fallback)(yield)
+				c.complete(ctx, messages, &fallback)(yield)
 				return
 			}
 			yield(nil, convertError(err))
@@ -232,10 +232,33 @@ func (c *Completer) Complete(ctx context.Context, messages []provider.Message, o
 	}
 }
 
+// chunksText returns the text of a content chunk list. Mistral reasoning
+// models stream content as a list of chunks while thinking, and the list that
+// ends the thinking can already hold answer text. Thinking is dropped.
+func chunksText(raw string) string {
+	var chunks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+
+	if raw == "" || json.Unmarshal([]byte(raw), &chunks) != nil {
+		return ""
+	}
+
+	var text strings.Builder
+
+	for _, chunk := range chunks {
+		if chunk.Type == "text" {
+			text.WriteString(chunk.Text)
+		}
+	}
+
+	return text.String()
+}
+
 func (c *Completer) convertCompletionRequest(input []provider.Message, options *provider.CompleteOptions) (*openai.ChatCompletionNewParams, error) {
 	input = provider.ResolveInstructions(input)
 	input, options = provider.ResolveConfigurationUpdates(input, options)
-	input, options = toolsearch.Inline(input, options)
 	tools, err := convertTools(provider.FlattenTools(options.Tools))
 
 	if err != nil {
@@ -310,7 +333,7 @@ func (c *Completer) convertCompletionRequest(input []provider.Message, options *
 	}
 
 	if options.Schema != nil {
-		if options.Schema.Name == "json_object" {
+		if options.Schema.Properties == nil {
 			req.ResponseFormat = openai.ChatCompletionNewParamsResponseFormatUnion{
 				OfJSONObject: &openai.ResponseFormatJSONObjectParam{},
 			}
@@ -360,15 +383,6 @@ func (c *Completer) convertCompletionRequest(input []provider.Message, options *
 		}
 	}
 
-	if strings.Contains(c.url, "api.mistral.ai") {
-		req.StreamOptions = openai.ChatCompletionStreamOptionsParam{}
-
-		if req.MaxCompletionTokens.Valid() {
-			req.MaxTokens = req.MaxCompletionTokens
-			req.MaxCompletionTokens = param.Opt[int64]{}
-		}
-	}
-
 	return req, nil
 }
 
@@ -392,13 +406,9 @@ func (c *Completer) convertMessages(input []provider.Message) ([]openai.ChatComp
 				}
 			}
 
-			message := openai.SystemMessage(parts)
-
-			if !isLegacyModel(c.model) {
-				message = openai.DeveloperMessage(parts)
-			}
-
-			result = append(result, message)
+			// Compatible servers such as Mistral reject the developer role;
+			// OpenAI treats system messages the same way.
+			result = append(result, openai.SystemMessage(parts))
 
 		case provider.MessageRoleUser:
 			var parts []openai.ChatCompletionContentPartUnionParam
@@ -543,32 +553,13 @@ func toFileContentPart(file *provider.File) (openai.ChatCompletionContentPartUni
 	}
 }
 
-func convertTools(tools []provider.Tool) ([]openai.ChatCompletionToolUnionParam, error) {
+func convertTools(definitions []provider.Tool) ([]openai.ChatCompletionToolUnionParam, error) {
 	var result []openai.ChatCompletionToolUnionParam
 
-	for _, t := range tools {
-		if t.Kind == provider.ToolKindTextEditor {
-			// no native editor tool at the Chat Completions wire — emulate as a
-			// function tool in the client's dialect
-			t = texteditor.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindComputer {
-			t = computeruse.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindShell {
-			t = shell.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindCustom {
-			// Chat Completions has no freeform tool type — carry the text in a
-			// single string parameter and unwrap it at the stream boundary
-			t = custom.FunctionTool(t)
-		}
-
-		if t.Kind != provider.ToolKindFunction {
-			return nil, provider.UnsupportedToolError(t)
+	for _, t := range definitions {
+		t, err := tools.Function(t)
+		if err != nil {
+			return nil, err
 		}
 
 		if t.Name == "" {
@@ -581,7 +572,7 @@ func convertTools(tools []provider.Tool) ([]openai.ChatCompletionToolUnionParam,
 			parameters = ensureStrictSchema(parameters)
 		}
 
-		parameters, err := schemaFields(parameters)
+		parameters, err = schemaFields(parameters)
 		if err != nil {
 			return nil, err
 		}
@@ -644,7 +635,7 @@ func convertToolChoice(opts *provider.ToolOptions) openai.ChatCompletionToolChoi
 // downstream.
 func toCompletionStatus(finishReason string) provider.CompletionStatus {
 	switch finishReason {
-	case "length":
+	case "length", "model_length": // Mistral: model_length when the context window is full
 		return provider.CompletionStatusIncomplete
 	case "content_filter":
 		return provider.CompletionStatusRefused

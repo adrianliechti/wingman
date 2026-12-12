@@ -30,7 +30,7 @@ func TestRenderResult_PreservesTextAndContentParts(t *testing.T) {
 			t.Fatalf("value %v: got %+v, err %v", test.value, got, err)
 		}
 	}
-	want := provider.ToolResult{ID: "original", IsError: true, Parts: []provider.Part{
+	want := provider.ToolResult{ID: "original", Status: provider.ToolResultFailed, Parts: []provider.Part{
 		{Text: "caption"}, {File: &provider.File{ContentType: "image/png", Content: []byte{1}}},
 	}}
 	got, err := RenderResult(&richProvider{result: want}, "test", "opaque")

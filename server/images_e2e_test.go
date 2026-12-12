@@ -247,12 +247,24 @@ func readImageWire(t *testing.T, backend string, r *http.Request) imageWireReque
 			got.images = append(got.images, decodeURL(ref.ImageURL.URL))
 		}
 	case "xai":
+		type source struct {
+			URL  string `json:"url"`
+			Type string `json:"type"`
+		}
+		var images []source
 		if raw := body["image"]; raw != nil {
-			var img struct {
-				URL string `json:"url"`
+			images = make([]source, 1)
+			if err := json.Unmarshal(raw, &images[0]); err != nil || body["images"] != nil {
+				t.Errorf("invalid single image request: %v", err)
 			}
-			if err := json.Unmarshal(raw, &img); err != nil {
-				t.Error(err)
+		} else if raw := body["images"]; raw != nil {
+			if err := json.Unmarshal(raw, &images); err != nil || len(images) < 2 {
+				t.Errorf("invalid multi-image request: %v", err)
+			}
+		}
+		for _, img := range images {
+			if img.Type != "image_url" {
+				t.Errorf("image type = %q", img.Type)
 			}
 			got.images = append(got.images, decodeURL(img.URL))
 		}
@@ -291,10 +303,7 @@ func TestImagesEndToEnd(t *testing.T) {
 						if endpoint == "/v1/render" {
 							field = "file"
 						}
-						files = append(files, imageUpload{field, base})
-						if backend != "xai" {
-							files = append(files, imageUpload{field, reference})
-						}
+						files = append(files, imageUpload{field, base}, imageUpload{field, reference})
 					}
 					hasMask, hasMarkup := guides == "mask" || guides == "both", guides == "markup" || guides == "both"
 					if hasMask {
@@ -305,12 +314,6 @@ func TestImagesEndToEnd(t *testing.T) {
 					}
 					w := httptest.NewRecorder()
 					s.ServeHTTP(w, imageRequest(t, endpoint, fields, files))
-					if backend == "xai" && hasMask {
-						if w.Code != 400 || calls != 0 || !strings.Contains(w.Body.String(), "mask is not supported") {
-							t.Fatalf("response=%d %s calls=%d", w.Code, w.Body.String(), calls)
-						}
-						return
-					}
 					if w.Code != 200 || calls != 1 {
 						t.Fatalf("response=%d %s calls=%d", w.Code, w.Body.String(), calls)
 					}
@@ -336,10 +339,7 @@ func TestImagesEndToEnd(t *testing.T) {
 					}
 					wantImages := 0
 					if editing {
-						wantImages = 1
-						if backend != "xai" {
-							wantImages++
-						}
+						wantImages = 2
 					}
 					if hasMask && backend != "openai" {
 						wantImages++
@@ -351,7 +351,7 @@ func TestImagesEndToEnd(t *testing.T) {
 						t.Fatalf("images=%d want=%d", len(wire.images), wantImages)
 					}
 					if editing {
-						if backend != "xai" && !bytes.Equal(wire.images[1], reference) {
+						if !bytes.Equal(wire.images[1], reference) {
 							t.Error("reference order or content changed")
 						}
 						if hasMarkup && !hasMask {
@@ -385,7 +385,10 @@ func TestImagesEndToEnd(t *testing.T) {
 					case "openrouter":
 						wantFields = map[string]string{"model": "test-image", "aspect_ratio": "16:9", "resolution": "2K", "quality": "xhigh", "background": "transparent", "output_format": "png"}
 					case "xai":
-						wantFields = map[string]string{"model": "test-image", "response_format": "b64_json"}
+						wantFields = map[string]string{"model": "test-image", "response_format": "b64_json", "aspect_ratio": "16:9"}
+						if !editing {
+							wantFields["resolution"] = "2k"
+						}
 					}
 					for field, want := range wantFields {
 						if wire.fields[field] != want {
@@ -394,6 +397,30 @@ func TestImagesEndToEnd(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestXAIEditImageLimit(t *testing.T) {
+	base := imagePNG(t, 4, false)
+	for _, count := range []int{1, 5, 6} {
+		var files []imageUpload
+		for range count {
+			files = append(files, imageUpload{"image[]", base})
+		}
+		calls := 0
+		s := imageServer(t, "xai", func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			wire := readImageWire(t, "xai", r)
+			if len(wire.images) != count || r.URL.Path != "/v1/images/edits" {
+				t.Errorf("sent %d of %d images to %s", len(wire.images), count, r.URL.Path)
+			}
+			fmt.Fprintf(w, `{"data":[{"b64_json":%q}]}`, base64.StdEncoding.EncodeToString(base))
+		})
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, imageRequest(t, "/v1/images/edits", map[string]string{"model": "image-test", "prompt": "combine"}, files))
+		if count <= 5 && (w.Code != 200 || calls != 1) || count > 5 && (w.Code != 400 || calls != 0) {
+			t.Fatalf("%d images: status %d, calls %d: %s", count, w.Code, calls, w.Body)
 		}
 	}
 }

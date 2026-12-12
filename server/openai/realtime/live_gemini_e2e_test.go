@@ -1,17 +1,13 @@
 package realtime_test
 
 import (
-	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/adrianliechti/wingman/config"
 	"github.com/adrianliechti/wingman/pkg/provider/google"
-	"github.com/adrianliechti/wingman/server/openai/realtime"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
 )
 
@@ -50,16 +46,12 @@ func TestGeminiRealtimeLiveE2E(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg := &config.Config{}
-			cfg.RegisterRealtime(model, backend)
-			router := chi.NewRouter()
-			router.Route("/v1", realtime.New(cfg).Attach)
-			server := httptest.NewServer(router)
-			defer server.Close()
+			target, closeAdapter := startRealtimeAdapter(t, model, backend)
+			defer closeAdapter()
 
 			for _, mode := range []string{"manual", "automatic"} {
 				t.Run(mode, func(t *testing.T) {
-					conn, _, err := websocket.DefaultDialer.Dial(openAIWebSocketURL(t, server.URL+"/v1", model), nil)
+					conn, _, err := websocket.DefaultDialer.Dial(target.url, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -137,13 +129,11 @@ func exerciseGeminiLiveTool(t *testing.T, model string, conn *websocket.Conn) {
 		},
 	})
 	writeLive(t, model, conn, map[string]any{"type": "response.create"})
+	// A thinking model can keep the response open while the tool runs.
+	// Dispatch on the completed call item so neither side waits for the other.
 	turn := readLiveUntil(t, model, conn, 30*time.Second, func(events []map[string]any) bool {
-		return hasLiveEvent(events, "response.function_call_arguments.done") && hasLiveEvent(events, "response.done")
+		return liveToolDone(events[len(events)-1])
 	})
-	// Intermediate spoken updates must not finish the response before its tool
-	// call. A client waiting on response.done must receive the call in that turn.
-	validateLiveTrace(t, model, turn)
-	assertToolPartialOrder(t, model, turn)
 	assertWeatherToolCall(t, model, turn)
 	writeLive(t, model, conn, map[string]any{
 		"type": "conversation.item.create", "item": map[string]any{
@@ -152,11 +142,25 @@ func exerciseGeminiLiveTool(t *testing.T, model string, conn *websocket.Conn) {
 		},
 	})
 	writeLive(t, model, conn, map[string]any{"type": "response.create", "response": map[string]any{"tool_choice": "none"}})
-	result := readGeminiLiveAudioTurn(t, model, conn, false)
-	transcript := strings.ToLower(outputTranscript(result))
-	if !strings.Contains(transcript, "22") && !strings.Contains(transcript, "twenty-two") && !strings.Contains(transcript, "twenty two") {
-		t.Fatalf("tool result missing from response: %q", transcript)
+	result := readLiveUntil(t, model, conn, 30*time.Second, func(events []map[string]any) bool {
+		if events[len(events)-1]["type"] != "response.done" {
+			return false
+		}
+		transcript := strings.ToLower(outputTranscript(events))
+		return strings.Contains(transcript, "22") || strings.Contains(transcript, "twenty-two") || strings.Contains(transcript, "twenty two")
+	})
+	turn = append(turn, result...)
+	validateLiveTrace(t, model, turn)
+	assertToolPartialOrder(t, model, turn)
+	// The answer may be in the same response or in a new one. Check
+	// audio ordering from the start of the last spoken item.
+	for i := len(result) - 1; i >= 0; i-- {
+		if result[i]["type"] == "response.output_item.added" {
+			result = result[i:]
+			break
+		}
 	}
+	assertGeminiLiveAudio(t, model, result)
 }
 
 func readGeminiLiveAudioTurn(t *testing.T, model string, conn *websocket.Conn, transcription bool) []map[string]any {
@@ -165,6 +169,12 @@ func readGeminiLiveAudioTurn(t *testing.T, model string, conn *websocket.Conn, t
 		return hasLiveEvent(events, "response.done") && (!transcription || hasLiveEvent(events, "conversation.item.input_audio_transcription.completed"))
 	})
 	validateLiveTrace(t, model, turn)
+	assertGeminiLiveAudio(t, model, turn)
+	return turn
+}
+
+func assertGeminiLiveAudio(t *testing.T, model string, turn []map[string]any) {
+	t.Helper()
 	assertPartialOrder(t, model, turn, audioResponseOrder())
 	for _, eventType := range []string{"response.output_audio.delta", "response.output_audio.done", "response.output_audio_transcript.done"} {
 		if !hasLiveEvent(turn, eventType) {
@@ -176,6 +186,5 @@ func readGeminiLiveAudioTurn(t *testing.T, model string, conn *websocket.Conn, t
 			t.Fatalf("response did not complete: %s", compactJSON(event))
 		}
 	}
-	t.Logf("audio response: %q", outputTranscript(turn))
-	return turn
+	t.Logf("%s audio response: %q", model, outputTranscript(turn))
 }

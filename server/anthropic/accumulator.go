@@ -261,7 +261,9 @@ func (s *StreamingAccumulator) Add(c provider.Completion) error {
 		s.model = c.Model
 	}
 
-	s.accumulator.Add(c)
+	if err := s.accumulator.AddStream(c); err != nil {
+		return err
+	}
 	return s.addContent(s.replay.Add(c))
 }
 

@@ -135,9 +135,13 @@ func toCompleteOptions(req MessageRequest) (*provider.CompleteOptions, error) {
 			name = "response" // default name for providers that require it
 		}
 
+		strict := format.Strict
+		if strict == nil && format.Schema != nil {
+			strict = new(true)
+		}
 		options.Schema = &provider.Schema{
 			Name:       name,
-			Strict:     format.Strict,
+			Strict:     strict,
 			Properties: format.Schema,
 		}
 	}

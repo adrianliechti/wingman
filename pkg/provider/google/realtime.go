@@ -110,12 +110,28 @@ func (r *Realtime) Defaults() provider.RealtimeOptions {
 func (r *Realtime) RealtimeCapabilities() provider.RealtimeCapabilities {
 	translation := matchesModel(r.model, liveTranslationModels)
 	return provider.RealtimeCapabilities{
+		AsyncTools:        liveAsyncTools(r.model),
 		TranscriptionOnly: matchesModel(r.model, LiveTranscriptionModels),
 		TranslationOnly:   translation,
 		// Gemini reports automatic and manually-signaled activity using native
 		// voiceActivity messages.
 		InputActivityEvents: !translation,
 		Interruption:        matchesModel(r.model, ClientContentInterruptModels),
+	}
+}
+
+func liveAsyncTools(model string) provider.AsyncToolSupport {
+	switch {
+	case matchesModel(model, liveTranslationModels), matchesModel(model, LiveTranscriptionModels):
+		return provider.NoAsyncTools
+	case matchesModel(model, LiveThinkingModels):
+		return provider.AsyncOnly
+	case matchesModel(model, []string{"gemini-4-live", "gemini-3.8-live"}):
+		return provider.AsyncByDefault
+	case matchesModel(model, []string{"gemini-2.5-flash-native-audio", "gemini-2.5-flash-live", "gemini-live-2.5-flash"}):
+		return provider.AsyncByDeclaration
+	default:
+		return provider.NoAsyncTools
 	}
 }
 
@@ -152,6 +168,7 @@ func (r *Realtime) Connect(ctx context.Context, options *provider.RealtimeOption
 		events:                 make(chan provider.RealtimeEvent, 128),
 		ready:                  make(chan error, 1),
 		options:                resolved,
+		asyncTools:             liveAsyncTools(r.model),
 		toolNames:              make(map[string]string),
 		translation:            matchesModel(r.model, liveTranslationModels),
 		clientContentInterrupt: matchesModel(r.model, ClientContentInterruptModels),
@@ -308,6 +325,9 @@ func validateGeminiRealtimeOptions(options provider.RealtimeOptions) error {
 }
 
 func validateGeminiRealtimeModelOptions(model string, options provider.RealtimeOptions) error {
+	if err := liveAsyncTools(model).Validate(options.Tools, options.History); err != nil {
+		return err
+	}
 	if matchesModel(model, liveTranslationModels) {
 		if len(options.Output.Modalities) != 1 || options.Output.Modalities[0] != provider.RealtimeModalityAudio {
 			return errors.New("gemini live translation: response modality must be audio")
@@ -363,6 +383,7 @@ func geminiSetup(model string, options provider.RealtimeOptions) map[string]any 
 	}
 	if len(options.Tools) > 0 && options.ToolChoice != provider.ToolChoiceNone {
 		functions := make([]map[string]any, 0, len(options.Tools))
+		asyncTools := liveAsyncTools(model)
 		for _, tool := range options.Tools {
 			if tool.Name == "" {
 				continue
@@ -370,10 +391,17 @@ func geminiSetup(model string, options provider.RealtimeOptions) map[string]any 
 			// parameters is Gemini's restricted protobuf Schema and rejects
 			// otherwise-valid JSON Schema keywords used by Wingman tools. The
 			// Value-typed parametersJsonSchema field preserves those schemas.
-			functions = append(functions, map[string]any{
+			fn := map[string]any{
 				"name": tool.Name, "description": tool.Description,
 				"parametersJsonSchema": tool.Parameters,
-			})
+			}
+			if tool.Async != nil && asyncTools.Configurable() {
+				fn["behavior"] = "BLOCKING"
+				if *tool.Async {
+					fn["behavior"] = "NON_BLOCKING"
+				}
+			}
+			functions = append(functions, fn)
 		}
 		setup["tools"] = []map[string]any{{"functionDeclarations": functions}}
 	}
@@ -455,6 +483,7 @@ type geminiRealtimeSession struct {
 	events                 chan provider.RealtimeEvent
 	ready                  chan error
 	options                provider.RealtimeOptions
+	asyncTools             provider.AsyncToolSupport
 	clientContentInterrupt bool
 	translation            bool
 	translationEnding      atomic.Bool
@@ -572,8 +601,8 @@ func (s *geminiRealtimeSession) endManualActivity(ctx context.Context) error {
 
 func (s *geminiRealtimeSession) SendToolResult(ctx context.Context, id, output string) error {
 	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	name := s.toolNames[id]
-	s.stateMu.Unlock()
 	if id == "" || name == "" {
 		return errors.New("gemini live: unknown tool call id")
 	}
@@ -586,9 +615,7 @@ func (s *geminiRealtimeSession) SendToolResult(ctx context.Context, id, output s
 	}}}}); err != nil {
 		return err
 	}
-	s.stateMu.Lock()
 	delete(s.toolNames, id)
-	s.stateMu.Unlock()
 	return nil
 }
 
@@ -827,8 +854,6 @@ func (s *geminiRealtimeSession) translate(message geminiServerMessage) []provide
 			events = append(events, s.ensureResponse()...)
 			s.interrupted = true
 			events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventInterrupted, ResponseID: s.responseID})
-		}
-		if content.Interrupted {
 			events = append(events, s.finishAssistant()...)
 		}
 		if content.TurnComplete || content.InteractionStatus == "IDLE" {
@@ -859,7 +884,11 @@ func (s *geminiRealtimeSession) translate(message geminiServerMessage) []provide
 	if message.ToolCall != nil {
 		events = append(events, s.finishAssistant()...)
 		events = append(events, s.ensureResponse()...)
+		blocking := false
+		defaultAsync := s.asyncTools == provider.AsyncByDefault || s.asyncTools == provider.AsyncOnly
 		for _, call := range message.ToolCall.FunctionCalls {
+			async := provider.ToolAsync(s.options.Tools, call.Name, defaultAsync)
+			blocking = blocking || !async
 			args := call.Args
 			if len(args) == 0 || string(args) == "null" {
 				args = jsontext.Value("{}")
@@ -875,13 +904,17 @@ func (s *geminiRealtimeSession) translate(message geminiServerMessage) []provide
 			itemID := "item_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 			events = append(events,
 				provider.RealtimeEvent{Type: provider.RealtimeEventContentStarted, ResponseID: s.responseID, ContentID: contentID, ItemID: itemID, ContentType: provider.RealtimeContentTool, Role: provider.MessageRoleAssistant},
-				provider.RealtimeEvent{Type: provider.RealtimeEventToolCall, ResponseID: s.responseID, ContentID: contentID, ItemID: itemID, ToolCall: &provider.ToolCall{ID: call.ID, Name: call.Name, Arguments: string(arguments)}},
+				provider.RealtimeEvent{Type: provider.RealtimeEventToolCall, ResponseID: s.responseID, ContentID: contentID, ItemID: itemID, ToolCall: &provider.ToolCall{ID: call.ID, Name: call.Name, Arguments: string(arguments), Async: async}},
 				provider.RealtimeEvent{Type: provider.RealtimeEventContentDone, ResponseID: s.responseID, ContentID: contentID, ItemID: itemID, ContentType: provider.RealtimeContentTool},
 			)
 		}
-		appendUsage()
-		events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventResponseDone, ResponseID: s.responseID, StopReason: "tool_call"})
-		s.resetResponse()
+		// Non-blocking calls may be followed by more speech in this turn.
+		// Each call is already available at output_item.done.
+		if blocking {
+			appendUsage()
+			events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventResponseDone, ResponseID: s.responseID, StopReason: "tool_call"})
+			s.resetResponse()
+		}
 	}
 
 	if message.ToolCallCancellation != nil && len(message.ToolCallCancellation.IDs) > 0 {

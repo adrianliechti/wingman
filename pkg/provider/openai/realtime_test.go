@@ -95,6 +95,39 @@ func readCaptured(t *testing.T, messages <-chan map[string]any) map[string]any {
 	}
 }
 
+func TestOpenAIRealtimeAsyncTool(t *testing.T) {
+	r, err := NewRealtime("", "gpt-realtime-2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, frames := newOpenAIWireCapture(t)
+	session.capabilities = r.RealtimeCapabilities()
+	options := r.Defaults()
+	options.Tools = []provider.Tool{{Name: "lookup", Async: new(true)}}
+	if err := session.Update(t.Context(), &options); err != nil {
+		t.Fatal(err)
+	}
+	update := readCaptured(t, frames)["session"].(map[string]any)
+	tool := update["tools"].([]any)[0].(map[string]any)
+	if tool["name"] != "lookup" || tool["async"] != nil {
+		t.Fatalf("unexpected native declaration: %v", tool)
+	}
+	events := session.translate([]byte(`{"type":"response.function_call_arguments.done","name":"lookup","call_id":"c","arguments":"{}"}`))
+	if len(events) != 3 || events[1].ToolCall == nil || !events[1].ToolCall.Async {
+		t.Fatalf("lost async call: %v", events)
+	}
+	if err := session.SendToolResult(t.Context(), "c", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if item := readCaptured(t, frames)["item"].(map[string]any); item["call_id"] != "c" || item["output"] != "ok" {
+		t.Fatalf("unexpected tool result: %v", item)
+	}
+	options.Tools[0].Async = new(false)
+	if err := session.Update(t.Context(), &options); err == nil {
+		t.Fatal("cannot force blocking on GPT Realtime")
+	}
+}
+
 func TestOpenAIRealtimeConversationItemEditing(t *testing.T) {
 	session, captured := newOpenAIWireCapture(t)
 	ctx := t.Context()
@@ -212,12 +245,12 @@ func TestValidateOpenAIRealtimeAudioFormats(t *testing.T) {
 			}
 			options.Input.Audio = format
 			options.Output.Audio = format
-			if err := validateOpenAIRealtimeOptions(options, false); err != nil {
+			if err := validateOpenAIRealtimeOptions(options, provider.RealtimeCapabilities{}); err != nil {
 				t.Fatalf("valid G.711 format rejected: %v", err)
 			}
 
 			options.Input.Audio.SampleSize = 16
-			if err := validateOpenAIRealtimeOptions(options, false); err == nil {
+			if err := validateOpenAIRealtimeOptions(options, provider.RealtimeCapabilities{}); err == nil {
 				t.Fatal("16-bit G.711 format was accepted")
 			}
 		})
@@ -303,7 +336,7 @@ func TestOpenAIRealtimeTranscriptionSession(t *testing.T) {
 	}
 
 	session, captured := newOpenAIWireCapture(t)
-	session.transcriptionModel = "gpt-live-transcribe"
+	session.model, session.capabilities = live.model, live.RealtimeCapabilities()
 	if err := session.Update(t.Context(), &options); err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +413,7 @@ func TestOpenAIRealtimeTranslationSession(t *testing.T) {
 	}
 
 	session, captured := newOpenAIWireCapture(t)
-	session.translation = true
+	session.model, session.capabilities = translator.model, translator.RealtimeCapabilities()
 	if err := session.Update(t.Context(), &options); err != nil {
 		t.Fatal(err)
 	}

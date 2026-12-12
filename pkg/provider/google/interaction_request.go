@@ -4,14 +4,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"mime"
+	"slices"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
+	"github.com/adrianliechti/wingman/pkg/provider/tools"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
 
 	"google.golang.org/genai/interactions/models/interactions"
 )
@@ -89,12 +88,36 @@ func convertInteraction(model string, messages []provider.Message, options *prov
 	if len(instructions) > 0 {
 		request.SystemInstruction = new(strings.Join(instructions, "\n\n"))
 	}
+	var formats []interactions.ResponseFormat
+	if options.OutputOptions != nil {
+		for _, modality := range options.OutputOptions.Modalities {
+			switch modality {
+			case provider.OutputText:
+				formats = append(formats, interactions.NewResponseFormat(interactions.TextResponseFormat{}))
+			case provider.OutputImage:
+				formats = append(formats, interactions.NewResponseFormat(interactions.ImageResponseFormat{}))
+			case provider.OutputAudio:
+				formats = append(formats, interactions.NewResponseFormat(interactions.AudioResponseFormat{}))
+			case provider.OutputVideo:
+				formats = append(formats, interactions.NewResponseFormat(interactions.VideoResponseFormat{}))
+			default:
+				return nil, fmt.Errorf("gemini: unsupported response modality %q", modality)
+			}
+		}
+	}
 	if options.Schema != nil {
+		if len(formats) > 0 && !slices.Equal(options.OutputOptions.Modalities, []provider.OutputModality{provider.OutputText}) {
+			return nil, fmt.Errorf("gemini: JSON output requires the text modality")
+		}
 		format := interactions.NewResponseFormat(interactions.TextResponseFormat{
 			MimeType: new(interactions.TextResponseFormatMimeTypeApplicationJSON),
 			Schema:   options.Schema.Properties,
 		})
 		request.ResponseFormat = new(interactions.NewCreateModelInteractionResponseFormat(format))
+	} else if len(formats) == 1 {
+		request.ResponseFormat = new(interactions.NewCreateModelInteractionResponseFormat(formats[0]))
+	} else if len(formats) > 1 {
+		request.ResponseFormat = new(interactions.NewCreateModelInteractionResponseFormat(formats))
 	}
 	return request, nil
 }
@@ -277,7 +300,7 @@ func convertMessages(messages []provider.Message) ([]interactions.Step, error) {
 					output = interactions.NewFunctionResultStepResultUnion(parts)
 				}
 				response := interactions.FunctionResultStep{
-					CallID: id, IsError: new(result.IsError),
+					CallID: id, IsError: new(result.Status == provider.ToolResultFailed),
 					Result: output,
 				}
 				if name != "" {
@@ -329,10 +352,7 @@ func fileContent(file *provider.File) (interactions.Content, error) {
 		return interactions.Content{}, fmt.Errorf("gemini: invalid file content type %q", file.ContentType)
 	}
 	var data, uri *string
-	// Generated URI-only media is kept in File.Content by the shared provider
-	// convention. Replay the reference rather than base64-encoding the URL.
-	reference := string(file.Content)
-	if strings.HasPrefix(reference, "https://") || strings.HasPrefix(reference, "http://") || strings.HasPrefix(reference, "gs://") {
+	if reference := file.URI(); reference != "" {
 		uri = &reference
 	} else {
 		content := file.Content
@@ -364,21 +384,12 @@ func fileContent(file *provider.File) (interactions.Content, error) {
 	}
 }
 
-func convertTools(tools []provider.Tool) ([]interactions.Tool, error) {
+func convertTools(definitions []provider.Tool) ([]interactions.Tool, error) {
 	var functions []interactions.Tool
-	for _, tool := range tools {
-		switch tool.Kind {
-		case provider.ToolKindTextEditor:
-			tool = texteditor.FunctionTool(tool)
-		case provider.ToolKindComputer:
-			tool = computeruse.FunctionTool(tool)
-		case provider.ToolKindShell:
-			tool = shell.FunctionTool(tool)
-		case provider.ToolKindCustom:
-			tool = custom.FunctionTool(tool)
-		}
-		if tool.Kind != provider.ToolKindFunction {
-			return nil, provider.UnsupportedToolError(tool)
+	for _, tool := range definitions {
+		tool, err := tools.Function(tool)
+		if err != nil {
+			return nil, err
 		}
 		functions = append(functions, interactions.NewTool(interactions.Function{
 			Name: new(tool.Name), Description: new(tool.Description), Parameters: tool.Parameters,

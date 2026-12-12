@@ -96,7 +96,6 @@ func TestCompleterStripsSignatures(t *testing.T) {
 				provider.ReasoningContent(provider.Reasoning{ID: "rs_1", Signature: "foreign-blob"}),
 				provider.ReasoningContent(provider.Reasoning{ID: "rs_r", Signature: "redacted-blob", Redacted: true}),
 				provider.ReasoningContent(provider.Reasoning{ID: "rs_t", Content: provider.TextParts("kept thought"), Signature: "signed"}),
-				provider.CompactionContent(provider.Compaction{ID: "cp_1", Signature: "compaction-blob"}),
 				provider.CompactionContent(provider.Compaction{ID: "cp_2", Content: "summary text", Signature: "signed"}),
 				provider.ToolCallContent(provider.ToolCall{ID: "call_1::search::c2ln", Name: "search"}),
 				provider.TextContent("hello"),
@@ -161,7 +160,7 @@ func TestCompleterStripsSignatures(t *testing.T) {
 	if messages[1].Content[0].Reasoning.Signature != "foreign-blob" {
 		t.Fatal("caller messages must not be mutated")
 	}
-	if messages[1].Content[5].ToolCall.ID != "call_1::search::c2ln" {
+	if messages[1].Content[4].ToolCall.ID != "call_1::search::c2ln" {
 		t.Fatal("caller tool id must not be mutated")
 	}
 
@@ -173,6 +172,22 @@ func TestCompleterStripsSignatures(t *testing.T) {
 	}
 	if call := got.Message.Content[1].ToolCall; call == nil || call.ID != "call_2::lookup" {
 		t.Fatalf("reply tool call: %+v", call)
+	}
+}
+
+func TestEncryptedCompactionRequiresOriginalRealm(t *testing.T) {
+	for _, realm := range []string{"", "another-model"} {
+		inner := &captureCompleter{}
+		input := []provider.Message{{Role: provider.MessageRoleAssistant, Content: []provider.Content{
+			provider.CompactionContent(provider.Compaction{Signature: provider.TagSignature("original", "blob")}),
+		}}}
+		var failure error
+		for _, err := range ScopedTo(realm, inner).Complete(t.Context(), input, nil) {
+			failure = err
+		}
+		if provider.KindFromError(failure) != provider.ErrorKindInvalidArgument || inner.messages != nil {
+			t.Fatalf("realm %q accepted encrypted-only history: %v", realm, failure)
+		}
 	}
 }
 

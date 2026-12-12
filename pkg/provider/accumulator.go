@@ -1,6 +1,10 @@
 package provider
 
-import "strings"
+import (
+	"errors"
+	"slices"
+	"strings"
+)
 
 type CompletionAccumulator struct {
 	id    string
@@ -24,6 +28,7 @@ type CompletionAccumulator struct {
 	reasoningSnapshots ReasoningSnapshots
 
 	compactions []Compaction
+	files       []Content
 
 	toolCall    string
 	toolCalls   []ToolCall
@@ -60,6 +65,7 @@ type accumulatedContentKind int
 const (
 	accumulatedContentReasoning accumulatedContentKind = iota
 	accumulatedContentCompaction
+	accumulatedContentFile
 	accumulatedContentText
 	accumulatedContentRefusal
 	accumulatedContentToolCall
@@ -69,6 +75,25 @@ const (
 type accumulatedContentRef struct {
 	kind  accumulatedContentKind
 	index int
+}
+
+// AddStream is for protocols that can append but cannot replace output.
+// A terminal Responses snapshot may revise already delivered content. In
+// that case the stream must end with an error, never a successful stale turn.
+func (a *CompletionAccumulator) AddStream(c Completion) error {
+	final := c.Output
+	c.Output = nil
+	a.Add(c)
+	if final == nil {
+		return nil
+	}
+	sent := a.Result().Message
+	want := Message{Content: final}
+	if sent.Text() != want.Text() || sent.Refusal() != want.Refusal() || !slices.Equal(sent.ToolCalls(), want.ToolCalls()) {
+		return errors.New("upstream final output does not match the delivered stream")
+	}
+	a.output = final
+	return nil
 }
 
 func (a *CompletionAccumulator) Add(c Completion) {
@@ -149,6 +174,19 @@ func (a *CompletionAccumulator) Add(c Completion) {
 
 			if c.Reasoning != nil {
 				a.addReasoning(c.Reasoning)
+			}
+
+			if c.File != nil {
+				a.contentOrder = append(a.contentOrder, accumulatedContentRef{kind: accumulatedContentFile, index: len(a.files)})
+				a.files = append(a.files, c)
+				// Text after a file starts a new part even within the same
+				// message ID. Otherwise it would be merged before the file.
+				if n := len(a.messages); n > 0 {
+					m := a.messages[n-1]
+					if m.hasText || m.refusal.Len() > 0 {
+						a.messages = append(a.messages, &accumulatedMessage{id: m.id, phase: m.phase})
+					}
+				}
 			}
 
 			if c.Compaction != nil {
@@ -367,6 +405,9 @@ func (a *CompletionAccumulator) content() []Content {
 		switch ref.kind {
 		case accumulatedContentReasoning:
 			content = append(content, ReasoningContent(a.reasoningSnapshots.Apply(a.reasonings[ref.index].result())))
+
+		case accumulatedContentFile:
+			content = append(content, a.files[ref.index])
 
 		case accumulatedContentCompaction:
 			content = append(content, CompactionContent(a.compactions[ref.index]))

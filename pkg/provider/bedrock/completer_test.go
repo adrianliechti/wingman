@@ -391,31 +391,36 @@ func TestConvertAssistantContent_Reasoning(t *testing.T) {
 	}
 }
 
-func TestConvertUserContent_ToolResultError(t *testing.T) {
-	content, err := convertUserContent(provider.Message{
-		Role: provider.MessageRoleUser,
-		Content: []provider.Content{
-			provider.ToolResultContent(provider.ToolResult{
-				ID:      "toolu_1",
-				IsError: true,
-				Parts:   []provider.Part{{Text: "permission denied"}},
-			}),
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(content) != 1 {
-		t.Fatalf("expected 1 block, got %d", len(content))
-	}
-
-	result, ok := content[0].(*types.ContentBlockMemberToolResult)
-	if !ok {
-		t.Fatalf("block 0: got %T", content[0])
-	}
-	if result.Value.Status != types.ToolResultStatusError {
-		t.Fatalf("status: got %q, want %q", result.Value.Status, types.ToolResultStatusError)
+func TestConverseToolResultStatus(t *testing.T) {
+	for _, tc := range []struct {
+		model  string
+		status types.ToolResultStatus
+	}{
+		{"amazon.nova-2-lite-v1:0", types.ToolResultStatusError},
+		{"us.anthropic.claude-3-5-sonnet-20241022-v2:0", types.ToolResultStatusError},
+		{"eu.anthropic.claude-sonnet-4-6", types.ToolResultStatusError},
+		{"anthropic.claude-opus-5", ""},
+		{"meta.llama3-1-70b-instruct-v1:0", ""},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			for _, detail := range []string{"permission denied", ""} {
+				m := provider.ToolMessage("toolu_1", detail)
+				m.Content[0].ToolResult.Status = provider.ToolResultFailed
+				content, err := convertUserContent(m, cachePolicy{}, tc.model)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result := content[0].(*types.ContentBlockMemberToolResult).Value
+				if result.Status != tc.status {
+					t.Fatalf("status = %q, want %q", result.Status, tc.status)
+				}
+				first := result.Content[0].(*types.ToolResultContentBlockMemberText).Value
+				last := result.Content[len(result.Content)-1].(*types.ToolResultContentBlockMemberText).Value
+				if (tc.status == "" || detail == "") && first != "Tool failed." || detail != "" && last != detail {
+					t.Fatalf("unexpected failure content %q ... %q", first, last)
+				}
+			}
+		})
 	}
 }
 

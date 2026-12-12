@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/searcher"
 	"github.com/adrianliechti/wingman/pkg/searcher/custom"
 	"github.com/adrianliechti/wingman/pkg/searcher/duckduckgo"
@@ -40,7 +41,7 @@ func TestObservableTool_PreservesResultRendering(t *testing.T) {
 		t.Fatalf("quoted text %+v, err %v", got, err)
 	}
 	got, _ = tool.RenderResult(plain, "bad", make(chan int))
-	if !got.IsError {
+	if got.Status != provider.ToolResultFailed {
 		t.Fatal("encoding error appeared successful")
 	}
 }

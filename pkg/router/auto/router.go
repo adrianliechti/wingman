@@ -279,7 +279,7 @@ func requestEvidence(messages []provider.Message, options *provider.CompleteOpti
 			for _, part := range m.Content {
 				if result := part.ToolResult; result != nil {
 					state.ToolResults++
-					if result.IsError {
+					if result.Status == provider.ToolResultFailed {
 						state.FailedToolResults++
 					}
 				}

@@ -181,6 +181,7 @@ func TestToCompletionStatusMapsFinishReason(t *testing.T) {
 		want   provider.CompletionStatus
 	}{
 		{"length", provider.CompletionStatusIncomplete},
+		{"model_length", provider.CompletionStatusIncomplete},
 		{"content_filter", provider.CompletionStatusRefused},
 		{"stop", ""},
 		{"tool_calls", ""},

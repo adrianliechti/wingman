@@ -232,7 +232,8 @@ const (
 )
 
 type ToolCall struct {
-	ID    string
+	ID string
+	// Async allows a later result. It does not say whether the call has finished.
 	Async bool
 
 	Kind ToolKind
@@ -264,8 +265,18 @@ type ToolOptions struct {
 }
 
 type OutputOptions struct {
-	Verbosity Verbosity
+	Verbosity  Verbosity
+	Modalities []OutputModality
 }
+
+type OutputModality string
+
+const (
+	OutputText  OutputModality = "text"
+	OutputImage OutputModality = "image"
+	OutputAudio OutputModality = "audio"
+	OutputVideo OutputModality = "video"
+)
 
 // ReasoningOptions has two axes, mirroring the backends that separate them:
 // Type switches thinking on (adaptive) or off, Effort sets how hard the model

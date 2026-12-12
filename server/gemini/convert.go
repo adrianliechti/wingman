@@ -316,6 +316,13 @@ func thoughtSignature(r provider.Reasoning) []byte {
 	return google.DecodeThoughtSignature(provider.WrapReasoningID(r.ID, r.Signature))
 }
 
+func filePart(file *provider.File) *Part {
+	if uri := file.URI(); uri != "" {
+		return &Part{FileData: &FileData{FileUri: uri, MimeType: file.ContentType}}
+	}
+	return &Part{InlineData: &Blob{MimeType: file.ContentType, Data: base64.StdEncoding.EncodeToString(file.Content)}}
+}
+
 func toCandidate(content []provider.Content, finish FinishReason) *Candidate {
 	var parts []*Part
 
@@ -370,6 +377,12 @@ func toCandidate(content []provider.Content, finish FinishReason) *Candidate {
 				part.ThoughtSignature = pendingSig
 				pendingSig = nil
 			}
+			parts = append(parts, part)
+		}
+
+		if c.File != nil {
+			part := filePart(c.File)
+			part.ThoughtSignature, pendingSig = pendingSig, nil
 			parts = append(parts, part)
 		}
 

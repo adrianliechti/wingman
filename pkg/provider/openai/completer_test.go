@@ -166,6 +166,13 @@ func TestCompleterEmptyToolArgumentsAccumulateToEmptyObject(t *testing.T) {
 	}
 }
 
+func TestConvertMessagesSendsSystemRole(t *testing.T) {
+	messages := convertedMessages(t, []provider.Message{provider.SystemMessage("rules"), provider.UserMessage("hi")})
+	if len(messages) != 2 || messages[0]["role"] != "system" {
+		t.Fatalf("messages = %v, want a system message first", messages)
+	}
+}
+
 func convertedMessages(t *testing.T, messages []provider.Message) []map[string]any {
 	t.Helper()
 

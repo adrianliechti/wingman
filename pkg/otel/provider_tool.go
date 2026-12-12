@@ -84,7 +84,7 @@ func (p *observableTool) Result(name string, value any) provider.ToolResult {
 	result, err := tool.RenderResult(p.tool, name, value)
 	if err != nil {
 		result = tool.TextResult("Error: " + err.Error())
-		result.IsError = true
+		result.Status = provider.ToolResultFailed
 	}
 	return result
 }

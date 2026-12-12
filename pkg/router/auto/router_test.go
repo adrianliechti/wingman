@@ -182,7 +182,7 @@ func TestFailoverAsksOnceAndSkipsOpenCircuit(t *testing.T) {
 func TestBoundedToolContinuationEvidence(t *testing.T) {
 	old := provider.AssistantMessage(strings.Repeat("界", 12000))
 	messages := []provider.Message{provider.SystemMessage("system"), provider.UserMessage("discard"), old, old, old, old, provider.UserMessage("fix it"), provider.ToolMessage("id", "secret")}
-	messages[len(messages)-1].Content[0].ToolResult.IsError = true
+	messages[len(messages)-1].Content[0].ToolResult.Status = provider.ToolResultFailed
 	state := requestEvidence(messages, nil)
 	if state.Request != "fix it" || len(state.Recent) != 4 || state.ToolResults != 1 || state.FailedToolResults != 1 {
 		t.Fatalf("invalid evidence for a tool continuation: %+v", state)

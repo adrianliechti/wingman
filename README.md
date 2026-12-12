@@ -30,7 +30,7 @@ The platform integrates with a wide range of LLM providers:
 - Custom embedders via gRPC
 
 **Media Processing:**
-- Image generation: OpenAI DALL-E, Google Gemini, xAI
+- Image generation: OpenAI DALL-E, Google Gemini, xAI, Microsoft MAI-Image (Azure AI Foundry)
 - Speech-to-text: OpenAI Whisper, Mistral, Azure Speech, Microsoft MAI-Transcribe (realtime)
 - Text-to-speech: OpenAI TTS, Azure Speech, xAI
 - Music generation: Google Lyria 3.5
@@ -665,6 +665,28 @@ providers:
 ```
 
 
+#### Azure MAI Image
+
+https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-mai-image
+
+MAI-Image models on an Azure AI Foundry resource. They use their own `/mai/v1/images` API rather than the OpenAI-compatible one, so configure them on an `azure` provider, not an `openai` one. Set `url` to the resource's base URL without an API path; `token` is the resource key, sent as `api-key`. The model `id` is the deployment name. Names containing `image` are detected as renderers.
+
+```yaml
+providers:
+  - type: azure
+    url: https://YOUR_RESOURCE.services.ai.azure.com
+    token: ${AZURE_FOUNDRY_KEY}
+    models:
+      mai-image-2.6:
+        id: MAI-Image-2.6
+      mai-image-2.6-flash:
+        id: MAI-Image-2.6-Flash
+```
+
+Generation requests `/mai/v1/images/generations`. Aspect ratio and resolution become `width` and `height`: every edge is at least 768 px, the aspect ratio is clamped to 1:4–4:1, `1K` (the default once an aspect ratio is given) targets 1024² pixels, the limit of MAI-Image-2.5, and `2K` and above target 1536², the limit of MAI-Image-2.6. Without either, the model picks the size. `background: transparent` is only sent to deployments whose name contains `2.7`, since only MAI-Image-2.7 documents transparency; elsewhere it is dropped. Output is always PNG; `quality` and `output_format` are ignored.
+
+Edits go to `/mai/v1/images/edits` with up to five JPEG or PNG images. Masks and markup are emulated with extra reference images and prompt instructions, and these count toward the five. Size options aren't sent with edits. `auto_aspect_ratio` and `web_grounding` (MAI-Image-2.6) aren't exposed.
+
 #### xAI
 
 https://x.ai/api
@@ -822,6 +844,19 @@ The opt-in live replay test uses the OpenAI and Anthropic keys from the environm
 WINGMAN_ROUTER_LIVE=1 go test -v -count=1 -run '^TestAutoRouterLiveCrossProviderReplay$' ./server/openai/responses
 ```
 
+#### Cross-provider compatibility
+
+`task test:matrix` runs the offline [protocol tests](test/protocol). The same client keeps its model name when the upstream changes. Tests run through Wingman's HTTP server, router and SDK adapters with synthetic responses at the provider boundary.
+
+| Client APIs | Upstream adapters | Response modes |
+| --- | --- | --- |
+| OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini GenerateContent | OpenAI Chat Completions, OpenAI Responses, Anthropic, Gemini Interactions, Bedrock Converse, xAI | JSON and streaming |
+
+The suite checks images, structured output, usage, termination and all 30 ordered adapter switches between a tool call and its result. It also replays a conversation from Claude through Gemini to OpenAI, checks which providers receive opaque state, and exercises rate limits, unavailability, first-token timeouts and interrupted streams.
+
+`task test:matrix:live` makes **paid requests**. It compares each client stream with the native response from the same generation. It sends one synthetic text request per client and configured provider, up to 20 requests with a 512-token output limit each. It uses Responses for OpenAI. Missing credentials skip that provider. Invalid credentials or no configured providers fail the run.
+
+Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY` in the environment or the project's `.env`. Bedrock needs `AWS_REGION` and either `AWS_BEARER_TOKEN_BEDROCK` or AWS access key environment variables. Override a model with `WINGMAN_LIVE_<PROVIDER>_MODEL`, for example `WINGMAN_LIVE_BEDROCK_MODEL` for a regional inference profile.
 
 ### Web Access (Search · Scrape · Research)
 
@@ -859,7 +894,7 @@ scrapers:
 
 #### Researchers
 
-Run an end-to-end research workflow. Types: `exa`, `openai`, `anthropic`, `perplexity`, `custom`, or the built-in `agent` that orchestrates your own model with a searcher + scraper.
+Run an end-to-end research workflow with `exa`, `openai`, `anthropic`, or `custom`. The built-in `agent` can also coordinate your own model, searcher and scraper.
 
 ```yaml
 researchers:
@@ -966,13 +1001,24 @@ extractors:
 
 #### Mistral Extractor
 
-Supports PDF, DOCX, PPTX, PNG, JPEG, and AVIF using the fixed Mistral API endpoint. `model` selects the OCR model and defaults to `mistral-ocr-latest`.
+Supports PDF, DOCX, PPTX, PNG, JPEG, and AVIF. `model` selects the OCR model and defaults to `mistral-ocr-latest`. `url` defaults to `https://api.mistral.ai/v1/`; requests go to `{url}/ocr`.
 
 ```yaml
 extractors:
   mistral:
     type: mistral
     token: ${MISTRAL_API_KEY}
+```
+
+Azure AI Foundry serves the same OCR API under `/providers/mistral/azure/ocr`. For `azure.com` hosts the key is sent as `api-key` instead of a bearer token. Set `model` to the deployment's model name, since `mistral-ocr-latest` isn't offered there.
+
+```yaml
+extractors:
+  mistral:
+    type: mistral
+    url: https://YOUR_RESOURCE.services.ai.azure.com/providers/mistral/azure
+    token: ${AZURE_FOUNDRY_KEY}
+    model: mistral-ocr-4-0
 ```
 
 
@@ -1174,11 +1220,10 @@ Clients can include `_meta.progressToken` in `tools/call` to receive `notificati
 | `agent` | Planning, search queries and source URLs, retrieval counts, evidence review. |
 | `openai` | Queue/planning, native web search stages, queries and page URLs when supplied by the API, report drafting. The completed response supplies the report and citations. |
 | `anthropic` | Search queries, fetched URLs, search results and tool errors, code analysis, report drafting. Paused server-tool turns continue automatically; cited fetch documents retain their source URLs. |
-| `perplexity` | Source discovery counts, analysis, report drafting. Reasoning text is omitted and numbered citations retain their source URLs. |
 | `exa` | Search/synthesis, streamed report drafting and character milestones, source counts. Non-streaming responses remain supported. |
 | `custom` | Waiting for the remote report. The existing unary gRPC protocol supplies no intermediate events. |
 
-The streaming providers stop when the consumer ends iteration and report incomplete or truncated streams as errors. OpenAI and Perplexity honor the configured `model`.
+The streaming providers stop when the consumer ends iteration and report incomplete or truncated streams as errors. OpenAI honors the configured `model`.
 
 ```json
 {
@@ -1239,7 +1284,7 @@ Live comparison on 2026-10-13, using two runs of each task over HTTP MCP (all ti
 | Hosted Exa deep-reasoning | 7.8–9.9 s | 11.8–14.1 s | 2/4; unrelated source URLs |
 | Hosted Anthropic, claude-sonnet-4-6 | 10.5–10.9 s | 25.3–27.2 s | 2/4; both broader reports too long |
 
-Manual review found additional issues outside the literal grader: Exa overstated disconnect handling from SHOULD NOT to MUST NOT, Anthropic described SSE and resumability recommendations as stronger requirements, and one OpenAI paragraph attached a cancellation citation to a transport-specific disconnect claim. Both production-agent broader reports kept the normative distinctions and cited the relevant sources. Perplexity was not tested live because no API key was available. These are small-sample observations, not universal provider rankings. The routing evaluation used the actual `config.yaml` instructions: 24/24 initial mode choices passed; after correcting invented dates and batch-query syntax observed in earlier runs, all 24 argument checks passed too.
+Manual review found additional issues outside the literal grader: Exa overstated disconnect handling from SHOULD NOT to MUST NOT, Anthropic described SSE and resumability recommendations as stronger requirements, and one OpenAI paragraph attached a cancellation citation to a transport-specific disconnect claim. Both production-agent broader reports kept the normative distinctions and cited the relevant sources. These are small-sample observations, not universal provider rankings. The routing evaluation used the actual `config.yaml` instructions: 24/24 initial mode choices passed; after correcting invented dates and batch-query syntax observed in earlier runs, all 24 argument checks passed too.
 
 Exa extraction is independent of tool context limits. `web_fetch` receives all returned Exa text before applying local pagination or passage selection. The agent uses 6,000-character reads and can select evidence anywhere in the extracted document or continue with `start_index`. Exa can still omit page sections upstream: on Blick, full/HTML/section options mostly added image markup without recovering missing headlines. A longer MCP transports page returned 12,326 characters with both default and full extraction. The production scraper remains Exa with no fallback. Compare extraction modes with `EXA_EXTRACTION_LIVE=1 EXA_EXTRACTION_URL=https://example.com go test ./pkg/scraper/exa -run TestLiveExtractionModes -v`; set `EXA_EXTRACTION_OUTPUT` to save the source text and timings.
 

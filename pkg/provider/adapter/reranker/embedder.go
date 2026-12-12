@@ -3,7 +3,6 @@ package reranker
 import (
 	"context"
 	"errors"
-	"sort"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 )
@@ -25,8 +24,9 @@ func FromEmbedder(model string, embedder provider.Embedder) *EmbedderAdapter {
 }
 
 func (a *EmbedderAdapter) Rerank(ctx context.Context, query string, texts []string, options *provider.RerankOptions) ([]provider.Ranking, error) {
-	if options == nil {
-		options = new(provider.RerankOptions)
+	limit, err := rankingLimit(len(texts), options)
+	if err != nil || limit == 0 {
+		return nil, err
 	}
 
 	queryResult, err := a.embedder.Embed(ctx, []string{query}, nil)
@@ -60,15 +60,5 @@ func (a *EmbedderAdapter) Rerank(ctx context.Context, query string, texts []stri
 		})
 	}
 
-	sort.SliceStable(results, func(i, j int) bool {
-		return results[i].Score > results[j].Score
-	})
-
-	if options.Limit != nil {
-		limit := min(*options.Limit, len(results))
-
-		results = results[:limit]
-	}
-
-	return results, nil
+	return topRankings(results, limit), nil
 }

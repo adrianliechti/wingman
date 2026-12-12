@@ -38,7 +38,7 @@ func newConfig(endpoint, model string, options ...Option) (*Config, error) {
 	resourceURL, err := url.Parse(cfg.url)
 	if err != nil || (resourceURL.Scheme != "http" && resourceURL.Scheme != "https") || resourceURL.Hostname() == "" ||
 		resourceURL.User != nil || (resourceURL.Path != "" && resourceURL.Path != "/") || resourceURL.RawQuery != "" || resourceURL.ForceQuery || resourceURL.Fragment != "" {
-		return nil, errors.New("azure speech requires an http(s) resource URL without a path, query, fragment, or credentials (e.g. https://your-resource.cognitiveservices.azure.com)")
+		return nil, errors.New("azure requires an http(s) resource URL without a path, query, fragment, or credentials (e.g. https://your-resource.cognitiveservices.azure.com)")
 	}
 	cfg.url = resourceURL.Scheme + "://" + resourceURL.Host
 

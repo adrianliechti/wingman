@@ -204,6 +204,11 @@ func KindFromError(err error) ErrorKind {
 	return ""
 }
 
+// InvalidResponse reports an upstream contract violation (HTTP 502).
+func InvalidResponse(format string, args ...any) error {
+	return &ProviderError{Kind: ErrorKindInternal, Type: "server_error", Message: fmt.Sprintf(format, args...)}
+}
+
 // InvalidRequest marks an error raised while building a request, before
 // anything is sent upstream, as a client error (400). Errors that already
 // carry a classification are returned unchanged.

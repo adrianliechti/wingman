@@ -8,6 +8,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 	"github.com/openai/openai-go/v4/responses"
 )
 
@@ -74,7 +75,7 @@ func (d *responseToolDecoder) decode(item any, responseID string, index int64) (
 		if len(payload) == 0 || string(payload) == "null" {
 			payload = jsontext.Value("[]")
 		}
-		return provider.ToolResultContent(provider.ToolResult{ID: id, Kind: provider.ToolKindToolSearch, Execution: string(item.Execution), Payload: payload}), nil
+		return provider.ToolResultContent(toolsearch.Result(id, string(item.Execution), string(item.Status), payload)), nil
 	}
 	return provider.Content{}, nil
 }

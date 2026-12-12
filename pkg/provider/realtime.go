@@ -39,6 +39,8 @@ type RealtimeSession interface {
 // between stateful providers. Wire adapters can use it to avoid inventing
 // acknowledgements that a provider will emit itself.
 type RealtimeCapabilities struct {
+	AsyncTools AsyncToolSupport
+
 	// Dedicated transcription and translation models cannot be selected as the
 	// default conversational model, even when registered under an arbitrary alias.
 	TranscriptionOnly bool
@@ -75,6 +77,17 @@ type RealtimeOptions struct {
 	// History is sent before interactive input starts. Providers whose native
 	// protocol has a dedicated history phase can therefore preserve ordering.
 	History []Message
+}
+
+// ToolAsync resolves the optional flag for a realtime function. A caller
+// can use the model's default, or false to check for explicit opt-in.
+func ToolAsync(tools []Tool, name string, fallback bool) bool {
+	for i := range tools {
+		if t := &tools[i]; t.Name == name && t.Async != nil {
+			return *t.Async
+		}
+	}
+	return fallback
 }
 
 // RealtimeInputOptions configures the audio the client streams in.

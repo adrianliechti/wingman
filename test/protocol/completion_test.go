@@ -215,20 +215,7 @@ func TestUpstreamFailureContracts(t *testing.T) {
 					}
 					requireStatus(t, status, 200, raw)
 					requireType(t, headers, "text/event-stream")
-					errors := 0
-					for _, e := range frames(t, raw) {
-						if e.Data["error"] != nil || e.Event == "error" || e.Event == "response.failed" {
-							errors++
-						}
-						if e.Event == "response.completed" || e.Event == "message_stop" || at(e.Data, "candidates", 0, "finishReason") == "STOP" || at(e.Data, "choices", 0, "finish_reason") == "stop" {
-							t.Fatalf("upstream failure emitted success: %s", raw)
-						}
-					}
-					wantErrors := 1
-					if p.name == "responses" {
-						wantErrors = 2 // error followed by response.failed
-					}
-					equal(t, "error event count", errors, wantErrors)
+					checkFailedStream(t, p.name, raw)
 				})
 			}
 		}
@@ -324,4 +311,22 @@ func TestClientCancellationReachesUpstream(t *testing.T) {
 			}
 		})
 	}
+}
+
+func checkFailedStream(t *testing.T, protocol string, raw []byte) {
+	t.Helper()
+	errors := 0
+	for _, e := range frames(t, raw) {
+		if e.Data["error"] != nil || e.Event == "error" || e.Event == "response.failed" {
+			errors++
+		}
+		if e.Event == "response.completed" || e.Event == "message_stop" || at(e.Data, "candidates", 0, "finishReason") == "STOP" || at(e.Data, "choices", 0, "finish_reason") == "stop" {
+			t.Fatalf("upstream failure emitted success: %s", raw)
+		}
+	}
+	wantErrors := 1
+	if protocol == "responses" {
+		wantErrors = 2 // error followed by response.failed
+	}
+	equal(t, "error event count", errors, wantErrors)
 }

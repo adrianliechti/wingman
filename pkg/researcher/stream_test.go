@@ -12,7 +12,6 @@ import (
 	"github.com/adrianliechti/wingman/pkg/researcher/anthropic"
 	"github.com/adrianliechti/wingman/pkg/researcher/exa"
 	"github.com/adrianliechti/wingman/pkg/researcher/openai"
-	"github.com/adrianliechti/wingman/pkg/researcher/perplexity"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -37,9 +36,6 @@ func TestStreamingProvidersReleaseResourcesWhenConsumerStops(t *testing.T) {
 		}},
 		{"anthropic", "event: message_start\ndata: " + `{"type":"message_start","message":{"id":"test","content":[],"role":"assistant"}}`, func(client *http.Client) (researcher.Provider, error) {
 			return anthropic.New("test", anthropic.WithClient(client))
-		}},
-		{"perplexity", `data: {"choices":[{"index":0,"delta":{"content":"Report"}}]}`, func(client *http.Client) (researcher.Provider, error) {
-			return perplexity.New("test", perplexity.WithClient(client))
 		}},
 		{"exa", `data: {"type":"text-delta","delta":"Report"}`, func(client *http.Client) (researcher.Provider, error) { return exa.New("test", exa.WithClient(client)) }},
 	} {

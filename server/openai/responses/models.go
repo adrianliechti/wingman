@@ -270,6 +270,14 @@ func (t *ToolChoice) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 				value.Mode, value.AllowedTools = wire.Mode, wire.AllowedTools
 			}
 		}
+		if (wire.Type == "allowed_tools" || wire.Type == "function" || wire.AllowedTools != nil) && len(value.AllowedTools) == 0 {
+			return errors.New("tool_choice requires at least one named function")
+		}
+		for _, tool := range value.AllowedTools {
+			if tool.Type != "function" || tool.Name == "" {
+				return errors.New("only named functions are supported in allowed_tools")
+			}
+		}
 	}
 	*t = value
 	return nil

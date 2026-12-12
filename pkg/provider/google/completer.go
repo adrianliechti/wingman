@@ -8,7 +8,7 @@ import (
 	"slices"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
+	"github.com/adrianliechti/wingman/pkg/provider/adapter"
 
 	"google.golang.org/genai/interactions/models/operations"
 	"google.golang.org/genai/interactions/retry"
@@ -31,10 +31,13 @@ func NewCompleter(model string, options ...Option) (*Completer, error) {
 // Complete uses stateless Interactions requests. Wingman owns the history, so
 // requests disable storage and replay the full sequence of input/output steps.
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+	return adapter.Protocol{MediaOutput: true}.Complete(ctx, messages, options, c.complete)
+}
+
+func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
 	return func(yield func(*provider.Completion, error) bool) {
 		messages = provider.ResolveInstructions(messages)
 		messages, options = provider.ResolveConfigurationUpdates(messages, options)
-		messages, options = toolsearch.Inline(messages, options)
 		// The Interactions API rejects a request that ends with a model turn; OpenAI clients may send one.
 		if provider.EndsWithAssistantTurn(messages) {
 			messages = append(slices.Clone(messages), provider.UserMessage(provider.ContinuationText))

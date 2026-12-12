@@ -61,11 +61,28 @@ func (e *Embedder) Embed(ctx context.Context, texts []string, options *provider.
 		return nil, convertError(err)
 	}
 
+	if len(resp.Embeddings) != len(texts) {
+		return nil, provider.InvalidResponse("gemini: expected %d embeddings, got %d", len(texts), len(resp.Embeddings))
+	}
+
 	result := &provider.Embedding{
 		Model: e.model,
 	}
 
-	for _, e := range resp.Embeddings {
+	var dimensions int
+	if options.Dimensions != nil {
+		dimensions = *options.Dimensions
+	}
+	for i, e := range resp.Embeddings {
+		if e == nil || len(e.Values) == 0 {
+			return nil, provider.InvalidResponse("gemini: missing embedding at index %d", i)
+		}
+		if dimensions == 0 {
+			dimensions = len(e.Values)
+		}
+		if len(e.Values) != dimensions {
+			return nil, provider.InvalidResponse("gemini: expected %d dimensions at index %d, got %d", dimensions, i, len(e.Values))
+		}
 		result.Embeddings = append(result.Embeddings, e.Values)
 	}
 

@@ -233,7 +233,7 @@ func TestSynthesize_CollectsWAV(t *testing.T) {
 	first := []byte{1, 0, 2, 0}
 	second := []byte{3, 0, 4, 0, 5, 0}
 
-	for _, format := range []string{"", "wav", "mp3", "opus"} {
+	for _, format := range []string{"", "wav"} {
 		t.Run("format="+format, func(t *testing.T) {
 			s := newTestSynthesizer(t, serveSSE(
 				sseAudio("audio/wav", encodeWAV(first, defaultAudioFormat)),

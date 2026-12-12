@@ -200,6 +200,10 @@ func mistralExtractor(cfg extractorConfig, context extractorContext) (extractor.
 	if context.Client != nil {
 		options = append(options, mistral.WithClient(context.Client))
 	}
+	if cfg.URL != "" {
+		options = append(options, mistral.WithURL(cfg.URL))
+	}
+
 	if cfg.Model != "" {
 		options = append(options, mistral.WithModel(cfg.Model))
 	}

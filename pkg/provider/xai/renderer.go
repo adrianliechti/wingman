@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 
@@ -49,55 +50,73 @@ func (r *Renderer) Render(ctx context.Context, input string, options *provider.R
 		return nil, err
 	}
 
-	result := &provider.Rendering{
-		ID:    uuid.NewString(),
-		Model: r.model,
-	}
-
-	// The edit endpoint takes a single image and no mask, so a mask cannot be
-	// honored or emulated; a markup is composited onto that image.
-	if options.Mask != nil {
-		return nil, &provider.ProviderError{
-			Kind:    provider.ErrorKindInvalidArgument,
-			Type:    "invalid_request_error",
-			Message: "mask is not supported by xAI image models",
-		}
-	}
-
-	prompt, images, err := provider.EmulateEditGuides(input, options.Images, nil, options.Markup)
-
+	prompt, images, err := provider.EmulateEditGuides(input, options.Images, options.Mask, options.Markup)
 	if err != nil {
 		return nil, err
 	}
-
-	if len(images) == 0 {
-		data, err := r.generate(ctx, prompt)
-
-		if err != nil {
-			return nil, err
-		}
-
-		result.Content = data
-		result.ContentType = http.DetectContentType(data)
-	} else {
-		data, err := r.edit(ctx, prompt, images)
-
-		if err != nil {
-			return nil, err
-		}
-
-		result.Content = data
-		result.ContentType = http.DetectContentType(data)
+	if len(images) > 5 {
+		return nil, provider.InvalidRequest(errors.New("xAI accepts up to five edit images including mask and markup references"))
 	}
 
-	return result, nil
+	body := imageRequest{
+		Model: r.model, Prompt: prompt, ResponseFormat: "b64_json", AspectRatio: options.Aspect,
+	}
+	path := "/images/generations"
+	if len(images) == 0 {
+		if options.Resolution == provider.Resolution1K || options.Resolution == provider.Resolution2K {
+			body.Resolution = strings.ToLower(string(options.Resolution))
+		}
+		if options.Quality == provider.QualityLow || options.Quality == provider.QualityMedium {
+			body.Quality = options.Quality
+		}
+	} else {
+		path = "/images/edits"
+		for _, img := range images {
+			mime := img.ContentType
+			if mime == "" {
+				mime = "image/png"
+			}
+			body.Images = append(body.Images, imageInput{
+				Type: "image_url",
+				URL:  fmt.Sprintf("data:%s;base64,%s", mime, base64.StdEncoding.EncodeToString(img.Content)),
+			})
+		}
+		if len(body.Images) == 1 {
+			body.Image = &body.Images[0]
+			body.Images = nil
+		}
+	}
+
+	var result imageResponse
+	if err := r.do(ctx, r.url+path, body, &result); err != nil {
+		return nil, err
+	}
+	if len(result.Data) == 0 {
+		return nil, errors.New("no image data in response")
+	}
+	data, err := r.getData(ctx, result.Data[0])
+	if err != nil {
+		return nil, err
+	}
+	return &provider.Rendering{
+		ID: uuid.NewString(), Model: r.model, Content: data, ContentType: http.DetectContentType(data),
+	}, nil
 }
 
-type generateRequest struct {
-	Model          string `json:"model"`
-	Prompt         string `json:"prompt"`
-	N              int    `json:"n,omitzero"`
-	ResponseFormat string `json:"response_format,omitzero"`
+type imageRequest struct {
+	Model          string               `json:"model"`
+	Prompt         string               `json:"prompt"`
+	ResponseFormat string               `json:"response_format"`
+	AspectRatio    provider.AspectRatio `json:"aspect_ratio,omitzero"`
+	Resolution     string               `json:"resolution,omitzero"`
+	Quality        provider.Quality     `json:"quality,omitzero"`
+	Image          *imageInput          `json:"image,omitempty"`
+	Images         []imageInput         `json:"images,omitempty"`
+}
+
+type imageInput struct {
+	URL  string `json:"url"`
+	Type string `json:"type"`
 }
 
 type imageResponse struct {
@@ -107,73 +126,6 @@ type imageResponse struct {
 type imageData struct {
 	URL     string `json:"url,omitzero"`
 	B64JSON string `json:"b64_json,omitzero"`
-}
-
-func (r *Renderer) generate(ctx context.Context, prompt string) ([]byte, error) {
-	body := generateRequest{
-		Model:          r.model,
-		Prompt:         prompt,
-		N:              1,
-		ResponseFormat: "b64_json",
-	}
-
-	var result imageResponse
-
-	if err := r.do(ctx, r.url+"/images/generations", body, &result); err != nil {
-		return nil, err
-	}
-
-	if len(result.Data) == 0 {
-		return nil, errors.New("no image data in response")
-	}
-
-	return r.getData(ctx, result.Data[0])
-}
-
-type editRequest struct {
-	Model          string     `json:"model"`
-	Prompt         string     `json:"prompt"`
-	Image          imageInput `json:"image"`
-	ResponseFormat string     `json:"response_format,omitzero"`
-}
-
-type imageInput struct {
-	URL  string `json:"url"`
-	Type string `json:"type"`
-}
-
-func (r *Renderer) edit(ctx context.Context, prompt string, images []provider.File) ([]byte, error) {
-	img := images[0]
-
-	contentType := img.ContentType
-
-	if contentType == "" {
-		contentType = "image/png"
-	}
-
-	dataURL := fmt.Sprintf("data:%s;base64,%s", contentType, base64.StdEncoding.EncodeToString(img.Content))
-
-	body := editRequest{
-		Model:  r.model,
-		Prompt: prompt,
-		Image: imageInput{
-			URL:  dataURL,
-			Type: "image_url",
-		},
-		ResponseFormat: "b64_json",
-	}
-
-	var result imageResponse
-
-	if err := r.do(ctx, r.url+"/images/edits", body, &result); err != nil {
-		return nil, err
-	}
-
-	if len(result.Data) == 0 {
-		return nil, errors.New("no image data in response")
-	}
-
-	return r.getData(ctx, result.Data[0])
 }
 
 func (r *Renderer) do(ctx context.Context, url string, body any, result any) error {
@@ -221,21 +173,7 @@ func (r *Renderer) getData(ctx context.Context, image imageData) ([]byte, error)
 	}
 
 	if image.URL != "" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, image.URL, nil)
-
-		if err != nil {
-			return nil, err
-		}
-
-		resp, err := r.client.Do(req)
-
-		if err != nil {
-			return nil, err
-		}
-
-		defer resp.Body.Close()
-
-		return io.ReadAll(resp.Body)
+		return provider.DownloadImage(ctx, r.client, image.URL, "")
 	}
 
 	return nil, errors.New("no image data in response")

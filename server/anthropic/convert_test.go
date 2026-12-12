@@ -12,6 +12,38 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 )
 
+func TestAsyncToolResultStatus(t *testing.T) {
+	for _, tt := range []struct {
+		fields    string
+		want      provider.ToolResultStatus
+		wantError bool
+	}{
+		{`"content":"ok"`, provider.ToolResultCompleted, false},
+		{`"status":"completed","content":"ok"`, provider.ToolResultCompleted, false},
+		{`"status":"running"`, provider.ToolResultRunning, false},
+		{`"status":"failed","content":"timeout"`, provider.ToolResultFailed, false},
+		{`"is_error":false`, provider.ToolResultCompleted, false},
+		{`"is_error":true,"content":"timeout"`, provider.ToolResultFailed, false},
+		{`"is_error":true`, 0, true},
+		{`"status":"failed"`, 0, true},
+		{`"status":"running","is_error":false`, 0, true},
+		{`"status":"completed","is_error":true`, 0, true},
+		{`"status":"pending"`, 0, true},
+	} {
+		var msg MessageParam
+		if err := json.Unmarshal([]byte(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"a",`+tt.fields+`}]}`), &msg); err != nil {
+			t.Fatal(err)
+		}
+		got, err := toMessage(0, msg)
+		if (err != nil) != tt.wantError {
+			t.Errorf("%s: unexpected error %v", tt.fields, err)
+		}
+		if err == nil && got.Content[0].ToolResult.Status != tt.want {
+			t.Errorf("%s: got status %v, want %v", tt.fields, got.Content[0].ToolResult.Status, tt.want)
+		}
+	}
+}
+
 // TestToMessage_ThinkingBlocks verifies that thinking and redacted_thinking
 // content blocks on input are preserved as Reasoning content. Without this
 // the signature is dropped on round-trip, causing Anthropic to reject the
@@ -88,8 +120,8 @@ func TestToMessage_ToolResultError(t *testing.T) {
 	}
 
 	result := msg.Content[0].ToolResult
-	if !result.IsError {
-		t.Fatal("expected tool result error flag")
+	if result.Status != provider.ToolResultFailed {
+		t.Fatal("expected failed tool result")
 	}
 	if len(result.Parts) != 1 || result.Parts[0].Text != "permission denied" {
 		t.Fatalf("tool result parts: %+v", result.Parts)

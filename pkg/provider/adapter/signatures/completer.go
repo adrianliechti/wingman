@@ -4,6 +4,7 @@ package signatures
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"maps"
 	"strings"
@@ -44,14 +45,22 @@ func FromCompleter(completer provider.Completer) *Completer {
 }
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	messages = resolveMessages(messages, c.realm)
-
 	if c.realm == "" {
 		options = stripOptions(options)
 	}
 
 	return func(yield func(*provider.Completion, error) bool) {
-		input := messages
+		for _, m := range messages {
+			for _, part := range m.Content {
+				if cp := part.Compaction; cp != nil && cp.Content == "" && cp.Signature != "" {
+					if _, ok := own(c.realm, cp.Signature); !ok {
+						yield(nil, provider.InvalidRequest(errors.New("encrypted compaction requires the model that produced it or a readable summary")))
+						return
+					}
+				}
+			}
+		}
+		input := resolveMessages(messages, c.realm)
 		for attempt := 0; attempt < 2; attempt++ {
 			emitted, retry := false, false
 			for completion, err := range c.completer.Complete(ctx, input, options) {

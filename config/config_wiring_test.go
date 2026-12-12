@@ -212,7 +212,7 @@ func TestHTTPExtractorClientConfiguration(t *testing.T) {
 			sentinel := errors.New("configured HTTP client")
 			client := &http.Client{Transport: googleTranslatorRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				called = true
-				if kind == "mistral" && req.URL.String() != "https://api.mistral.ai/v1/ocr" {
+				if kind == "mistral" && req.URL.String() != "https://extractor.test/ocr" {
 					t.Errorf("Mistral endpoint = %s", req.URL)
 				}
 				return nil, sentinel
