@@ -822,6 +822,19 @@ The opt-in live replay test uses the OpenAI and Anthropic keys from the environm
 WINGMAN_ROUTER_LIVE=1 go test -v -count=1 -run '^TestAutoRouterLiveCrossProviderReplay$' ./server/openai/responses
 ```
 
+#### Cross-provider compatibility
+
+`task test:matrix` runs the offline [protocol tests](test/protocol). The same client keeps its model name when the upstream changes. Tests run through Wingman's HTTP server, router and SDK adapters with synthetic responses at the provider boundary.
+
+| Client APIs | Upstream adapters | Response modes |
+| --- | --- | --- |
+| OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini GenerateContent | OpenAI Chat Completions, OpenAI Responses, Anthropic, Gemini Interactions, Bedrock Converse, xAI | JSON and streaming |
+
+The suite checks images, structured output, usage, termination and all 30 ordered adapter switches between a tool call and its result. It also replays a conversation from Claude through Gemini to OpenAI, checks which providers receive opaque state, and exercises rate limits, unavailability, first-token timeouts and interrupted streams.
+
+`task test:matrix:live` makes **paid requests**. It compares each client stream with the native response from the same generation. It sends one synthetic text request per client and configured provider, up to 20 requests with a 512-token output limit each. It uses Responses for OpenAI. Missing credentials skip that provider. Invalid credentials or no configured providers fail the run.
+
+Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY` in the environment or the project's `.env`. Bedrock needs `AWS_REGION` and either `AWS_BEARER_TOKEN_BEDROCK` or AWS access key environment variables. Override a model with `WINGMAN_LIVE_<PROVIDER>_MODEL`, for example `WINGMAN_LIVE_BEDROCK_MODEL` for a regional inference profile.
 
 ### Web Access (Search · Scrape · Research)
 

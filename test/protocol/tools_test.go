@@ -72,18 +72,7 @@ func TestParallelToolRoundTrip(t *testing.T) {
 					writeChunk(w, nil, nil, map[string]any{"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12})
 					io.WriteString(w, "data: [DONE]\n\n")
 				})
-				schema := map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}, "required": []string{"city"}}
-				function := map[string]any{"name": "weather", "parameters": schema}
-				switch p.name {
-				case "chat":
-					p.body["tools"] = []any{map[string]any{"type": "function", "function": function}}
-				case "responses":
-					p.body["tools"] = []any{map[string]any{"type": "function", "name": "weather", "parameters": schema}}
-				case "anthropic":
-					p.body["tools"] = []any{map[string]any{"name": "weather", "input_schema": schema}}
-				case "gemini":
-					p.body["tools"] = []any{map[string]any{"functionDeclarations": []any{function}}}
-				}
+				addWeatherTool(p)
 				status, _, raw := post(t, local, p.path, p.body)
 				requireStatus(t, status, 200, raw)
 				calls := readToolCalls(t, p.name, stream, raw)
@@ -259,5 +248,20 @@ func appendToolResults(t *testing.T, p *protocol, calls []toolCall) {
 		p.body["messages"] = append(p.body["messages"].([]any), map[string]any{"role": "assistant", "content": invocation}, map[string]any{"role": "user", "content": results})
 	case "gemini":
 		p.body["contents"] = append(p.body["contents"].([]any), map[string]any{"role": "model", "parts": invocation}, map[string]any{"role": "user", "parts": results})
+	}
+}
+
+func addWeatherTool(p protocol) {
+	schema := map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}, "required": []string{"city"}}
+	function := map[string]any{"name": "weather", "parameters": schema}
+	switch p.name {
+	case "chat":
+		p.body["tools"] = []any{map[string]any{"type": "function", "function": function}}
+	case "responses":
+		p.body["tools"] = []any{map[string]any{"type": "function", "name": "weather", "parameters": schema}}
+	case "anthropic":
+		p.body["tools"] = []any{map[string]any{"name": "weather", "input_schema": schema}}
+	case "gemini":
+		p.body["tools"] = []any{map[string]any{"functionDeclarations": []any{function}}}
 	}
 }

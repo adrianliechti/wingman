@@ -87,6 +87,18 @@ tasks:
     cmds:
       - go test -v -count=1 -timeout 5m ./test/protocol ./server/openai/realtime -run '^TestLiveAsync(Completers|Realtime)$'
 
+  test:matrix:
+    desc: Check client protocols and provider switches offline
+    cmds:
+      - go test -count=1 -skip 'Live|Integration' ./test/protocol
+
+  test:matrix:live:
+    desc: Compare streamed client responses against paid live providers
+    env:
+      WINGMAN_MATRIX_LIVE: '1'
+    cmds:
+      - go test -v -count=1 -timeout 16m -run '^TestLiveProviderMatrix$' ./test/protocol
+
   test:compatibility:
     desc: Compare current API contracts against OpenAI, Anthropic, and local Wingman
     dotenv: ['.env']
