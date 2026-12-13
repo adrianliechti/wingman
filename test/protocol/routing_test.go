@@ -108,15 +108,17 @@ func TestModelsRespectPolicy(t *testing.T) {
 	cfg := &config.Config{Policy: modelPolicy{deniedID: "hidden"}}
 	cfg.RegisterModel("visible")
 	cfg.RegisterModel("hidden")
+	cfg.RegisterModel("another")
 	local := configuredGateway(t, cfg)
 	status, _, raw := request(t, local, http.MethodGet, "/v1/models", "", nil)
 	requireStatus(t, status, 200, raw)
 	body := object(t, raw)
 	models, ok := body["data"].([]any)
-	if !ok || len(models) != 1 {
+	if !ok || len(models) != 2 {
 		t.Fatalf("model listing leaked inaccessible models: %s", raw)
 	}
-	equal(t, "visible model", at(models[0], "id"), "visible")
+	equal(t, "first listed model", at(models[0], "id"), "visible")
+	equal(t, "second listed model", at(models[1], "id"), "another")
 	for _, id := range []string{"visible", "hidden", "unknown"} {
 		status, _, raw := request(t, local, http.MethodGet, "/v1/models/"+id, "", nil)
 		if id == "visible" {
@@ -163,8 +165,8 @@ routers:
 	if !ok || len(models) != 2 {
 		t.Fatalf("unexpected model listing: %s", raw)
 	}
-	equal(t, "first listed model", at(models[0], "id"), "chat")
-	equal(t, "second listed model", at(models[1], "id"), "gpt-4o-mini")
+	equal(t, "first listed model", at(models[0], "id"), "gpt-4o-mini")
+	equal(t, "second listed model", at(models[1], "id"), "chat")
 
 	status, _, raw = request(t, local, http.MethodGet, "/v1/models/chat-backend", "", nil)
 	requireStatus(t, status, 200, raw)
@@ -247,7 +249,7 @@ agents:
 	if !ok || len(models) != 4 {
 		t.Fatalf("unexpected model listing: %s", raw)
 	}
-	for i, id := range []string{"assistant", "gpt-4.1-nano", "gpt-4o-mini", "team-chat"} {
+	for i, id := range []string{"gpt-4.1-nano", "gpt-4o-mini", "team-chat", "assistant"} {
 		equal(t, "listed model", at(models[i], "id"), id)
 	}
 

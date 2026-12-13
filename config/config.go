@@ -31,6 +31,7 @@ type Config struct {
 	Budget      budget.Provider
 
 	models          map[string]provider.Model
+	modelOrder      []string
 	modelVisibility map[string]modelVisibility
 
 	completer   modelRegistry[provider.Completer]

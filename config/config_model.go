@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
@@ -24,6 +23,7 @@ func (cfg *Config) RegisterModel(id string) {
 	cfg.models[id] = provider.Model{
 		ID: id,
 	}
+	cfg.modelOrder = append(cfg.modelOrder, id)
 }
 
 type modelVisibility string
@@ -60,15 +60,13 @@ func (cfg *Config) isInternalModel(id string) bool {
 func (cfg *Config) Models() []provider.Model {
 	var result []provider.Model
 
-	for id, m := range cfg.models {
+	for _, id := range cfg.modelOrder {
 		switch cfg.modelVisibility[id] {
 		case visibilityHidden, visibilityInternal:
 			continue
 		}
-		result = append(result, m)
+		result = append(result, cfg.models[id])
 	}
-
-	sort.SliceStable(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 
 	return result
 }

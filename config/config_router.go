@@ -56,8 +56,7 @@ func (cfg *Config) registerRouters(f *configFile) error {
 		return err
 	}
 
-	// A router can route to another router or fall back on one. Register each
-	// after the routers it names, whatever their order in the configuration.
+	// Register model IDs in declaration order before resolving router dependencies.
 	ids := configIDs(&f.Routers)
 	waiting := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -65,9 +64,13 @@ func (cfg *Config) registerRouters(f *configFile) error {
 			if err := cfg.registerModelVisibility(id, config.Visibility); err != nil {
 				return err
 			}
+			cfg.RegisterModel(id)
 			waiting[id] = true
 		}
 	}
+
+	// A router can route to another router or fall back on one. Build each
+	// after the routers it names, whatever their order in the configuration.
 	for len(waiting) > 0 {
 		registered := false
 		for _, id := range ids {

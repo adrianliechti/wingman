@@ -16,6 +16,12 @@ as a stream, preserving support for larger uploads.
 
 List available models or get a specific model by ID.
 
+`GET /v1/models` lists provider models first, followed by routers and then agents.
+It preserves declaration order within each section, including the order of
+providers and their models. Each ID appears once, at its first declaration.
+Visibility and access policies filter the list. Setting `default: true` leaves
+the order unchanged.
+
 ## Chat Completions
 
 **Endpoint:** `POST /v1/chat/completions`

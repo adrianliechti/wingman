@@ -35,6 +35,48 @@ providers:
 	}
 }
 
+func TestModelDeclarationOrder(t *testing.T) {
+	cfg, err := parseTestConfig(t, `
+providers:
+  - type: openai-compatible
+    models:
+      gpt-4o:
+      gpt-4.1:
+        default: true
+  - type: openai-compatible
+    models: [gpt-4o-mini, gpt-4o, gpt-4.1-nano]
+routers:
+  team:
+    type: roundrobin
+    models: [pool]
+  pool:
+    type: roundrobin
+    models: [gpt-4o]
+agents:
+  writer:
+    type: assistant
+    model: team
+  editor:
+    type: assistant
+    model: pool
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var ids []string
+	for _, model := range cfg.Models() {
+		ids = append(ids, model.ID)
+	}
+	want := []string{"gpt-4o", "gpt-4.1", "gpt-4o-mini", "gpt-4.1-nano", "team", "pool", "writer", "editor"}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("listed models = %v, want %v", ids, want)
+	}
+	if got := cfg.CompletionModelID(""); got != "gpt-4.1" {
+		t.Fatalf("default model = %q, want gpt-4.1", got)
+	}
+}
+
 func TestModelVisibilityValidation(t *testing.T) {
 	for _, tc := range []struct{ config, want string }{
 		{`
