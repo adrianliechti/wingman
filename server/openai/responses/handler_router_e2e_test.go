@@ -443,6 +443,35 @@ func TestAutoRouterTriesOtherRoutesAfterRejection(t *testing.T) {
 	})
 }
 
+func TestAutoRouterRetriesMalformedDecision(t *testing.T) {
+	var calls upstreamLog
+	_, url := routerE2E(t, "", e2eAutoRouter, func(w http.ResponseWriter, _ *http.Request, call upstreamCall) {
+		switch call.Path {
+		case "/v1/decisions":
+			if calls.add("decider") == 1 {
+				// Both candidates have scores in range, but their sum is invalid.
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"model":"gpt-6-luna","answers":[{"name":"model","type":"choice","choice":"claude-sonnet-5-5","confidence":0.9,"probabilities":[{"value":"gpt-6.2-sol","probability":0.8},{"value":"claude-sonnet-5-5","probability":0.9}]}]}`)
+				return
+			}
+			poemsToClaude(t, w, call)
+		case "/v1/responses":
+			writeOpenAIText(w, "From GPT")
+		case "/v1/messages":
+			writeAnthropicText(w, "From Claude")
+		}
+	})
+	for i, want := range []string{e2eGPT, e2eClaude, e2eClaude} {
+		response := postReplayResponse(t, url, "auto", userInput("Write a poem."), nil, false)
+		if response.Model != want {
+			t.Errorf("request %d: got %s, want %s", i, response.Model, want)
+		}
+	}
+	if got := calls.count("decider"); got != 2 {
+		t.Errorf("got %d decisions, want one failed decision and one cached success", got)
+	}
+}
+
 func TestAutoRouterRetriesSecondRankedModel(t *testing.T) {
 	const routers = `
 routers:
@@ -750,6 +779,73 @@ func TestAutoRouterDecidesOncePerTurn(t *testing.T) {
 	})
 }
 
+// A stable prompt_cache_key does not pin the route. Simulate a separate
+// prefix cache per model, with the original prefix still warm on return.
+func TestAutoRouterProviderCacheAcrossTurns(t *testing.T) {
+	const key = "conversation-42"
+	prefix := strings.Repeat("shared context ", 4096)
+	var calls upstreamLog
+	_, url := routerE2E(t, "", e2eAutoRouter, func(w http.ResponseWriter, _ *http.Request, call upstreamCall) {
+		if call.Path == "/v1/decisions" {
+			if strings.Contains(call.Body, key) || strings.Contains(call.Body, "shared context") {
+				t.Error("cache key or system prompt reached the decider")
+			}
+			poemsToClaude(t, w, call)
+			return
+		}
+		if !strings.Contains(call.Body, prefix) {
+			t.Error("provider lost the stable prompt prefix")
+		}
+		read, write := 0, 8192
+		if calls.add(call.Model) > 1 {
+			read, write = 8192, 0
+		}
+		switch call.Path {
+		case "/v1/responses":
+			if !strings.Contains(call.Body, `"prompt_cache_key":"`+key+`"`) || !strings.Contains(call.Body, `"prompt_cache_breakpoint"`) {
+				t.Error("OpenAI lost the cache key or explicit breakpoint")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: "+`{"type":"response.completed","response":{"model":%q,"status":"completed","usage":{"input_tokens":8292,"input_tokens_details":{"cached_tokens":%d,"cache_write_tokens":%d},"output_tokens":1},"output":[{"type":"message","id":"msg_gpt","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}`+"\n\n", call.Model, read, write)
+		case "/v1/messages":
+			if !strings.Contains(call.Body, `"cache_control"`) || !strings.Contains(call.Body, `"ttl":"5m"`) {
+				t.Error("Anthropic lost the translated cache breakpoint or TTL")
+			}
+			anthropicEvent(w, "message_start", fmt.Sprintf(`{"type":"message_start","message":{"id":"msg_claude","model":%q,"type":"message","role":"assistant","content":[],"usage":{"input_tokens":100,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":1}}}`, call.Model, read, write))
+			anthropicTextBlock(w, 0, "ok")
+			anthropicEnd(w)
+		}
+	})
+
+	input := []map[string]any{{"role": "system", "content": []map[string]any{{
+		"type": "input_text", "text": prefix, "prompt_cache_breakpoint": map[string]any{"mode": "explicit"},
+	}}}}
+	for _, turn := range []struct {
+		prompt, model string
+		read, write   int
+	}{
+		{"Give me a number.", e2eGPT, 0, 8192},
+		{"Double it.", e2eGPT, 8192, 0},
+		{"Write a poem about it.", e2eClaude, 0, 8192},
+		{"Give me another number.", e2eGPT, 8192, 0},
+	} {
+		input = append(input, userInput(turn.prompt)...)
+		status, body := postRouter(t, url, map[string]any{
+			"model": "auto", "input": input, "prompt_cache_key": key,
+			"prompt_cache_options": map[string]any{"mode": "explicit", "ttl": "30m"},
+		})
+		var response Response
+		if status != 200 || json.Unmarshal([]byte(body), &response) != nil || response.Usage == nil {
+			t.Fatalf("%s: HTTP %d without usage", turn.prompt, status)
+		}
+		details := response.Usage.InputTokensDetails
+		if response.Model != turn.model || response.Usage.InputTokens != 8292 || details == nil || details.CachedTokens != turn.read || details.CacheWriteTokens != turn.write {
+			t.Fatalf("%s: got %s, %d input tokens, %+v", turn.prompt, response.Model, response.Usage.InputTokens, details)
+		}
+		input = append(input, map[string]any{"role": "assistant", "content": "ok"})
+	}
+}
+
 // After failure_threshold failed decisions the decider is left alone for
 // recovery_timeout. Requests go to the first route without waiting for it,
 // and the failure is logged.
@@ -901,6 +997,23 @@ func TestAutoRouterDecisionEvidence(t *testing.T) {
 			}
 			if state.Available != tc.available || state.Required != tc.required || state.JSON != tc.json {
 				t.Errorf("tool choice %s, structured %t: got %s", tc.choice, tc.json, evidence)
+			}
+		}
+	})
+
+	t.Run("reasoning updates", func(t *testing.T) {
+		_, url := routerE2E(t, "", e2eAutoRouter, script)
+		input := userInput("Explain this result.")
+		for _, effort := range []string{"low", "high"} {
+			if effort == "high" {
+				input = append(input, map[string]any{"type": "configuration_update", "reasoning": map[string]any{"effort": effort}})
+			}
+			body := map[string]any{"model": "auto", "input": input, "reasoning": map[string]any{"effort": "low"}}
+			if status, response := postRouter(t, url, body); status != 200 {
+				t.Fatalf("HTTP %d: %s", status, response)
+			}
+			if got := last().Input; !strings.Contains(got, `"requested_effort":"`+effort+`"`) {
+				t.Errorf("want effort %q, got %s", effort, got)
 			}
 		}
 	})

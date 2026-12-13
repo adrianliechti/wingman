@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -47,6 +48,12 @@ func TestDecisionFallback(t *testing.T) {
 		want   string
 	}{
 		{"confident", &provider.ChoiceAnswer{Choice: "B", Confidence: 0.9, Probabilities: map[string]float64{"A": 0.1, "B": 0.9}}, nil, "B"},
+		{"at threshold", &provider.ChoiceAnswer{Choice: "B", Confidence: 0.4, Probabilities: map[string]float64{"A": 0.25, "B": 0.75}}, nil, "B"},
+		{"below threshold", &provider.ChoiceAnswer{Choice: "B", Confidence: math.Nextafter(0.4, 0), Probabilities: map[string]float64{"A": 0.25, "B": 0.75}}, nil, "A"},
+		{"rounding", &provider.ChoiceAnswer{Choice: "B", Confidence: 0.9, Probabilities: map[string]float64{"A": 0.1, "B": 0.899999}}, nil, "B"},
+		{"underfull", &provider.ChoiceAnswer{Choice: "B", Confidence: 0.9, Probabilities: map[string]float64{"A": 0.1, "B": 0.6}}, nil, "A"},
+		{"overfull", &provider.ChoiceAnswer{Choice: "B", Confidence: 0.9, Probabilities: map[string]float64{"A": 0.8, "B": 0.9}}, nil, "A"},
+		{"wrong winner", &provider.ChoiceAnswer{Choice: "B", Confidence: 0.9, Probabilities: map[string]float64{"A": 0.8, "B": 0.2}}, nil, "A"},
 		{"tie", &provider.ChoiceAnswer{Choice: "B", Confidence: 0.5, Probabilities: map[string]float64{"A": 0.5, "B": 0.5}}, nil, "A"},
 		{"uncertain", &provider.ChoiceAnswer{Choice: "B", Confidence: 0.3, Probabilities: map[string]float64{"A": 0.1, "B": 0.9}}, nil, "A"},
 		{"unknown", &provider.ChoiceAnswer{Choice: "X", Confidence: 1, Probabilities: map[string]float64{"X": 1}}, nil, "A"},
@@ -94,6 +101,112 @@ func TestDecisionFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMalformedDecisionKeepsHealthyCandidatesInOrder(t *testing.T) {
+	choices := []provider.DecisionOption{{Label: "A"}, {Label: "B"}, {Label: "C"}}
+	pickC := &provider.ChoiceAnswer{Choice: "C", Confidence: 1, Probabilities: map[string]float64{"B": 0, "C": 1}}
+	for name, answers := range map[string][]provider.DecisionAnswer{
+		"empty":          nil,
+		"wrong question": {{ID: "other", Choice: pickC}},
+		"extra answer":   {{ID: questionID, Choice: pickC}, {ID: questionID, Choice: pickC}},
+		"conflicting":    {{ID: questionID, Choice: pickC, Refusal: &provider.RefusalAnswer{}}},
+		"error":          {{ID: questionID, Error: &provider.ErrorAnswer{Message: "unavailable"}}},
+		"unoffered":      {{ID: questionID, Choice: &provider.ChoiceAnswer{Choice: "C", Confidence: 1, Probabilities: map[string]float64{"A": 0, "C": 1}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// A's circuit is open. The failure must leave both B and C available.
+			candidates := []int{1, 2}
+			err := rankCandidates(&provider.Decision{Answers: answers}, candidates, choices)
+			if err == nil || !slices.Equal(candidates, []int{1, 2}) {
+				t.Fatalf("got candidates %v, error %v", candidates, err)
+			}
+		})
+	}
+}
+
+func TestDecisionUsesRequestedOutputAndReasoning(t *testing.T) {
+	var inputs []evidence
+	decider := decideFunc(func(_ context.Context, in *provider.DecisionInput) (*provider.Decision, error) {
+		inputs = append(inputs, in.State.(evidence))
+		return &provider.Decision{Answers: []provider.DecisionAnswer{{ID: questionID, Refusal: &provider.RefusalAnswer{}}}}, nil
+	})
+	c, err := NewCompleter([]Route{{"A", "general", &member{model: "A"}}, {"B", "media", &member{model: "B"}}}, decider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range []struct {
+		reasoning  provider.ReasoningType
+		modalities []provider.OutputModality
+	}{
+		{},
+		{reasoning: provider.ReasoningTypeDisabled},
+		{reasoning: provider.ReasoningTypeAdaptive},
+		{modalities: []provider.OutputModality{provider.OutputText, provider.OutputAudio}},
+		{modalities: []provider.OutputModality{provider.OutputText, provider.OutputImage}},
+	} {
+		options := &provider.CompleteOptions{
+			ReasoningOptions: &provider.ReasoningOptions{Type: tc.reasoning},
+			OutputOptions:    &provider.OutputOptions{Modalities: tc.modalities},
+		}
+		messages := []provider.Message{provider.UserMessage("describe this")}
+		for range 2 {
+			for _, err := range c.Complete(t.Context(), messages, options) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			messages = append(messages, provider.ToolMessage("id", "private"))
+		}
+		if len(inputs) != i+1 || inputs[i].ReasoningType != tc.reasoning || !slices.Equal(inputs[i].OutputModalities, tc.modalities) {
+			t.Fatalf("want one decision for %+v, got %+v", tc, inputs)
+		}
+	}
+}
+
+func TestDecisionDeadlineAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := &member{model: "A"}, &member{model: "B"}
+		calls := 0
+		decider := decideFunc(func(ctx context.Context, _ *provider.DecisionInput) (*provider.Decision, error) {
+			calls++
+			if calls <= 2 {
+				<-ctx.Done()
+			}
+			// A late success must not override either deadline.
+			answer := &provider.ChoiceAnswer{Choice: "B", Confidence: 1, Probabilities: map[string]float64{"A": 0, "B": 1}}
+			return &provider.Decision{Answers: []provider.DecisionAnswer{{ID: questionID, Choice: answer}}}, nil
+		})
+		c, err := NewCompleter([]Route{{"A", "general", a}, {"B", "design", b}}, decider, router.WithFailureThreshold(1), router.WithRecoveryTimeout(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := []provider.Message{provider.UserMessage("design a queue")}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		var callerErr error
+		for _, err := range c.Complete(ctx, request, nil) {
+			callerErr = err
+		}
+		if !errors.Is(callerErr, context.DeadlineExceeded) || a.calls+b.calls != 0 {
+			t.Fatalf("caller deadline: %v, %d completions", callerErr, a.calls+b.calls)
+		}
+		// The caller's deadline leaves the circuit alone. The decider's own
+		// deadline opens it. Neither should cache the late answer.
+		for i, want := range []string{"A", "A", "B", "B"} {
+			if i == 2 {
+				time.Sleep(time.Minute)
+			}
+			for chunk, err := range c.Complete(t.Context(), request, nil) {
+				if err != nil || chunk.Message.Text() != want {
+					t.Fatalf("attempt %d: got %v, %v, want %s", i, chunk, err, want)
+				}
+			}
+		}
+		if calls != 3 || a.calls != 2 || b.calls != 2 {
+			t.Fatalf("decisions=%d A=%d B=%d", calls, a.calls, b.calls)
+		}
+	})
 }
 
 func TestRankedFailoverAndTurnCache(t *testing.T) {
@@ -208,5 +321,28 @@ func TestAttachmentEvidence(t *testing.T) {
 		if got := requestEvidence([]provider.Message{msg}, nil).Request; got != want {
 			t.Errorf("evidence for %q = %q, want %q", media, got, want)
 		}
+	}
+}
+
+func TestTruncationKeepsAttachmentTypes(t *testing.T) {
+	long := strings.Repeat("界", 6000)
+	message := provider.Message{Role: provider.MessageRoleUser, Content: []provider.Content{
+		provider.TextContent("Compare " + long),
+		provider.FileContent(&provider.File{ContentType: "image/png", Name: "private"}),
+		provider.FileContent(&provider.File{ContentType: "application/pdf", Content: []byte("private")}),
+		provider.TextContent(long + " with the chart."),
+	}}
+	textOnly := provider.Message{Role: provider.MessageRoleUser, Content: []provider.Content{message.Content[0], message.Content[3]}}
+	cache := newDecisionCache(2)
+	withFiles := requestEvidence([]provider.Message{message}, nil)
+	withoutFiles := requestEvidence([]provider.Message{textOnly}, nil)
+	if cache.key(withFiles) == cache.key(withoutFiles) {
+		t.Error("the request with attachments reused the text-only decision")
+	}
+	got := withFiles.Request
+	if len(got) > 16*1024 || !utf8.ValidString(got) || strings.Contains(got, "private") ||
+		!strings.HasPrefix(got, "Compare ") || !strings.HasSuffix(got, " with the chart.") ||
+		!strings.Contains(got, "[image attached]") || !strings.Contains(got, "[PDF attached]") {
+		t.Fatalf("invalid excerpt (%d bytes): %q ... %q", len(got), got[:min(len(got), 40)], got[max(0, len(got)-40):])
 	}
 }

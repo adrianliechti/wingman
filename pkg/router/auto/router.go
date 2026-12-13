@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -102,6 +103,9 @@ func NewCompleter(routes []Route, decider provider.Decider, options ...router.Op
 		if err == nil {
 			err = pickCtx.Err()
 		}
+		if err == nil {
+			err = rankCandidates(result, candidates, choices)
+		}
 		switch {
 		case ctx.Err() != nil:
 			health.Release(probe)
@@ -116,8 +120,6 @@ func NewCompleter(routes []Route, decider provider.Decider, options ...router.Op
 			return candidates[0], nil
 		}
 		health.RecordSuccess(0, probe)
-
-		rankCandidates(result, candidates, choices)
 		decisions.put(key, candidates)
 		return candidates[0], nil
 	}
@@ -174,8 +176,12 @@ func (c *decisionCache) key(state evidence) uint64 {
 	for _, message := range state.Recent {
 		maphash.WriteComparable(&h, message)
 	}
+	maphash.WriteComparable(&h, state.ReasoningType)
 	maphash.WriteComparable(&h, state.Effort)
 	maphash.WriteComparable(&h, [...]bool{state.ToolsAvailable, state.ToolsRequired, state.StructuredOutput})
+	for _, modality := range state.OutputModalities {
+		maphash.WriteComparable(&h, modality)
+	}
 	return h.Sum64()
 }
 
@@ -211,31 +217,51 @@ func (c *decisionCache) put(key uint64, candidates []int) {
 	}
 }
 
-// A confident, unique winner makes the distribution usable for failover.
-// Equal backup scores keep their configuration order.
-func rankCandidates(result *provider.Decision, candidates []int, choices []provider.DecisionOption) {
+// A refusal, low confidence or tied winner keeps configuration order for
+// the turn. A malformed answer is a failed decision and must not be cached.
+func rankCandidates(result *provider.Decision, candidates []int, choices []provider.DecisionOption) error {
 	if result == nil || len(result.Answers) != 1 || result.Answers[0].ID != questionID {
-		return
+		return errors.New("expected one model decision")
 	}
-	answer := result.Answers[0].Choice
-	if answer == nil || !validProbability(answer.Confidence) || answer.Confidence < minConfidence {
-		return
+	a := result.Answers[0]
+	if a.Error != nil || a.Noul != nil || a.Score != nil || a.Box != nil || (a.Choice != nil && a.Refusal != nil) {
+		return errors.New("unexpected model decision answer")
+	}
+	if a.Refusal != nil {
+		return nil
+	}
+	answer := a.Choice
+	if answer == nil || !validProbability(answer.Confidence) {
+		return errors.New("invalid model decision choice or confidence")
 	}
 	scores := answer.Probabilities
 	best, ok := scores[answer.Choice]
 	if !ok || len(scores) != len(candidates) {
-		return
+		return errors.New("incomplete model decision probabilities")
 	}
+	var total float64
+	var tied bool
 	for _, index := range candidates {
 		label := choices[index].Label
 		p, ok := scores[label]
-		if !ok || !validProbability(p) || (label != answer.Choice && p >= best) {
-			return
+		if !ok || !validProbability(p) || p > best {
+			return errors.New("invalid model decision probabilities or winner")
 		}
+		total += p
+		if label != answer.Choice && p == best {
+			tied = true
+		}
+	}
+	if math.Abs(total-1) > 1e-5 {
+		return errors.New("model decision probabilities do not sum to one")
+	}
+	if tied || answer.Confidence < minConfidence {
+		return nil
 	}
 	slices.SortStableFunc(candidates, func(a, b int) int {
 		return cmp.Compare(scores[choices[b].Label], scores[choices[a].Label])
 	})
+	return nil
 }
 
 func validProbability(p float64) bool {
@@ -248,28 +274,42 @@ type excerpt struct {
 }
 
 type evidence struct {
-	Request           string          `json:"request"`
-	Recent            []excerpt       `json:"recent_messages,omitempty"`
-	ToolResults       int             `json:"tool_results_since_request,omitzero"`
-	FailedToolResults int             `json:"failed_tool_results_since_request,omitzero"`
-	ToolsAvailable    bool            `json:"tools_available,omitzero"`
-	ToolsRequired     bool            `json:"tools_required,omitzero"`
-	StructuredOutput  bool            `json:"structured_output,omitzero"`
-	Effort            provider.Effort `json:"requested_effort,omitempty"`
+	Request           string                    `json:"request"`
+	Recent            []excerpt                 `json:"recent_messages,omitempty"`
+	ToolResults       int                       `json:"tool_results_since_request,omitzero"`
+	FailedToolResults int                       `json:"failed_tool_results_since_request,omitzero"`
+	ToolsAvailable    bool                      `json:"tools_available,omitzero"`
+	ToolsRequired     bool                      `json:"tools_required,omitzero"`
+	StructuredOutput  bool                      `json:"structured_output,omitzero"`
+	OutputModalities  []provider.OutputModality `json:"output_modalities,omitempty"`
+	ReasoningType     provider.ReasoningType    `json:"reasoning_type,omitempty"`
+	Effort            provider.Effort           `json:"requested_effort,omitempty"`
 }
 
 func requestEvidence(messages []provider.Message, options *provider.CompleteOptions) evidence {
 	var state evidence
-	if options != nil {
-		state.ToolsAvailable = len(options.Tools) > 0
-		if tool := options.ToolOptions; tool != nil {
-			state.ToolsRequired = tool.Choice == provider.ToolChoiceAny
-			state.ToolsAvailable = state.ToolsAvailable && tool.Choice != provider.ToolChoiceNone
+	// Resolve effort for the picker only. Providers that support positional
+	// updates still receive the original conversation.
+	messages, options = provider.ResolveConfigurationUpdates(messages, options)
+	state.ToolsAvailable = len(options.Tools) > 0
+	if tool := options.ToolOptions; tool != nil {
+		state.ToolsRequired = tool.Choice == provider.ToolChoiceAny
+		state.ToolsAvailable = state.ToolsAvailable && tool.Choice != provider.ToolChoiceNone
+	}
+	state.StructuredOutput = options.Schema != nil
+	if output := options.OutputOptions; output != nil {
+		for _, modality := range output.Modalities {
+			switch modality {
+			case provider.OutputText, provider.OutputImage, provider.OutputAudio, provider.OutputVideo:
+				if !slices.Contains(state.OutputModalities, modality) {
+					state.OutputModalities = append(state.OutputModalities, modality)
+				}
+			}
 		}
-		state.StructuredOutput = options.Schema != nil
-		if options.ReasoningOptions != nil {
-			state.Effort = options.ReasoningOptions.Effort
-		}
+	}
+	if reasoning := options.ReasoningOptions; reasoning != nil {
+		state.ReasoningType = reasoning.Type
+		state.Effort = reasoning.Effort
 	}
 	for _, m := range slices.Backward(messages) {
 		if m.Role != provider.MessageRoleUser && m.Role != provider.MessageRoleAssistant {
@@ -308,7 +348,7 @@ const omission = "\n[...]\n"
 // Text over the limit keeps its beginning and its end, where a request is
 // usually stated.
 func messageExcerpt(m provider.Message, limit int) string {
-	var parts []string
+	var parts, markers []string
 	for _, part := range m.Content {
 		text := part.Text
 		if part.File != nil {
@@ -326,6 +366,9 @@ func messageExcerpt(m provider.Message, limit int) string {
 			default:
 				text = "[file attached]"
 			}
+			if !slices.Contains(markers, text) {
+				markers = append(markers, text)
+			}
 		}
 		if text != "" {
 			parts = append(parts, text)
@@ -336,13 +379,25 @@ func messageExcerpt(m provider.Message, limit int) string {
 		return text
 	}
 
-	head := (limit - len(omission)) / 2
-	tail := len(text) - (limit - len(omission) - head)
+	// Reserve space for each distinct attachment type so a file between
+	// long text blocks cannot disappear from the routing decision.
+	budget := limit - len(omission)
+	for _, marker := range markers {
+		budget -= len(marker) + 1
+	}
+	head := budget / 2
+	tail := len(text) - (budget - head)
 	for head > 0 && !utf8.RuneStart(text[head]) {
 		head--
 	}
 	for tail < len(text) && !utf8.RuneStart(text[tail]) {
 		tail++
 	}
-	return text[:head] + omission + text[tail:]
+	gap := omission
+	for _, marker := range markers {
+		if !strings.Contains(text[:head], marker) && !strings.Contains(text[tail:], marker) {
+			gap += marker + "\n"
+		}
+	}
+	return text[:head] + gap + text[tail:]
 }
