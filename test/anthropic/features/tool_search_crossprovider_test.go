@@ -11,8 +11,10 @@ import (
 
 	"github.com/adrianliechti/wingman/config"
 	"github.com/adrianliechti/wingman/pkg/policy/noop"
+	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/adapter/signatures"
 	claude "github.com/adrianliechti/wingman/pkg/provider/anthropic"
+	"github.com/adrianliechti/wingman/pkg/provider/google"
 	"github.com/adrianliechti/wingman/pkg/provider/openai"
 	server "github.com/adrianliechti/wingman/server/anthropic"
 	"github.com/adrianliechti/wingman/server/openai/responses"
@@ -23,6 +25,7 @@ import (
 )
 
 // TOOL_SEARCH_LIVE=1 go test ./test/anthropic/features -run TestToolSearchCrossProviderLive -v
+// TOOL_SEARCH_LIVE_MODELS accepts a comma-separated model list.
 // Runs Wingman's handlers locally against real providers. Each source discovers
 // a deferred tool, then its complete output is replayed with the tool result to
 // both the original model and other models/providers, over HTTP and SSE.
@@ -31,30 +34,34 @@ func TestToolSearchCrossProviderLive(t *testing.T) {
 		t.Skip("set TOOL_SEARCH_LIVE=1 for paid tool-search tests")
 	}
 	h := anthropic.New(t)
-	if os.Getenv("OPENAI_API_KEY") == "" {
-		t.Fatal("OPENAI_API_KEY is required for cross-provider tests")
+	if os.Getenv("OPENAI_API_KEY") == "" || os.Getenv("GEMINI_API_KEY") == "" {
+		t.Fatal("OPENAI_API_KEY and GEMINI_API_KEY are required for cross-provider tests")
 	}
 	h.Client.Timeout = 180 * time.Second
-	models := []string{"claude-opus-5-5", "claude-fable-5-1", "gpt-6.1-sol"}
+	models := []string{"claude-opus-5-5", "claude-fable-5-1", "gpt-6.1-sol", "gemini-4-hydrogen"}
+	if v := os.Getenv("TOOL_SEARCH_LIVE_MODELS"); v != "" {
+		models = strings.Split(v, ",")
+	}
 	cfg := &config.Config{Policy: noop.New()}
 	for _, model := range models {
-		if strings.HasPrefix(model, "claude") {
-			p, err := claude.NewCompleter(strings.TrimSuffix(h.Anthropic.BaseURL, "/v1"), model, claude.WithToken(h.Anthropic.APIKey), claude.WithClient(h.Client.HTTP), claude.WithMaxRetries(0))
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.RegisterCompleter(model, signatures.ScopedTo(model, p))
-		} else {
+		var p provider.Completer
+		var err error
+		switch {
+		case strings.HasPrefix(model, "claude"):
+			p, err = claude.NewCompleter(strings.TrimSuffix(h.Anthropic.BaseURL, "/v1"), model, claude.WithToken(h.Anthropic.APIKey), claude.WithClient(h.Client.HTTP), claude.WithMaxRetries(0))
+		case strings.HasPrefix(model, "gemini"):
+			p, err = google.NewCompleter(model, google.WithToken(os.Getenv("GEMINI_API_KEY")), google.WithClient(h.Client.HTTP))
+		default:
 			base := os.Getenv("OPENAI_BASE_URL")
 			if base == "" {
 				base = "https://api.openai.com/v1"
 			}
-			p, err := openai.NewResponder(base, model, openai.WithToken(os.Getenv("OPENAI_API_KEY")), openai.WithClient(h.Client.HTTP), openai.WithMaxRetries(0))
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.RegisterCompleter(model, signatures.ScopedTo(model, p))
+			p, err = openai.NewResponder(base, model, openai.WithToken(os.Getenv("OPENAI_API_KEY")), openai.WithClient(h.Client.HTTP), openai.WithMaxRetries(0))
 		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.RegisterCompleter(model, signatures.ScopedTo(model, p))
 	}
 	router := chi.NewRouter()
 	server.New(cfg).Attach(router)

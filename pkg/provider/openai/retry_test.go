@@ -72,6 +72,16 @@ func TestResponderFailedRetryAdvice(t *testing.T) {
 	}
 }
 
+func TestStreamErrorPreservesFunctionParameter(t *testing.T) {
+	const detail = `{"message":"Invalid schema","type":"invalid_request_error","param":"tools[0].parameters","code":"invalid_function_parameters"}`
+	err := &ssestream.StreamError{Event: ssestream.Event{Data: []byte(`{"type":"error","error":` + detail + `}`)}}
+	got := convertError(err)
+	native := provider.NativeError(got, provider.VendorOpenAI)
+	if native == nil || native.RawJSON != detail || provider.CodeFromError(got, 0) != 400 {
+		t.Fatalf("lost schema error details: %#v", got)
+	}
+}
+
 func TestConvertStreamErrorRetryHeaders(t *testing.T) {
 	err := &ssestream.StreamError{Event: ssestream.Event{Data: []byte(`{"error":{"code":"rate_limit_exceeded","message":"Try again in 2s","headers":{"retry-after":9}}}`)}}
 	got := convertError(err)

@@ -19,9 +19,10 @@ import (
 // Adapter describes features that the target protocol can carry directly.
 // The zero value works with ordinary JSON function tools.
 type Adapter struct {
-	NativeSearch  bool
-	NativeAllowed bool
-	Async         provider.AsyncToolSupport
+	NativeSearch     bool
+	NativeReferences bool // Function results can directly reference deferred tools.
+	NativeAllowed    bool
+	Async            provider.AsyncToolSupport
 }
 
 type CompleteFunc func(context.Context, []provider.Message, *provider.CompleteOptions) iter.Seq2[*provider.Completion, error]
@@ -43,7 +44,21 @@ func (a Adapter) Complete(ctx context.Context, messages []provider.Message, opti
 				return
 			}
 		}
-		if len(async) == 0 && !restricted {
+		metadata := callMetadata{async: async}
+		if options != nil {
+			for _, t := range options.Tools {
+				if t.Kind != provider.ToolKindToolSearch {
+					continue
+				}
+				if t.Execution == "client" {
+					metadata.clientSearch = true
+				} else if t.Name != "" {
+					metadata.hostedSearch = t.Name
+				}
+			}
+		}
+		restore := len(async) > 0 || metadata.clientSearch || metadata.hostedSearch != ""
+		if !restore && !restricted {
 			next(ctx, input, opts)(yield)
 			return
 		}
@@ -64,17 +79,17 @@ func (a Adapter) Complete(ctx context.Context, messages []provider.Message, opti
 					return
 				}
 			}
-			if delta != nil && len(async) > 0 {
+			if delta != nil && restore {
 				// An upstream can replace streamed content with a final snapshot.
 				// Keep the same client declaration on both representations.
 				if delta.Message != nil {
-					if content := async.mark(delta.Message.Content); content != nil {
+					if content := metadata.mark(delta.Message.Content); content != nil {
 						delta = new(*delta)
 						delta.Message = new(*delta.Message)
 						delta.Message.Content = content
 					}
 				}
-				if content := async.mark(delta.Output); content != nil {
+				if content := metadata.mark(delta.Output); content != nil {
 					delta = new(*delta)
 					delta.Output = content
 				}
@@ -131,16 +146,40 @@ func checkCalls(parts []provider.Content, choice *provider.ToolOptions, calls ma
 
 type asyncNames map[string]bool
 
-func (names asyncNames) mark(content []provider.Content) []provider.Content {
+type callMetadata struct {
+	async        asyncNames
+	clientSearch bool
+	hostedSearch string
+}
+
+func (m callMetadata) mark(content []provider.Content) []provider.Content {
 	var result []provider.Content
 	for i, part := range content {
-		if call := part.ToolCall; call != nil && !call.Async && names[provider.FlattenToolName(*call)] {
-			if result == nil {
-				result = slices.Clone(content)
-			}
-			result[i].ToolCall = new(*call)
-			result[i].ToolCall.Async = true
+		if part.ToolCall == nil {
+			continue
 		}
+		call := *part.ToolCall
+		// The function used to emulate client search must still be answered
+		// by the caller. Hosted Responses searches lose the declared Claude
+		// variant (regex or BM25) on the upstream wire.
+		if call.Name == toolsearch.Name && call.Namespace == "" {
+			switch {
+			case m.clientSearch && call.Kind == provider.ToolKindFunction:
+				call.Kind, call.Execution = provider.ToolKindToolSearch, "client"
+			case m.hostedSearch != "" && call.Kind == provider.ToolKindToolSearch && call.Execution != "client":
+				call.Name = m.hostedSearch
+			}
+		}
+		if len(m.async) > 0 && m.async[provider.FlattenToolName(call)] {
+			call.Async = true
+		}
+		if call == *part.ToolCall {
+			continue
+		}
+		if result == nil {
+			result = slices.Clone(content)
+		}
+		result[i].ToolCall = &call
 	}
 	return result
 }
@@ -154,6 +193,8 @@ func (a Adapter) prepare(messages []provider.Message, options *provider.Complete
 	filter := !a.NativeAllowed && options.ToolOptions != nil && len(options.ToolOptions.Allowed) > 0
 	if filter || !a.NativeSearch || a.Async != provider.AsyncByDeclaration && toolsearch.HasAsyncResults(messages) {
 		messages, options = toolsearch.Inline(messages, options)
+	} else if !a.NativeReferences {
+		options = toolsearch.LoadReferences(messages, options)
 	}
 
 	// Validate the source contract before replacing any declarations. A

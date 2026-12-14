@@ -191,6 +191,7 @@ func resolveContents(contents []provider.Content, realm string) []provider.Conte
 	result := make([]provider.Content, 0, len(contents))
 
 	for _, c := range contents {
+		scopeSearch(&c, realm, false)
 		if c.Reasoning != nil && c.Reasoning.Signature != "" {
 			reasoning := *c.Reasoning
 
@@ -233,6 +234,7 @@ func tagContents(contents []provider.Content, realm string) []provider.Content {
 	result := make([]provider.Content, 0, len(contents))
 
 	for _, c := range contents {
+		scopeSearch(&c, realm, true)
 		if c.Reasoning != nil && c.Reasoning.Signature != "" {
 			reasoning := *c.Reasoning
 			reasoning.Signature = provider.TagSignature(realm, reasoning.Signature)
@@ -249,6 +251,39 @@ func tagContents(contents []provider.Content, realm string) []provider.Content {
 	}
 
 	return result
+}
+
+// Both halves of a hosted search share the same opaque client ID. Keep
+// them paired even when switching providers discards the signatures.
+func scopeSearch(c *provider.Content, realm string, outbound bool) {
+	var raw string
+	switch {
+	case c.ToolCall != nil && c.ToolCall.Kind == provider.ToolKindToolSearch:
+		raw = c.ToolCall.ID
+	case c.ToolResult != nil && c.ToolResult.Kind == provider.ToolKindToolSearch:
+		raw = c.ToolResult.ID
+	default:
+		return
+	}
+	id, ok := toolid.ParseSearchID(raw)
+	if !ok {
+		return
+	}
+	wire := id.ID
+	if outbound {
+		id.Realm = realm
+		wire = id.Encode()
+	} else if realm != "" && (id.Realm == "" || id.Realm == realm) {
+		id.Realm = ""
+		wire = id.Encode()
+	}
+	if c.ToolCall != nil {
+		c.ToolCall = new(*c.ToolCall)
+		c.ToolCall.ID = wire
+	} else {
+		c.ToolResult = new(*c.ToolResult)
+		c.ToolResult.ID = wire
+	}
 }
 
 func stripToolIDs(contents []provider.Content) []provider.Content {

@@ -315,7 +315,7 @@ func featureBackend(t *testing.T, backend string, capture func(*http.Request, ma
 		wire = responsesFeatureStream
 	case "chat":
 		wire = "data: {\"id\":\"chatcmpl_test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
-	case "gemini":
+	case "gemini", "gemini-legacy":
 		wire = `data: {"event_type":"interaction.created","interaction":{"id":"int_test","model":"gemini-3.8-flash","status":"in_progress"}}
 
 data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}
@@ -366,6 +366,8 @@ data: {"event_type":"interaction.completed","interaction":{"id":"int_test","stat
 		p, err = openai.NewCompleter("https://upstream.invalid", "gpt-6-astra", openai.WithClient(client))
 	case "gemini":
 		p, err = google.NewCompleter("gemini-3.8-flash", google.WithToken("test"), google.WithClient(client))
+	case "gemini-legacy":
+		p, err = google.NewCompleter("gemini-2.5-flash", google.WithToken("test"), google.WithClient(client))
 	case "xai":
 		p, err = xai.NewCompleter("grok-4", xai.WithToken("test"), xai.WithClient(client))
 	case "bedrock":
@@ -409,7 +411,7 @@ func TestToolSearchDeclarationRouting(t *testing.T) {
 			map[string]any{"type": "function", "name": "ping", "parameters": map[string]any{"type": "object"}},
 		},
 	}
-	for _, backend := range []string{"responses", "responses-legacy", "claude", "claude-legacy", "gemini", "bedrock", "chat", "xai"} {
+	for _, backend := range []string{"responses", "responses-legacy", "claude", "claude-legacy", "gemini", "gemini-legacy", "bedrock", "chat", "xai"} {
 		t.Run(backend, func(t *testing.T) {
 			var wire []byte
 			router := featureRouter(featureBackend(t, backend, func(_ *http.Request, b map[string]any) { wire, _ = json.Marshal(b) }))
@@ -417,7 +419,7 @@ func TestToolSearchDeclarationRouting(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("tool search: %d %s", rec.Code, rec.Body)
 			}
-			native := backend == "responses" || backend == "claude"
+			native := backend == "responses" || backend == "claude" || backend == "gemini"
 			if !bytes.Contains(wire, []byte("lookup")) || bytes.Contains(wire, []byte("tool_search")) != native || bytes.Contains(wire, []byte("defer_loading")) != native {
 				t.Fatalf("unexpected search declaration: %s", wire)
 			}

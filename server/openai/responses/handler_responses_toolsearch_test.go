@@ -3,6 +3,7 @@ package responses
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"iter"
@@ -379,5 +380,108 @@ func TestToolSearchOutputRoundTripsToProvider(t *testing.T) {
 	}
 	if !sawPriorOutput {
 		t.Fatalf("prior tool_search_output did not reach provider: %+v", completer.gotMessages)
+	}
+}
+
+// https://developers.openai.com/api/docs/guides/tools-tool-search
+// Exercise the documented Responses items through both SDK decoding and the
+// public endpoint. Replay exactly what the endpoint returned, including IDs.
+func TestResponsesToolSearchSpec(t *testing.T) {
+	const schema = `{"type":"object","properties":{"order":{"type":"string"}},"required":["order"],"additionalProperties":false}`
+	const fn = `{"type":"function","name":"status","description":"Check an order","parameters":` + schema + `,"defer_loading":true}`
+	const ns = `{"type":"namespace","name":"orders","description":"Orders","tools":[` + fn + `]}`
+	const finished = "data: " + `{"type":"response.completed","response":{"id":"resp_2","status":"completed","output":[]}}` + "\n\n"
+	for _, client := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("client=%t/stream=%t", client, stream), func(t *testing.T) {
+				tools := `[{"type":"tool_search"},{"type":"namespace","name":"orders","description":"Orders","tools":[{"type":"function","name":"help","parameters":{"type":"object"}},` + fn + `]}]`
+				output := `{"type":"tool_search_call","id":"tsc_1","execution":"server","call_id":null,"status":"completed","arguments":{"paths":["orders"]}},
+					{"type":"tool_search_output","id":"tso_1","execution":"server","call_id":null,"status":"completed","tools":[` + ns + `]},
+					{"type":"function_call","id":"fc_1","name":"status","namespace":"orders","call_id":"call_order","arguments":"{\"order\":\"A1\"}","status":"completed"}`
+				reply := `{"type":"function_call_output","call_id":"call_order","output":"shipped"}`
+				if client {
+					tools = `[{"type":"tool_search","execution":"client","description":"Find order tools","parameters":` + schema + `}]`
+					output = `{"type":"tool_search_call","id":"tsc_1","execution":"client","call_id":"call_search","status":"completed","arguments":{"order":"A1"}}`
+					reply = `{"type":"tool_search_output","execution":"client","call_id":"call_search","status":"completed","tools":[` + fn + `]}`
+				}
+				event := jsontext.Value(`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[` + output + `]}}`)
+				if err := event.Compact(); err != nil {
+					t.Fatal(err)
+				}
+				first := "data: " + string(event) + "\n\n"
+				upstream, requests := upstreamResponder(t, first, finished)
+				body := fmt.Sprintf(`{"model":"test","stream":%t,"tools":%s,"input":"Check order A1"}`, stream, tools)
+				raw, wire := reviewRequestBody(t, upstream, stream, body)
+				if stream {
+					checkSDKStream(t, wire, "completed")
+				}
+				var result struct {
+					Output []map[string]any `json:"output"`
+				}
+				if err := json.Unmarshal(raw, &result); err != nil {
+					t.Fatal(err)
+				}
+				items := result.Output
+				if client {
+					if len(items) != 1 || items[0]["type"] != "tool_search_call" || items[0]["execution"] != "client" || items[0]["call_id"] != "call_search" || items[0]["arguments"].(map[string]any)["order"] != "A1" {
+						t.Fatalf("client search must stop for the caller: %s", raw)
+					}
+				} else {
+					if len(items) != 3 || items[2]["type"] != "function_call" || items[2]["namespace"] != "orders" || items[2]["name"] != "status" {
+						t.Fatalf("missing discovered call: %s", raw)
+					}
+					for i, kind := range []string{"tool_search_call", "tool_search_output"} {
+						if id, present := items[i]["call_id"]; !present || id != nil || items[i]["execution"] != "server" || items[i]["type"] != kind || items[i]["status"] != "completed" {
+							t.Fatalf("hosted item %d: %+v", i, items[i])
+						}
+					}
+					if items[0]["arguments"].(map[string]any)["paths"].([]any)[0] != "orders" {
+						t.Fatalf("wrong paths: %v", items)
+					}
+					decl := (*requests)[0]["tools"].([]any)[1].(map[string]any)
+					children := decl["tools"].([]any)
+					if decl["defer_loading"] != nil || children[0].(map[string]any)["defer_loading"] == true || children[1].(map[string]any)["defer_loading"] != true {
+						t.Fatalf("mixed namespace: %v", decl)
+					}
+				}
+				history, err := json.Marshal(items)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body = fmt.Sprintf(`{"model":"test","tools":%s,"input":[{"role":"user","content":"Check order A1"},%s,%s]}`, tools, history[1:len(history)-1], reply)
+				reviewRequestBody(t, upstream, false, body)
+				replay := (*requests)[1]["input"].([]any)
+				for i, kind := range []string{"tool_search_call", "tool_search_output"} {
+					item := replay[i+1].(map[string]any)
+					id, present := item["call_id"]
+					if !present || item["type"] != kind || item["execution"] != items[0]["execution"] || id != items[0]["call_id"] {
+						t.Fatalf("replayed search item %d: %v", i, item)
+					}
+				}
+				loaded := replay[2].(map[string]any)["tools"].([]any)[0].(map[string]any)
+				if !client {
+					if loaded["type"] != "namespace" || loaded["name"] != "orders" || replay[3].(map[string]any)["namespace"] != "orders" {
+						t.Fatalf("namespace lost on replay: %v", replay)
+					}
+					loaded = loaded["tools"].([]any)[0].(map[string]any)
+				}
+				if loaded["name"] != "status" || loaded["parameters"] == nil || loaded["defer_loading"] != true {
+					t.Fatalf("schema lost on replay: %v", loaded)
+				}
+			})
+		}
+	}
+}
+
+func TestResponsesToolSearchExecution(t *testing.T) {
+	for _, execution := range []string{"", "server", "client", "invalid"} {
+		tools, err := toTools([]Tool{{Type: ToolTypeToolSearch, Execution: execution}})
+		if execution == "invalid" {
+			if err == nil {
+				t.Fatal("accepted invalid tool search execution")
+			}
+		} else if err != nil || len(tools) != 1 || tools[0].Kind != provider.ToolKindToolSearch || tools[0].Execution != execution {
+			t.Fatalf("execution %q: %v, %v", execution, tools, err)
+		}
 	}
 }

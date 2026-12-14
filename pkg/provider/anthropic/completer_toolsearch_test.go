@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 )
 
 // TestConvertRequest_ToolSearchNative verifies a server-executed tool_search
@@ -38,10 +39,9 @@ func TestConvertRequest_ToolSearchNative(t *testing.T) {
 }
 
 // TestConvertRequest_ToolSearchClientEmulated verifies a client-executed
-// tool_search becomes a plain function tool, and deferred tools stay loaded
-// (no native search tool could discover them).
+// tool_search becomes a plain function whose results can load deferred tools.
 func TestConvertRequest_ToolSearchClientEmulated(t *testing.T) {
-	completer, _ := NewCompleter("http://localhost", "claude-test")
+	completer, _ := NewCompleter("http://localhost", "claude-opus-4-6")
 
 	options := &provider.CompleteOptions{
 		Tools: []provider.Tool{
@@ -66,8 +66,8 @@ func TestConvertRequest_ToolSearchClientEmulated(t *testing.T) {
 	}
 
 	weather := tools[1].(map[string]any)
-	if weather["defer_loading"] == true {
-		t.Fatalf("tool deferred without a native search tool: %+v", weather)
+	if weather["defer_loading"] != true {
+		t.Fatalf("tool loaded before the client returned a reference: %+v", weather)
 	}
 }
 
@@ -75,7 +75,7 @@ func TestConvertRequest_ToolSearchClientEmulated(t *testing.T) {
 // prior client-executed search are merged into the toolset and the search
 // interaction round-trips as tool_use / tool_result.
 func TestConvertRequest_ToolSearchDiscoveredTools(t *testing.T) {
-	completer, _ := NewCompleter("http://localhost", "claude-test")
+	completer, _ := NewCompleter("http://localhost", "claude-opus-4-6")
 
 	messages := []provider.Message{
 		provider.UserMessage("what's the weather?"),
@@ -110,13 +110,13 @@ func TestConvertRequest_ToolSearchDiscoveredTools(t *testing.T) {
 		},
 	}
 
-	body := requestBody(t, completer, messages, options)
+	body := requestBody(t, completer, messages, toolsearch.WithDiscovered(messages, options))
 
 	tools := body["tools"].([]any)
 	if len(tools) != 2 {
 		t.Fatalf("expected search + discovered tool, got %+v", tools)
 	}
-	if tools[1].(map[string]any)["name"] != "get_weather" {
+	if tools[1].(map[string]any)["name"] != "get_weather" || tools[1].(map[string]any)["defer_loading"] != true {
 		t.Fatalf("discovered tool missing: %+v", tools)
 	}
 
@@ -132,5 +132,9 @@ func TestConvertRequest_ToolSearchDiscoveredTools(t *testing.T) {
 	blocks = user["content"].([]any)
 	if blocks[0].(map[string]any)["type"] != "tool_result" {
 		t.Fatalf("search output not rendered as tool_result: %+v", blocks)
+	}
+	ref := blocks[0].(map[string]any)["content"].([]any)[0].(map[string]any)
+	if ref["type"] != "tool_reference" || ref["tool_name"] != "get_weather" {
+		t.Fatalf("expected a reference to the new definition: %v", ref)
 	}
 }

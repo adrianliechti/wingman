@@ -102,3 +102,26 @@ func TestInlineNamespace(t *testing.T) {
 		t.Fatal("copied ordinary declarations")
 	}
 }
+
+func TestLoadReferences(t *testing.T) {
+	options := &provider.CompleteOptions{Tools: []provider.Tool{
+		{Name: "find"},
+		{Name: "crm", Tools: []provider.Tool{{Name: "lookup", Deferred: new(true)}, {Name: "update", Deferred: new(true)}}},
+	}}
+	history := []provider.Message{{Content: []provider.Content{provider.ToolResultContent(provider.ToolResult{
+		Parts: []provider.Part{{ToolReference: "crm_lookup"}},
+	})}}}
+	before := LoadReferences(nil, options)
+	if len(before.Tools) != 1 || before.Tools[0].Name != "find" {
+		t.Fatal("exposed a deferred tool before discovery")
+	}
+	after := LoadReferences(history, options)
+	if len(after.Tools) != 2 || len(after.Tools[1].Tools) != 1 || after.Tools[1].Tools[0].Name != "lookup" || after.Tools[1].Tools[0].Deferred != nil {
+		t.Fatalf("loaded the wrong functions: %+v", after.Tools)
+	}
+	options.Tools = append(options.Tools, provider.Tool{Kind: provider.ToolKindToolSearch})
+	mixed := LoadReferences(history, options)
+	if len(mixed.Tools[1].Tools) != 2 || mixed.Tools[1].Tools[0].Deferred != nil || mixed.Tools[1].Tools[1].Deferred == nil || options.Tools[1].Tools[0].Deferred == nil {
+		t.Fatal("lost an undiscovered hosted tool or mutated the original declaration")
+	}
+}

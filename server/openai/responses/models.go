@@ -564,19 +564,24 @@ type InputFunctionCall struct {
 
 // InputFunctionCallOutput represents a function call output in the input
 type InputFunctionCallOutput struct {
-	CallID string         `json:"call_id,omitzero"`
-	Output []InputContent `json:"output,omitempty"`
+	CallID    string         `json:"call_id,omitzero"`
+	Name      string         `json:"name,omitzero"`
+	Namespace string         `json:"namespace,omitzero"`
+	Output    []InputContent `json:"output,omitempty"`
 }
 
 func (o *InputFunctionCallOutput) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	var wire struct {
-		CallID string      `json:"call_id"`
-		Output inputOutput `json:"output"`
+		CallID    string      `json:"call_id"`
+		Name      string      `json:"name"`
+		Namespace string      `json:"namespace"`
+		Output    inputOutput `json:"output"`
 	}
 	if err := json.UnmarshalDecode(dec, &wire); err != nil {
 		return err
 	}
 	o.CallID = wire.CallID
+	o.Name, o.Namespace = wire.Name, wire.Namespace
 	o.Output = wire.Output
 	return nil
 }

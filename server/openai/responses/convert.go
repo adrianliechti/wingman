@@ -58,6 +58,7 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 	var pendingCalls []provider.Content
 	var pendingResults []provider.Content
 	var searchCallID string
+	var implicitNamespaces map[string]bool
 
 	kindByCallID := make(map[string]provider.ToolKind)
 
@@ -254,12 +255,18 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			flushResults()
 
 			call := item.InputFunctionCall
+			// Responses gives loaded top-level functions an implicit
+			// namespace. Other backends would flatten lookup into lookup_lookup.
+			namespace := call.Namespace
+			if namespace == call.Name && implicitNamespaces[call.Name] {
+				namespace = ""
+			}
 
 			pendingCalls = append(pendingCalls, provider.ToolCallContent(provider.ToolCall{
 				ID:        call.CallID,
 				Async:     call.Async,
 				Name:      call.Name,
-				Namespace: call.Namespace,
+				Namespace: namespace,
 				Arguments: call.Arguments,
 			}))
 
@@ -271,6 +278,12 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			flushCalls()
 
 			output := item.InputFunctionCallOutput
+			if output.CallID == "" && output.Name == "" {
+				return nil, &shared.Error{
+					Param:   "input",
+					Message: "A function call output without a call_id requires a name.",
+				}
+			}
 
 			parts, err := toParts(output.Output)
 			if err != nil {
@@ -278,8 +291,10 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			}
 
 			pendingResults = append(pendingResults, provider.ToolResultContent(provider.ToolResult{
-				ID:    output.CallID,
-				Parts: parts,
+				ID:        output.CallID,
+				Name:      output.Name,
+				Namespace: output.Namespace,
+				Parts:     parts,
 			}))
 
 		case InputItemTypeApplyPatchCall:
@@ -514,6 +529,14 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			}
 
 			result := toolsearch.Result(id, output.Execution, output.Status, output.Tools)
+			for _, loaded := range toolsearch.Tools(result.Payload) {
+				if len(loaded.Tools) == 0 {
+					if implicitNamespaces == nil {
+						implicitNamespaces = map[string]bool{}
+					}
+					implicitNamespaces[loaded.Name] = true
+				}
+			}
 			pendingResults = append(pendingResults, provider.ToolResultContent(result))
 
 		case InputItemTypeCompactionTrigger:
@@ -653,6 +676,12 @@ func toTools(tools []Tool) ([]provider.Tool, error) {
 			})
 
 		case ToolTypeToolSearch:
+			if t.Execution != "" && t.Execution != "server" && t.Execution != "client" {
+				return nil, &shared.Error{
+					Param: fmt.Sprintf("tools[%d].execution", i), Code: "invalid_value",
+					Message: "Tool search execution must be 'server' or 'client'.",
+				}
+			}
 			search := provider.Tool{
 				Kind:        provider.ToolKindToolSearch,
 				Description: t.Description,
@@ -733,10 +762,6 @@ func outputKind(name string, tools []Tool) provider.ToolKind {
 		case ToolTypeShell, ToolTypeLocalShell:
 			if name == shell.NameShell || name == shell.NameLocalShell || name == shell.NameBash {
 				return provider.ToolKindShell
-			}
-		case ToolTypeToolSearch:
-			if name == "tool_search" {
-				return provider.ToolKindToolSearch
 			}
 		case ToolTypeFunction:
 			if t.Name == name {

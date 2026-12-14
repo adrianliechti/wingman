@@ -54,7 +54,7 @@ func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		system = text
 	}
 
-	messages, err := toMessages(system, req.Messages)
+	messages, err := toMessages(system, req.Messages, req.Tools...)
 
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)

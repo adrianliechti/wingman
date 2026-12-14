@@ -1,12 +1,5 @@
-// Package toolsearch bridges the tool-search dialects: OpenAI's tool_search
-// tool (server- or client-executed, with defer_loading on tools) and
-// Anthropic's tool search tool (tool_search_tool_regex/bm25, server-executed).
-//
-// On a backend with native server-side search (OpenAI hosted mode, Anthropic),
-// the search runs inside the turn. Hosted calls and results stay in shared
-// history for replay, followed by the call of a discovered tool. Client search
-// is emulated as a plain function tool; tools returned in tool_search_output are
-// merged back into the toolset on subsequent turns.
+// Package toolsearch adapts hosted and client-side discovery. A result may
+// name tools already in the catalog or supply new function definitions.
 package toolsearch
 
 import (
@@ -99,7 +92,7 @@ func Tools(payload []byte) []provider.Tool {
 	var result []provider.Tool
 	for _, t := range raw {
 		if t.Type != "namespace" {
-			if t.Name != "" {
+			if (t.Type == "function" || t.Type == "") && t.Name != "" {
 				result = append(result, t.tool())
 			}
 			continue

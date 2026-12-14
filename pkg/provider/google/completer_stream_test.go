@@ -323,6 +323,9 @@ func TestComplete_TruncatedAndMalformedStreams(t *testing.T) {
 		{"invalid_args", []string{createdEvent, `{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"c1","name":"tool","arguments":{}}}`, `{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{bad"}}`, `{"event_type":"step.stop","index":0}`}, false},
 		{"unknown_event", []string{createdEvent, `{"event_type":"new.unsupported"}`}, false},
 		{"unfinished_tool", []string{createdEvent, `{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"c1","name":"tool","arguments":{}}}`, completedEvent}, false},
+		{"unfinished_search", []string{createdEvent, `{"event_type":"step.start","index":0,"step":{"type":"tool_search_call","id":"s1","arguments":{}}}`, completedEvent}, false},
+		{"missing_search_result", []string{createdEvent, `{"event_type":"step.start","index":0,"step":{"type":"tool_search_call","id":"s1","arguments":{}}}`, `{"event_type":"step.stop","index":0}`, completedEvent}, false},
+		{"orphan_search_result", []string{createdEvent, `{"event_type":"step.start","index":0,"step":{"type":"tool_search_result","call_id":"s1","result":[]}}`, `{"event_type":"step.stop","index":0}`, completedEvent}, false},
 		{"unfinished_tool_status", []string{createdEvent, `{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"c1","name":"tool","arguments":{}}}`, `{"event_type":"interaction.status_update","interaction_id":"r1","status":"requires_action"}`}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -390,5 +393,55 @@ func TestComplete_JSONResponse(t *testing.T) {
 	}
 	if result := accumulated(deltas); result.Message.Text() != "hello" || result.Status != provider.CompletionStatusCompleted {
 		t.Fatalf("unexpected response: %+v", result)
+	}
+}
+
+// https://aistudio.google.com/docs/tool-retrieval
+// A server search alone never requires the client to run a function.
+func TestToolSearchRepeatedRetrievalAndReplay(t *testing.T) {
+	options := &provider.CompleteOptions{Tools: []provider.Tool{
+		{Kind: provider.ToolKindToolSearch},
+		{Name: "lookup", Deferred: new(true), Parameters: map[string]any{"type": "object"}},
+	}}
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"r1","model":"gemini-3.8-flash","status":"completed","steps":[
+			{"type":"thought","signature":"thinking"},
+			{"type":"tool_search_call","id":"s1","arguments":{"function_names":["unknown"]},"signature":"first"},
+			{"type":"tool_search_result","call_id":"s1","result":[],"signature":"empty"},
+			{"type":"tool_search_call","id":"s2","arguments":{"function_names":["lookup"]},"signature":"second"},
+			{"type":"tool_search_result","call_id":"s2","result":[{"type":"function","name":"default_api:lookup","parameters":{"type":"object"}}],"signature":"found"},
+			{"type":"model_output","content":[{"type":"text","text":"I found lookup."}]}
+		]}`)
+	}
+	deltas, err := completeAll(t, handler, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := accumulated(deltas)
+	if result.StopReason == provider.StopReasonToolUse || result.Message.Text() != "I found lookup." {
+		t.Fatalf("unexpected stop: %+v", result)
+	}
+	history := []provider.Message{provider.UserMessage("Search."), *result.Message, provider.UserMessage("Continue.")}
+	if !nativeToolSearch("models/gemini-3.8-flash", history, options) {
+		t.Fatal("signed search history should replay natively")
+	}
+	req, err := convertInteraction("gemini-3.8-flash", history, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := req.Input.ArrayOfStep
+	if len(steps) != 9 || value(steps[1].ThoughtStep.Signature) != "thinking" || steps[6].ThoughtStep == nil || steps[7].ModelOutputStep == nil {
+		t.Fatalf("changed thought or search order: %+v", steps)
+	}
+	for i, want := range []struct{ id, call, result string }{{"s1", "first", "empty"}, {"s2", "second", "found"}} {
+		call, output := steps[2+i*2].ToolSearchCallStep, steps[3+i*2].ToolSearchResultStep
+		if call == nil || output == nil || call.ID != want.id || output.CallID != want.id || value(call.Signature) != want.call || value(output.Signature) != want.result || len(output.Result) != i {
+			t.Fatalf("search %d replay: %+v %+v", i, call, output)
+		}
+	}
+	// Clients match the result against their declarations.
+	if name := value(steps[5].ToolSearchResultStep.Result[0].Name); name != "lookup" {
+		t.Fatalf("leaked the upstream function prefix: %q", name)
 	}
 }

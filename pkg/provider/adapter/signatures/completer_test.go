@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/internal/toolid"
 )
 
 type captureCompleter struct {
@@ -284,5 +285,49 @@ func TestScopedTagsAndResolves(t *testing.T) {
 	}
 	if reply[1].Compaction.Signature != "@claude-sonnet-4-6:BLOB" {
 		t.Errorf("emitted compaction must be tagged: %q", reply[1].Compaction.Signature)
+	}
+}
+
+// A hosted search has no signature field on Messages or Responses, so its
+// signatures travel in the ID and follow the same realm rules.
+func TestHostedSearchSignaturesFollowTheRealm(t *testing.T) {
+	signed := toolid.SearchID{ID: "call_1", Call: "call-signature", Result: "result-signature"}
+	reply := &provider.Completion{Message: &provider.Message{Role: provider.MessageRoleAssistant, Content: []provider.Content{
+		provider.ToolCallContent(provider.ToolCall{ID: signed.Encode(), Kind: provider.ToolKindToolSearch}),
+		provider.ToolResultContent(provider.ToolResult{ID: signed.Encode(), Kind: provider.ToolKindToolSearch}),
+	}}}
+	emit := func(c *Completer) provider.Message {
+		var message provider.Message
+		for completion, err := range c.Complete(t.Context(), nil, nil) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			message = *completion.Message
+		}
+		if message.Content[0].ToolCall.ID != message.Content[1].ToolResult.ID {
+			t.Fatalf("unpaired search: %+v", message.Content)
+		}
+		return message
+	}
+
+	tagged := emit(ScopedTo("gemini", &captureCompleter{reply: reply}))
+	if id, ok := toolid.ParseSearchID(tagged.Content[0].ToolCall.ID); !ok || id.Realm != "gemini" || id.Call != signed.Call || id.Result != signed.Result {
+		t.Fatalf("search ID not scoped to its realm: %+v", id)
+	}
+	if got := emit(FromCompleter(&captureCompleter{reply: reply})).Content[0].ToolCall.ID; got != "call_1" {
+		t.Fatalf("strip mode emitted search signatures: %q", got)
+	}
+
+	for target, want := range map[string]string{"gemini": signed.Encode(), "other": "call_1", "": "call_1"} {
+		inner := &captureCompleter{reply: &provider.Completion{}}
+		for _, err := range ScopedTo(target, inner).Complete(t.Context(), []provider.Message{tagged}, nil) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		content := inner.messages[0].Content
+		if content[0].ToolCall.ID != want || content[1].ToolResult.ID != want {
+			t.Errorf("replay to %q: IDs %q and %q, want %q", target, content[0].ToolCall.ID, content[1].ToolResult.ID, want)
+		}
 	}
 }

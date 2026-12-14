@@ -13,6 +13,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 	"github.com/adrianliechti/wingman/pkg/tool"
 	"github.com/adrianliechti/wingman/server/files"
 )
@@ -48,8 +49,22 @@ func systemCacheControl(system any) *provider.CacheControl {
 	return control
 }
 
-func toMessages(system string, messages []MessageParam) ([]provider.Message, error) {
+func toMessages(system string, messages []MessageParam, tools ...ToolParam) ([]provider.Message, error) {
 	var result []provider.Message
+	var declared map[string]bool
+	hosted := make(map[string]bool)
+	validateReference := func(i int, name string) error {
+		if declared == nil {
+			declared = make(map[string]bool, len(tools))
+			for _, tool := range tools {
+				declared[tool.Name] = true
+			}
+		}
+		if !declared[name] {
+			return fmt.Errorf("messages.%d: tool reference %q not found in tools", i, name)
+		}
+		return nil
+	}
 
 	if system != "" {
 		result = append(result, provider.SystemMessage(system))
@@ -62,6 +77,33 @@ func toMessages(system string, messages []MessageParam) ([]provider.Message, err
 			return nil, err
 		}
 
+		for _, content := range message.Content {
+			if call := content.ToolCall; call != nil && call.Kind == provider.ToolKindToolSearch {
+				hosted[call.ID] = true
+			}
+			output := content.ToolResult
+			if output == nil {
+				continue
+			}
+			if output.Kind == provider.ToolKindToolSearch {
+				for _, t := range toolsearch.Tools(output.Payload) {
+					if err := validateReference(i, t.Name); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+			if hosted[output.ID] {
+				return nil, fmt.Errorf("messages.%d: cannot return a tool_result for server_tool_use %q", i, output.ID)
+			}
+			for _, part := range output.Parts {
+				if part.ToolReference != "" {
+					if err := validateReference(i, part.ToolReference); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 		result = append(result, *message)
 	}
 
@@ -364,7 +406,7 @@ func toToolResult(path string, block ContentBlockParam) (provider.ToolResult, er
 			return result, fmt.Errorf("%s.content: a failed result requires error text", path)
 		}
 		for _, part := range parts {
-			if part.File != nil || part.Text == "" {
+			if part.File != nil || part.ToolReference != "" || part.Text == "" {
 				return result, fmt.Errorf("%s.content: a failed result requires error text", path)
 			}
 		}
@@ -386,6 +428,7 @@ func toToolResultParts(path string, content any) ([]provider.Part, error) {
 
 	case []any:
 		var parts []provider.Part
+		references := 0
 
 		for j, item := range v {
 			data, err := json.Marshal(item)
@@ -401,6 +444,17 @@ func toToolResultParts(path string, content any) ([]provider.Part, error) {
 			}
 
 			switch block.Type {
+			case "tool_reference":
+				if block.ToolName == "" {
+					return nil, fmt.Errorf("%s.%d.tool_name: required for tool_reference", path, j)
+				}
+				// Backends without references join the names as text.
+				text := block.ToolName
+				if references > 0 {
+					text = "\n" + text
+				}
+				references++
+				parts = append(parts, provider.Part{ToolReference: block.ToolName, Text: text})
 			case "search_result":
 				result, err := searchResultParts(fmt.Sprintf("%s.%d", path, j), block)
 				if err != nil {
@@ -441,10 +495,13 @@ func toToolResultParts(path string, content any) ([]provider.Part, error) {
 
 			default:
 				return nil, fmt.Errorf(
-					"%s.%d: Input tag '%s' found using 'type' does not match any of the expected tags: 'document', 'image', 'text'",
+					"%s.%d: Input tag '%s' found using 'type' does not match any of the expected tags: 'document', 'image', 'search_result', 'text', 'tool_reference'",
 					path, j, block.Type,
 				)
 			}
+		}
+		if references > 0 && references != len(v) {
+			return nil, fmt.Errorf("%s: tool_reference cannot be mixed with other content", path)
 		}
 		return parts, nil
 
@@ -466,6 +523,11 @@ func searchResultParts(path string, block ContentBlockParam) ([]provider.Part, e
 	parts, err := toToolResultParts(path+".content", block.Content)
 	if err != nil {
 		return nil, err
+	}
+	for _, part := range parts {
+		if part.ToolReference != "" {
+			return nil, fmt.Errorf("%s.content: tool_reference must be directly inside a tool_result", path)
+		}
 	}
 	return append([]provider.Part{{Text: block.Title + "\n" + block.SearchSource}}, parts...), nil
 }
@@ -491,8 +553,18 @@ func toJSONString(v any) (string, error) {
 
 func toTools(tools []ToolParam) ([]provider.Tool, error) {
 	var result []provider.Tool
+	deferred := 0
 
 	for i, t := range tools {
+		if t.DeferLoading {
+			if t.CacheControl != nil {
+				return nil, fmt.Errorf("tools.%d: cache_control is incompatible with defer_loading", i)
+			}
+			deferred++
+			if deferred > 10000 {
+				return nil, fmt.Errorf("tools: at most 10000 tools can be deferred")
+			}
+		}
 		switch {
 		case t.Type == "wait_20261101":
 			if t.Name != "wait" {
@@ -550,8 +622,7 @@ func toTools(tools []ToolParam) ([]provider.Tool, error) {
 			}
 
 			if t.DeferLoading {
-				deferred := true
-				converted.Deferred = &deferred
+				converted.Deferred = new(true)
 			}
 
 			result = append(result, converted)
@@ -564,6 +635,9 @@ func toTools(tools []ToolParam) ([]provider.Tool, error) {
 		}
 	}
 
+	if deferred > 0 && deferred == len(tools) {
+		return nil, fmt.Errorf("tools: at least one tool must be non-deferred")
+	}
 	return result, nil
 }
 

@@ -81,7 +81,7 @@ func modelCapabilities(name string) harness.Capabilities {
 		}
 
 	case strings.Contains(n, "gemini"):
-		return harness.Capabilities{StructuredOutput: true, Audio: true}
+		return harness.Capabilities{StructuredOutput: true, Audio: true, ToolSearch: true}
 
 	case strings.HasPrefix(n, "gpt-5.4"), strings.HasPrefix(n, "gpt-5.5"), strings.HasPrefix(n, "gpt-5.6"), strings.HasPrefix(n, "gpt-6"):
 		// text editor and bash run emulated; tool search uses the hosted tool

@@ -23,10 +23,6 @@ Out of scope: Files/Skills, Managed Agents, admin endpoints, advisor pairings.
         models that require it; keep legacy for Bedrock.
       - Other backends: compile members to function tools with the same
         names; keep ordered, stop-on-error execution.
-- [ ] **`tool_result` content blocks.** Accept `tool_reference` and
-      `search_result` inside `tool_result.content`, so client-side tool search
-      can load deferred tools (`server/anthropic/convert.go`,
-      `toToolResultParts`).
 - [ ] **Hosted web search/fetch history.** Round-trip calls and results
       through `ToolCall`/`ToolResult` like hosted tool search; they are
       flattened to text markers today (`convert.go`, `webSearchResultMarker`,

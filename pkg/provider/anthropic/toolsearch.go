@@ -27,7 +27,10 @@ func ParseToolSearchResult(id string, data []byte, catalog []provider.Tool) (pro
 		for _, reference := range content.ToolReferences {
 			tools = append(tools, provider.Tool{Name: reference.ToolName})
 		}
-		payload, err := toolsearch.Payload(toolsearch.Resolve(tools, catalog))
+		payload, err := toolsearch.Payload(tools)
+		if err == nil && len(catalog) > 0 {
+			payload, err = toolsearch.ResolvePayload(payload, catalog)
+		}
 		result.Payload = payload
 		return result, err
 	case "tool_search_tool_result_error":
@@ -38,6 +41,21 @@ func ParseToolSearchResult(id string, data []byte, catalog []provider.Tool) (pro
 	default:
 		return result, fmt.Errorf("unsupported tool search result %q", content.Type)
 	}
+}
+
+func clientSearchParts(result provider.ToolResult) []provider.Part {
+	if result.Status == provider.ToolResultFailed {
+		return []provider.Part{{Text: "Tool search did not complete."}}
+	}
+	tools := provider.FlattenTools(toolsearch.Tools(result.Payload))
+	if len(tools) == 0 {
+		return []provider.Part{{Text: "No tools found."}}
+	}
+	parts := make([]provider.Part, len(tools))
+	for i, tool := range tools {
+		parts[i] = provider.Part{ToolReference: tool.Name, Text: tool.Name}
+	}
+	return parts
 }
 
 func ToolSearchResultContent(result provider.ToolResult) anthropic.BetaToolSearchToolResultBlockParamContentUnion {

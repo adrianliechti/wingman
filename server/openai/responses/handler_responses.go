@@ -6,7 +6,6 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
@@ -497,22 +496,15 @@ type responseOutputOptions struct {
 }
 
 func (o responseOutputOptions) kindOf(name string) provider.ToolKind {
-	kind := outputKind(name, o.Tools)
-	if kind != provider.ToolKindFunction || !strings.HasPrefix(name, "tool_search_tool_") {
-		return kind
-	}
-	for _, tool := range o.Tools {
-		if tool.Type == ToolTypeFunction && tool.Name == name {
-			return kind
-		}
-		if tool.Type == ToolTypeNamespace && slices.ContainsFunc(tool.Tools, func(inner Tool) bool { return inner.Name == name }) {
-			return kind
-		}
-	}
-	return provider.ToolKindToolSearch
+	return outputKind(name, o.Tools)
 }
 
 func (o responseOutputOptions) kind(callKind provider.ToolKind, name string) provider.ToolKind {
+	// A discovered function can itself be named tool_search. The adapter
+	// sets the kind and execution mode on actual searches.
+	if callKind == provider.ToolKindToolSearch {
+		return callKind
+	}
 	if k := o.kindOf(name); k != provider.ToolKindFunction || callKind == "" {
 		return k
 	}

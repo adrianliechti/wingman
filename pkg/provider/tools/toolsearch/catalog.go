@@ -58,20 +58,118 @@ func indexCatalog(catalog []provider.Tool) map[string]provider.Tool {
 	return definitions
 }
 
-func Resolve(tools, catalog []provider.Tool) []provider.Tool {
-	definitions := indexCatalog(catalog)
-	result := make([]provider.Tool, len(tools))
-	for i, tool := range tools {
-		if len(tool.Tools) > 0 {
-			tool.Tools = Resolve(tool.Tools, catalog)
-		} else if tool.Parameters == nil {
-			if definition, ok := definitions[tool.Name]; ok {
-				tool = definition
+// LoadReferences adapts a custom search for backends that accept definitions
+// but cannot expand a name inside a function result. Keep the original call
+// and result paired. Without a built-in search, only referenced deferred
+// functions should become available.
+func LoadReferences(messages []provider.Message, options *provider.CompleteOptions) *provider.CompleteOptions {
+	var search, deferred bool
+	for _, t := range provider.FlattenTools(options.Tools) {
+		search = search || t.Kind == provider.ToolKindToolSearch
+		deferred = deferred || t.Deferred != nil && *t.Deferred
+	}
+	if !deferred {
+		return options
+	}
+
+	loaded := make(map[string]bool)
+	for _, message := range messages {
+		for _, part := range message.Content {
+			if result := part.ToolResult; result != nil && result.Status == provider.ToolResultCompleted {
+				for _, p := range result.Parts {
+					if p.ToolReference != "" {
+						loaded[p.ToolReference] = true
+					}
+				}
 			}
 		}
-		result[i] = tool
+	}
+	if search && len(loaded) == 0 {
+		return options
+	}
+
+	updated := *options
+	updated.Tools = selectDefinitions(options.Tools, "", func(name string, t *provider.Tool) bool {
+		if t.Deferred == nil || !*t.Deferred {
+			return true
+		}
+		if loaded[name] {
+			t.Deferred = nil
+			return true
+		}
+		return search
+	})
+	return &updated
+}
+
+// Match flattened references without changing the original catalog or
+// losing namespace boundaries. Drop a namespace if no members remain.
+func selectDefinitions(catalog []provider.Tool, namespace string, keep func(string, *provider.Tool) bool) []provider.Tool {
+	var result []provider.Tool
+	for _, t := range catalog {
+		if len(t.Tools) > 0 {
+			t.Tools = selectDefinitions(t.Tools, t.Name, keep)
+			if len(t.Tools) == 0 {
+				continue
+			}
+		} else {
+			name := provider.FlattenToolName(provider.ToolCall{Namespace: namespace, Name: t.Name})
+			if !keep(name, &t) {
+				continue
+			}
+		}
+		result = append(result, t)
 	}
 	return result
+}
+
+// WithDiscovered registers definitions introduced by a search on backends
+// that require a request-wide catalog. Keep namespaces for the stream
+// decoder and never replace a declaration already supplied by the caller.
+func WithDiscovered(messages []provider.Message, options *provider.CompleteOptions) *provider.CompleteOptions {
+	var defined map[string]bool
+	var extra []provider.Tool
+	for _, m := range messages {
+		for _, part := range m.Content {
+			output := part.ToolResult
+			if output == nil || output.Kind != provider.ToolKindToolSearch || output.Status != provider.ToolResultCompleted {
+				continue
+			}
+			if defined == nil {
+				defined = make(map[string]bool)
+				for _, tool := range provider.FlattenTools(options.Tools) {
+					defined[tool.Name] = true
+				}
+			}
+			found := selectDefinitions(Tools(output.Payload), "", func(name string, t *provider.Tool) bool {
+				if t.Name == "" || defined[name] {
+					return false
+				}
+				if t.Parameters == nil {
+					// A bare hosted reference cannot declare a new function.
+					// Client definitions may omit parameters for zero-argument tools.
+					if output.Execution != "client" {
+						return false
+					}
+					t.Parameters = map[string]any{"type": "object", "properties": map[string]any{}}
+				}
+				defined[name] = true
+				// Keep a usable catalog even if the client omitted all
+				// declarations on this turn.
+				if len(options.Tools) > 0 {
+					t.Deferred = new(true)
+				}
+				return true
+			})
+			extra = append(extra, found...)
+		}
+	}
+	if len(extra) == 0 {
+		return options
+	}
+	cloned := *options
+	cloned.Tools = slices.Concat(options.Tools, extra)
+	return &cloned
 }
 
 func hasSearchHistory(messages []provider.Message) bool {
@@ -106,10 +204,14 @@ func HasAsyncResults(messages []provider.Message) bool {
 	return false
 }
 
-func ResolveResults(messages []provider.Message, catalog []provider.Tool) ([]provider.Message, error) {
-	if !hasSearchHistory(messages) {
-		return messages, nil
-	}
+// ResolvePayload expands references and restores namespaces flattened by
+// other providers. Complete definitions keep their original fields.
+func ResolvePayload(payload []byte, catalog []provider.Tool) ([]byte, error) {
+	resolver := newResolver(catalog)
+	return resolver(payload)
+}
+
+func newResolver(catalog []provider.Tool) func([]byte) ([]byte, error) {
 	definitions := indexCatalog(catalog)
 	aliases := provider.ToolAliases(catalog)
 	namespaces := map[string]provider.Tool{}
@@ -118,56 +220,68 @@ func ResolveResults(messages []provider.Message, catalog []provider.Tool) ([]pro
 			namespaces[tool.Name] = tool
 		}
 	}
+	return func(payload []byte) ([]byte, error) {
+		if len(payload) == 0 {
+			return []byte("[]"), nil
+		}
+		var items []map[string]any
+		if err := decodeJSON(payload, &items); err != nil {
+			return nil, err
+		}
+		changed := false
+		normalized := make([]map[string]any, 0, len(items))
+		groups := map[string]map[string]any{}
+		for _, item := range items {
+			if item["type"] != "function" {
+				normalized = append(normalized, item)
+				continue
+			}
+			name, _ := item["name"].(string)
+			if definition, ok := definitions[name]; ok && item["parameters"] == nil {
+				setDefinition(item, definition)
+				changed = true
+			}
+			if alias, ok := aliases[name]; ok {
+				item["name"] = alias.Name
+				group := groups[alias.Namespace]
+				if group == nil {
+					description := namespaces[alias.Namespace].Description
+					if description == "" {
+						description = "Tools in the " + alias.Namespace + " namespace."
+					}
+					group = map[string]any{"type": "namespace", "name": alias.Namespace, "description": description, "tools": []any{}}
+					groups[alias.Namespace] = group
+					normalized = append(normalized, group)
+				}
+				group["tools"] = append(group["tools"].([]any), item)
+				changed = true
+			} else {
+				normalized = append(normalized, item)
+			}
+		}
+		if changed {
+			return json.Marshal(normalized, json.Deterministic(true))
+		}
+		return payload, nil
+	}
+}
+
+func ResolveResults(messages []provider.Message, catalog []provider.Tool) ([]provider.Message, error) {
+	if !hasSearchHistory(messages) {
+		return messages, nil
+	}
+	resolve := newResolver(catalog)
 	result := make([]provider.Message, len(messages))
 	for i, message := range messages {
 		message.Content = append([]provider.Content(nil), message.Content...)
 		for j, part := range message.Content {
 			if output := part.ToolResult; output != nil && output.Kind == provider.ToolKindToolSearch && output.Status == provider.ToolResultCompleted {
 				copy := *output
-				var items []map[string]any
-				if err := decodeJSON(output.Payload, &items); err != nil {
+				payload, err := resolve(output.Payload)
+				if err != nil {
 					return nil, err
 				}
-				// Expand references and restore namespaces flattened by other
-				// providers. Complete definitions keep their original fields.
-				changed := false
-				normalized := make([]map[string]any, 0, len(items))
-				groups := map[string]map[string]any{}
-				for _, item := range items {
-					if item["type"] != "function" {
-						normalized = append(normalized, item)
-						continue
-					}
-					name, _ := item["name"].(string)
-					if definition, ok := definitions[name]; ok && item["parameters"] == nil {
-						setDefinition(item, definition)
-						changed = true
-					}
-					if alias, ok := aliases[name]; ok {
-						item["name"] = alias.Name
-						group := groups[alias.Namespace]
-						if group == nil {
-							description := namespaces[alias.Namespace].Description
-							if description == "" {
-								description = "Tools in the " + alias.Namespace + " namespace."
-							}
-							group = map[string]any{"type": "namespace", "name": alias.Namespace, "description": description, "tools": []any{}}
-							groups[alias.Namespace] = group
-							normalized = append(normalized, group)
-						}
-						group["tools"] = append(group["tools"].([]any), item)
-						changed = true
-					} else {
-						normalized = append(normalized, item)
-					}
-				}
-				if changed {
-					var err error
-					copy.Payload, err = json.Marshal(normalized)
-					if err != nil {
-						return nil, err
-					}
-				}
+				copy.Payload = payload
 				message.Content[j].ToolResult = &copy
 			}
 		}
@@ -210,6 +324,7 @@ func Inline(messages []provider.Message, options *provider.CompleteOptions) ([]p
 	if !history && !needsInline(options.Tools) {
 		return messages, options
 	}
+	options = WithDiscovered(messages, options)
 	cloned := *options
 	cloned.Tools = nil
 	for _, tool := range options.Tools {
@@ -231,7 +346,6 @@ func Inline(messages []provider.Message, options *provider.CompleteOptions) ([]p
 	if !history {
 		return messages, &cloned
 	}
-	defined := indexCatalog(cloned.Tools)
 	result := make([]provider.Message, 0, len(messages))
 	for _, message := range messages {
 		var content []provider.Content
@@ -245,13 +359,6 @@ func Inline(messages []provider.Message, options *provider.CompleteOptions) ([]p
 				part.ToolCall = &copy
 			}
 			if output := part.ToolResult; output != nil && output.Kind == provider.ToolKindToolSearch {
-				for _, tool := range provider.FlattenTools(Resolve(Tools(output.Payload), options.Tools)) {
-					if _, ok := defined[tool.Name]; !ok && tool.Parameters != nil {
-						tool.Deferred = nil
-						cloned.Tools = append(cloned.Tools, tool)
-						defined[tool.Name] = tool
-					}
-				}
 				if output.Execution != "client" {
 					continue
 				}

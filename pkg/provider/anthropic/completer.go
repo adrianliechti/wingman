@@ -60,6 +60,7 @@ func NewCompleter(url, model string, options ...Option) (*Completer, error) {
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
 	protocol := adapter.Protocol{Compaction: adapter.NativeCompaction}
 	protocol.Tools.NativeSearch = claude.MatchesModel(c.model, claude.ToolSearchModels)
+	protocol.Tools.NativeReferences = protocol.Tools.NativeSearch
 	if claude.MatchesModel(c.model, claude.AsyncToolModels) {
 		protocol.Tools.Async = provider.AsyncByResult
 	}
@@ -68,6 +69,9 @@ func (c *Completer) Complete(ctx context.Context, messages []provider.Message, o
 
 func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
 	return func(yield func(*provider.Completion, error) bool) {
+		// Claude needs the definitions in tools even when they were first
+		// returned by a Responses client. The decoder also needs their aliases.
+		options := toolsearch.WithDiscovered(messages, options)
 		req, err := c.convertMessageRequest(messages, options)
 
 		if err != nil {
@@ -680,32 +684,14 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 		req.MaxTokens = int64(*options.MaxTokens)
 	}
 
-	var hasToolSearch bool
-
-	for _, t := range options.Tools {
-		if t.Kind == provider.ToolKindToolSearch && t.Execution != "client" {
-			hasToolSearch = true
+	declared := map[string]bool{}
+	if claude.MatchesModel(c.model, claude.ToolSearchModels) {
+		for _, t := range provider.FlattenTools(options.Tools) {
+			declared[t.Name] = true
 		}
 	}
-
 	input = toolid.Messages(input, 128)
-	// Tools a client-executed tool_search returned in prior turns — they must
-	// be available (non-deferred) so the model can call them.
-	var discovered []provider.Tool
-	discoveredNames := map[string]bool{}
-
 	for _, m := range input {
-		for _, content := range m.Content {
-			if result := content.ToolResult; result != nil && result.Kind == provider.ToolKindToolSearch {
-				found := toolsearch.Resolve(toolsearch.Tools(result.Payload), options.Tools)
-				discovered = append(discovered, found...)
-				if result.Execution == "client" {
-					for _, tool := range provider.FlattenTools(found) {
-						discoveredNames[tool.Name] = true
-					}
-				}
-			}
-		}
 		var effort provider.Effort
 		for _, content := range m.Content {
 			if content.ConfigurationUpdate != nil {
@@ -835,28 +821,26 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 							continue
 						}
 
-						result := &anthropic.BetaToolResultBlockParam{
-							ToolUseID: c.ToolResult.ID,
-							Content: []anthropic.BetaToolResultBlockParamContentUnion{
-								{OfText: &anthropic.BetaTextBlockParam{Text: string(c.ToolResult.Payload)}},
-							},
-						}
-						if c.ToolResult.Status == provider.ToolResultFailed {
-							result.IsError = anthropic.Bool(true)
-						}
-						if mark(c) {
-							result.CacheControl = cacheControl(options.CacheOptions, c.CacheControl)
-						}
-
-						blocks = append(blocks, anthropic.BetaContentBlockParamUnion{
-							OfToolResult: result,
-						})
-						continue
+						// A client search is ordinary tool_use / tool_result.
+						// References let Claude load the matching schemas here.
+						output := *c.ToolResult
+						output.Parts = clientSearchParts(output)
+						c.ToolResult = &output
 					}
 
 					var parts []anthropic.BetaToolResultBlockParamContentUnion
 
+					// Claude rejects references to undeclared tools and
+					// references mixed with other content.
+					references := !slices.ContainsFunc(c.ToolResult.Parts, func(p provider.Part) bool { return p.ToolReference == "" || !declared[p.ToolReference] })
+
 					for _, p := range c.ToolResult.Parts {
+						if references {
+							parts = append(parts, anthropic.BetaToolResultBlockParamContentUnion{
+								OfToolReference: &anthropic.BetaToolReferenceBlockParam{ToolName: p.ToolReference},
+							})
+							continue
+						}
 						if p.Text != "" {
 							parts = append(parts, anthropic.BetaToolResultBlockParamContentUnion{
 								OfText: &anthropic.BetaTextBlockParam{Text: p.Text},
@@ -1025,22 +1009,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 		}
 	}
 
-	toolList := provider.FlattenTools(options.Tools)
-
-	defined := map[string]bool{}
-	for _, t := range toolList {
-		defined[t.Name] = true
-	}
-
-	for _, t := range provider.FlattenTools(discovered) {
-
-		if !defined[t.Name] {
-			defined[t.Name] = true
-			toolList = append(toolList, t)
-		}
-	}
-
-	for _, t := range toolList {
+	for _, t := range provider.FlattenTools(options.Tools) {
 		if t.Kind == provider.ToolKindWait {
 			wait := &anthropic.BetaWaitTool20261101Param{}
 			if t.MaxWaitSeconds != nil {
@@ -1195,9 +1164,9 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 			tool.Strict = anthropic.Bool(*t.Strict)
 		}
 
-		// Hosted results keep references in history. Keeping definitions
-		// deferred also preserves the prefix covered by thinking signatures.
-		if t.Deferred != nil && *t.Deferred && hasToolSearch && !discoveredNames[t.Name] {
+		// Hosted and custom search both load deferred definitions by
+		// reference. The adapter clears Deferred on unsupported backends.
+		if t.Deferred != nil && *t.Deferred {
 			tool.DeferLoading = anthropic.Bool(true)
 		}
 

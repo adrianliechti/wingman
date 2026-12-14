@@ -124,6 +124,15 @@ func validateToolHistory(messages []Message, allowAsync bool, functions map[stri
 			if state.answered && state.turn == turn {
 				return fmt.Errorf("only one result per turn is allowed for tool call %q", result.ID)
 			}
+			// A tool reference must arrive in a single, final result.
+			// A previous running result makes even a completed result late.
+			if result.Status == ToolResultRunning || state.answered {
+				for _, part := range result.Parts {
+					if part.ToolReference != "" {
+						return fmt.Errorf("running or late result for tool call %q cannot contain a tool_reference", result.ID)
+					}
+				}
+			}
 			calls[result.ID] = callState{turn: turn, answered: true, closed: result.Status != ToolResultRunning}
 		}
 	}

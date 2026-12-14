@@ -110,7 +110,8 @@ type ContentBlockParam struct {
 
 	// For tool_result blocks (in user messages)
 	ToolUseID string `json:"tool_use_id,omitzero"`
-	Content   any    `json:"content,omitzero"` // string or []ContentBlockParam
+	ToolName  string `json:"tool_name,omitzero"` // tool_reference within a tool_result
+	Content   any    `json:"content,omitzero"`   // string or []ContentBlockParam
 	IsError   *bool  `json:"is_error,omitzero"`
 	Status    string `json:"status,omitzero"`
 

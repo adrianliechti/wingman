@@ -117,11 +117,25 @@ requires the original model. Once output reaches a streaming client, Wingman
 cannot switch models. Chat, Messages and Gemini streams report an error if a
 terminal correction would require replacing text or calls already sent.
 
+## Tool search
+
+Wingman translates [OpenAI Responses tool search](https://developers.openai.com/api/docs/guides/tools-tool-search) and [Claude Messages tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) for HTTP and streaming requests. Set `defer_loading: true` on the functions to discover, including individual functions inside an OpenAI namespace.
+
+| Client request | What happens on the other provider |
+| --- | --- |
+| Responses `{"type":"tool_search"}` | Claude runs its regex search. Wingman expands the returned references into `tool_search_output.tools` and restores namespace names. |
+| Messages `tool_search_tool_regex_20251119` or `tool_search_tool_bm25_20251119` | OpenAI runs hosted search. Wingman returns `server_tool_use` and `tool_search_tool_result` with the requested variant and tool references. Search ranking depends on the upstream. |
+| Responses `{"type":"tool_search","execution":"client"}` | Claude calls a function with the supplied search schema. Answer the `tool_search_call` with a `tool_search_output` using the same `call_id` and `execution: "client"`. Wingman registers newly returned functions and passes Claude their references. |
+| Messages custom search function | Return `{"type":"tool_reference","tool_name":"lookup"}` inside the ordinary `tool_result.content` array. Declare each referenced function in `tools`. On supported Responses and Gemini models, Wingman keeps the original function call and makes the referenced functions callable. |
+| Either API routed to [Gemini Interactions](https://aistudio.google.com/docs/tool-retrieval) | Supported models can run hosted searches. For client search, Wingman holds deferred definitions locally and sends the selected functions in a Gemini function result. |
+
+Replay the entire output in order and resend the catalog on each turn. Hosted search runs inside the turn. Answer only the discovered function call. A hosted Responses search has a null `call_id`. Preserve item IDs exactly. They carry the signatures Gemini needs to replay its hosted search steps.
+
+On [backends without native discovery](docs/provider-adapters.md), Wingman sends the catalog as ordinary tools. Gemini also uses this fallback for foreign or unsigned hosted searches and requests combining hosted and client search. This can increase input tokens. Client search remains a callable function.
+
 ## Asynchronous tools
 
 Your application runs each tool and returns the result with its original call ID. Keep the full history when continuing a request. A router can switch upstreams between turns without changing the client API. The independent `defer_loading` option controls when the model sees a tool's schema.
-
-Wingman uses hosted search on supported [OpenAI](https://developers.openai.com/api/docs/guides/tools-tool-search) and [Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) models. On older models and unrecognized deployments, it sends the catalog as ordinary tools. This can increase input tokens. Client-executed search stays callable as a function. See [provider compatibility](docs/provider-adapters.md) for the upstream contracts.
 
 | Client API | How to request a later result |
 | --- | --- |
@@ -359,6 +373,8 @@ Anthropic-compatible endpoints. See [Anthropic API Reference](https://docs.anthr
 To use [Claude-style async tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/make-tool-calls-async) with any [compatible upstream](#asynchronous-tools), include `{"type":"wait_20261101","name":"wait","max_wait_seconds":60}` alongside your client-defined tools. The optional limit is 1–86400 seconds. Your application enforces it and answers each wait call separately.
 
 Send `{"type":"tool_result","tool_use_id":"job","status":"running","content":"Started"}` in a user message to keep a call open. Keep its declaration, call, and results in subsequent requests. Send the first result immediately after the call. For each ID, send at most one result between assistant turns and stop after the final result. Wingman treats `completed` as ordinary success and `failed` as `is_error: true` with nonempty error text. Omit `is_error` when sending `status`.
+
+If a [custom search](#tool-search) returns `tool_reference` blocks, send them in a single completed result. Claude rejects references in running results and in any result that follows a running result for the same call.
 
 ## Count Tokens
 

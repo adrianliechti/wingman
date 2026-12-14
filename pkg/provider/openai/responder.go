@@ -1154,12 +1154,17 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 						})
 
 					default:
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
-								CallID: openai.String(c.ToolResult.ID),
-								Output: toolResultOutputUnion(c.ToolResult),
-							},
-						})
+						output := &responses.ResponseInputItemFunctionCallOutputParam{Output: toolResultOutputUnion(c.ToolResult)}
+						if c.ToolResult.ID != "" {
+							output.CallID = openai.String(c.ToolResult.ID)
+						}
+						if c.ToolResult.Name != "" {
+							output.Name = openai.String(c.ToolResult.Name)
+						}
+						if c.ToolResult.Namespace != "" {
+							output.Namespace = openai.String(c.ToolResult.Namespace)
+						}
+						result = append(result, responses.ResponseInputItemUnionParam{OfFunctionCallOutput: output})
 					}
 				}
 			}
