@@ -142,11 +142,18 @@ func (r *Realtime) Defaults() provider.RealtimeOptions {
 }
 
 func (r *Realtime) RealtimeCapabilities() provider.RealtimeCapabilities {
+	if strings.Contains(r.model, "amazon.nova-2-sonic") {
+		return provider.RealtimeCapabilities{AsyncTools: provider.AsyncOnly}
+	}
 	return provider.RealtimeCapabilities{}
 }
 
 func (r *Realtime) Connect(ctx context.Context, options *provider.RealtimeOptions) (provider.RealtimeSession, error) {
 	resolved := mergeRealtimeOptions(r.Defaults(), options)
+	mode := r.RealtimeCapabilities().AsyncTools
+	if err := mode.Validate(resolved.Tools, resolved.History); err != nil {
+		return nil, err
+	}
 
 	if err := validateRealtimeOptions(resolved); err != nil {
 		return nil, err
@@ -181,7 +188,8 @@ func (r *Realtime) Connect(ctx context.Context, options *provider.RealtimeOption
 		stream: stream,
 		events: make(chan provider.RealtimeEvent, 64),
 
-		options: resolved,
+		options:    resolved,
+		asyncTools: mode == provider.AsyncOnly,
 
 		promptName:       uuid.NewString(),
 		audioContentName: uuid.NewString(),
@@ -261,8 +269,9 @@ type realtimeSession struct {
 	stream bidirectionalStream
 	events chan provider.RealtimeEvent
 
-	options provider.RealtimeOptions
-	output  novaOutputTracker
+	options    provider.RealtimeOptions
+	asyncTools bool
+	output     novaOutputTracker
 
 	promptName       string
 	audioContentName string
@@ -709,6 +718,9 @@ func (s *realtimeSession) receive() {
 		}
 
 		if ok {
+			if call := event.ToolCall; call != nil {
+				call.Async = s.asyncTools
+			}
 			for _, normalized := range s.output.normalize(event) {
 				s.emit(normalized)
 			}

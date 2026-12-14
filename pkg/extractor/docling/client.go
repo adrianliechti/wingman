@@ -2,6 +2,7 @@ package docling
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -51,76 +52,75 @@ func New(endpoint string, options ...Option) (*Client, error) {
 	return c, nil
 }
 
-func (c *Client) Extract(ctx context.Context, file extractor.File, options *extractor.ExtractOptions) (*extractor.Document, error) {
-	if options == nil {
-		options = new(extractor.ExtractOptions)
-	}
-
-	if !c.ExtractCapabilities().MaySupport(file) {
-		return nil, extractor.ErrUnsupported
-	}
-
+func (c *Client) Extract(ctx context.Context, file extractor.File, _ *extractor.ExtractOptions) (*extractor.Document, error) {
 	contentType, _, _ := mime.ParseMediaType(strings.TrimSpace(file.ContentType))
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
 	name := file.Name
-	if name == "" {
-		name = "document"
-		if extensions, _ := mime.ExtensionsByType(contentType); len(extensions) > 0 {
-			name += extensions[0]
+	if !c.ExtractCapabilities().MaySupport(extractor.File{Name: name}) {
+		extension := extensionForMediaType[contentType]
+		if extension == "" {
+			return nil, extractor.ErrUnsupported
 		}
+		name = cmp.Or(name, "document") + extension
 	}
 	header := make(textproto.MIMEHeader)
 	header.Set("Content-Disposition", multipart.FileContentDisposition("files", name))
-	header.Set("Content-Type", contentType)
-	req, err := provider.NewMultipartRequest(ctx, c.url+"/v1/convert/file/async", provider.MultipartPart{
-		Header:  header,
-		Content: bytes.NewReader(file.Content),
-	})
+	header.Set("Content-Type", cmp.Or(contentType, "application/octet-stream"))
+	req, err := provider.NewMultipartRequest(ctx, c.url+"/v1/convert/file/async",
+		provider.MultipartPart{Header: header, Content: bytes.NewReader(file.Content)},
+		formField("to_formats", "md"),
+		formField("target_type", "inbody"),
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	var convertResult struct {
-		TaskID string `json:"task_id"`
-	}
-
-	if err := c.do(req, &convertResult); err != nil {
+	var task TaskResult
+	if err := c.do(req, &task); err != nil {
 		return nil, err
 	}
-	if convertResult.TaskID == "" {
+	if task.TaskID == "" {
 		return nil, errors.New("docling: missing task ID")
 	}
 
-	if err := c.awaitTask(ctx, convertResult.TaskID); err != nil {
+	if err := c.awaitTask(ctx, task); err != nil {
 		return nil, err
 	}
 
-	return c.readDocument(ctx, convertResult.TaskID)
+	return c.readDocument(ctx, task.TaskID)
 }
 
-func (c *Client) awaitTask(ctx context.Context, taskID string) error {
-	for {
-		var task TaskResult
-		if err := c.get(ctx, "/v1/status/poll/"+url.PathEscape(taskID), &task); err != nil {
-			return err
-		}
+func formField(name, value string) provider.MultipartPart {
+	return provider.MultipartPart{
+		Header:  textproto.MIMEHeader{"Content-Disposition": {fmt.Sprintf("form-data; name=%q", name)}},
+		Content: strings.NewReader(value),
+	}
+}
 
+func (c *Client) awaitTask(ctx context.Context, task TaskResult) error {
+	path := "/v1/status/poll/" + url.PathEscape(task.TaskID)
+	// Older servers may return only the task ID on submission.
+	if task.TaskStatus == "" {
+		task.TaskStatus = TaskStatusPending
+	}
+	for delay := time.Duration(0); ; delay = c.pollInterval {
 		switch task.TaskStatus {
-		case TaskStatusSuccess:
+		case TaskStatusSuccess, TaskStatusPartialSuccess:
 			return nil
 		case TaskStatusPending, TaskStatusStarted:
-			timer := time.NewTimer(c.pollInterval)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return ctx.Err()
-			case <-timer.C:
+			case <-time.After(delay):
 			}
 		default:
-			return fmt.Errorf("docling: task status %q", task.TaskStatus)
+			return task.failureError(fmt.Sprintf("task status %q", task.TaskStatus))
 		}
+
+		var next TaskResult
+		if err := c.get(ctx, path, &next); err != nil {
+			return err
+		}
+		task = next
 	}
 }
 
@@ -130,8 +130,9 @@ func (c *Client) readDocument(ctx context.Context, taskID string) (*extractor.Do
 		return nil, err
 	}
 
-	if task.Status != "success" && task.Status != "partial_success" && !(task.Status == "" && task.TaskStatus == TaskStatusSuccess) {
-		return nil, errors.New("task not successful")
+	status := TaskStatus(cmp.Or(task.Status, string(task.TaskStatus)))
+	if status != TaskStatusSuccess && status != TaskStatusPartialSuccess {
+		return nil, task.failureError(fmt.Sprintf("conversion not successful (status %q)", status))
 	}
 	if task.Document == nil {
 		return nil, errors.New("docling: missing document")

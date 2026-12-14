@@ -14,14 +14,12 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/adapter"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/claude"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/schema"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/toolid"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
+	"github.com/adrianliechti/wingman/pkg/provider/tools"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -72,9 +70,11 @@ func NewCompleter(model string, options ...Option) (*Completer, error) {
 }
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	return func(yield func(*provider.Completion, error) bool) {
-		messages, options = c.resolveInput(messages, options)
+	return adapter.Protocol{}.Complete(ctx, messages, options, c.complete)
+}
 
+func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+	return func(yield func(*provider.Completion, error) bool) {
 		req, err := c.convertConverseInput(messages, options)
 
 		if err != nil {
@@ -82,25 +82,8 @@ func (c *Completer) Complete(ctx context.Context, messages []provider.Message, o
 			return
 		}
 
-		_, thinking := c.converseAdditionalFields(options)
-		notes := c.progressNotes(thinking) || thinking.Summarized
-
-		params := &bedrockruntime.ConverseStreamInput{
-			ModelId: req.ModelId,
-
-			Messages: req.Messages,
-
-			System:     req.System,
-			ToolConfig: req.ToolConfig,
-
-			InferenceConfig: req.InferenceConfig,
-			OutputConfig:    req.OutputConfig,
-			ServiceTier:     req.ServiceTier,
-
-			AdditionalModelRequestFields: req.AdditionalModelRequestFields,
-		}
-
-		continuations := provider.Continuations(messages)
+		params := &req.ConverseStreamInput
+		continuations := req.continuations
 		resp, err := c.client.ConverseStream(ctx, params)
 		// OpenAI clients may end a conversation with an assistant turn; current Claude models reject that.
 		if err != nil && prefillUnsupported(err) && canContinueAssistant(params.Messages) {
@@ -246,7 +229,7 @@ func (c *Completer) Complete(ctx context.Context, messages []provider.Message, o
 								Role: provider.MessageRoleAssistant,
 
 								Content: []provider.Content{
-									provider.ReasoningContent(thinkingReasoning(r.Value, notes)),
+									provider.ReasoningContent(thinkingReasoning(r.Value, req.notes)),
 								},
 							},
 						}
@@ -690,18 +673,16 @@ func (c *Completer) schemaAsTool(options *provider.CompleteOptions) bool {
 	return (options.Schema.Strict == nil || !*options.Schema.Strict) && schema.AllowsAdditionalProperties(options.Schema.Properties)
 }
 
-// resolveInput lowers the shared conversation features Converse has no
-// positional form for: instruction lifetimes, effort updates, and hosted
-// tool search all fall back to the request level.
-func (c *Completer) resolveInput(messages []provider.Message, options *provider.CompleteOptions) ([]provider.Message, *provider.CompleteOptions) {
-	messages = provider.ResolveInstructions(messages)
-	messages, options = provider.ResolveConfigurationUpdates(messages, options)
-
-	return toolsearch.Inline(messages, options)
+type converseRequest struct {
+	bedrockruntime.ConverseStreamInput
+	continuations []provider.Continuation
+	notes         bool
 }
 
-func (c *Completer) convertConverseInput(input []provider.Message, options *provider.CompleteOptions) (*bedrockruntime.ConverseInput, error) {
-	if options != nil && options.ReasoningOptions != nil {
+func (c *Completer) convertConverseInput(input []provider.Message, options *provider.CompleteOptions) (*converseRequest, error) {
+	// Converse has no positional instructions or effort updates.
+	input, options = provider.ResolveConfigurationUpdates(provider.ResolveInstructions(input), options)
+	if options.ReasoningOptions != nil {
 		mode := options.ReasoningOptions.Context
 		// Converse cannot configure retention. Claude Code's keep-all request
 		// is already satisfied by models that preserve all thinking by default.
@@ -714,8 +695,6 @@ func (c *Completer) convertConverseInput(input []provider.Message, options *prov
 			}
 		}
 	}
-	input, options = c.resolveInput(input, options)
-
 	cache := newCachePolicy(input, options)
 	messages, err := c.convertMessagesPolicy(input, cache)
 
@@ -737,7 +716,7 @@ func (c *Completer) convertConverseInput(input []provider.Message, options *prov
 
 	tools := provider.FlattenTools(options.Tools)
 	if hasToolHistory {
-		tools = withHistoryTools(tools, input)
+		tools = withHistoryTools(slices.Clip(tools), input)
 	}
 
 	config, err := c.convertToolConfigPolicy(tools, toolOptions, cache)
@@ -852,7 +831,7 @@ func (c *Completer) convertConverseInput(input []provider.Message, options *prov
 		inference.StopSequences = options.Stop
 	}
 
-	req := &bedrockruntime.ConverseInput{
+	req := bedrockruntime.ConverseStreamInput{
 		ModelId: aws.String(c.model),
 
 		Messages: messages,
@@ -865,7 +844,7 @@ func (c *Completer) convertConverseInput(input []provider.Message, options *prov
 		ServiceTier:     serviceTier(options.Tier),
 	}
 
-	fields, _ := c.converseAdditionalFields(options)
+	fields, thinking := c.converseAdditionalFields(options)
 	if len(options.Tools) > 0 && config != nil && options.ToolOptions != nil && options.ToolOptions.DisableParallelToolCalls && !none && isClaudeModel(c.model) {
 		if config.ToolChoice == nil {
 			config.ToolChoice = &types.ToolChoiceMemberAuto{}
@@ -879,7 +858,11 @@ func (c *Completer) convertConverseInput(input []provider.Message, options *prov
 		req.AdditionalModelRequestFields = newDocument(fields)
 	}
 
-	return req, nil
+	return &converseRequest{
+		ConverseStreamInput: req,
+		continuations:       provider.Continuations(input),
+		notes:               c.progressNotes(thinking) || thinking.Summarized,
+	}, nil
 }
 
 // Converse only supports the top-level system field. Mid-conversation system
@@ -937,6 +920,7 @@ func (c *Completer) convertMessages(messages []provider.Message) ([]types.Messag
 func (c *Completer) convertMessagesPolicy(messages []provider.Message, cache cachePolicy) ([]types.Message, error) {
 	var result []types.Message
 
+	messages = toolid.Messages(messages, 64)
 	// Merge consecutive turns after hoisting system instructions.
 	var merged []provider.Message
 	for _, m := range messages {
@@ -961,7 +945,7 @@ func (c *Completer) convertMessagesPolicy(messages []provider.Message, cache cac
 		switch m.Role {
 		case provider.MessageRoleUser:
 			role = types.ConversationRoleUser
-			content, err = convertUserContentPolicy(m, cache)
+			content, err = convertUserContent(m, cache, c.model)
 
 		case provider.MessageRoleAssistant:
 			role = types.ConversationRoleAssistant
@@ -1033,11 +1017,7 @@ func mergeUserBlocks(a, b []types.ContentBlock) []types.ContentBlock {
 	return append(results, content...)
 }
 
-func convertUserContent(m provider.Message) ([]types.ContentBlock, error) {
-	return convertUserContentPolicy(m, cachePolicy{})
-}
-
-func convertUserContentPolicy(m provider.Message, cache cachePolicy) ([]types.ContentBlock, error) {
+func convertUserContent(m provider.Message, cache cachePolicy, model string) ([]types.ContentBlock, error) {
 	// toolResult blocks must precede other content in a user message.
 	var results []types.ContentBlock
 	var content []types.ContentBlock
@@ -1062,6 +1042,18 @@ func convertUserContentPolicy(m provider.Message, cache cachePolicy) ([]types.Co
 
 		if c.ToolResult != nil {
 			var blocks []types.ToolResultContentBlock
+			// Converse only accepts status on Nova and Claude 3/4.
+			// Keep failures visible on models with text-only error reporting.
+			var status types.ToolResultStatus
+			failed := c.ToolResult.Status == provider.ToolResultFailed
+			if claude.MatchesModel(model, []string{"amazon.nova", "claude-3-", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4"}) {
+				status = types.ToolResultStatusSuccess
+				if failed {
+					status = types.ToolResultStatusError
+				}
+			} else if failed {
+				blocks = append(blocks, &types.ToolResultContentBlockMemberText{Value: "Tool failed."})
+			}
 
 			for _, p := range c.ToolResult.Parts {
 				if p.Text != "" {
@@ -1080,21 +1072,18 @@ func convertUserContentPolicy(m provider.Message, cache cachePolicy) ([]types.Co
 			}
 
 			if len(blocks) == 0 {
-				blocks = []types.ToolResultContentBlock{
-					&types.ToolResultContentBlockMemberText{Value: "OK"},
+				text := "OK"
+				if failed {
+					text = "Tool failed."
 				}
-			}
-
-			status := types.ToolResultStatusSuccess
-			if c.ToolResult.IsError {
-				status = types.ToolResultStatusError
+				blocks = append(blocks, &types.ToolResultContentBlockMemberText{Value: text})
 			}
 
 			results = append(results, &types.ContentBlockMemberToolResult{
 				Value: types.ToolResultBlock{
 					Status: status,
 
-					ToolUseId: aws.String(toolid.Sanitize(c.ToolResult.ID, 64)),
+					ToolUseId: aws.String(c.ToolResult.ID),
 
 					Content: blocks,
 				},
@@ -1167,7 +1156,7 @@ func convertAssistantContent(m provider.Message) ([]types.ContentBlock, error) {
 
 			content = append(content, &types.ContentBlockMemberToolUse{
 				Value: types.ToolUseBlock{
-					ToolUseId: aws.String(toolid.Sanitize(c.ToolCall.ID, 64)),
+					ToolUseId: aws.String(c.ToolCall.ID),
 
 					Name:  aws.String(provider.FlattenToolName(*c.ToolCall)),
 					Input: newDocument(data),
@@ -1183,34 +1172,17 @@ func (c *Completer) convertToolConfig(tools []provider.Tool, options *provider.T
 	return c.convertToolConfigPolicy(tools, options, cachePolicy{})
 }
 
-func (c *Completer) convertToolConfigPolicy(tools []provider.Tool, options *provider.ToolOptions, cache cachePolicy) (*types.ToolConfiguration, error) {
-	if len(tools) == 0 {
+func (c *Completer) convertToolConfigPolicy(definitions []provider.Tool, options *provider.ToolOptions, cache cachePolicy) (*types.ToolConfiguration, error) {
+	if len(definitions) == 0 {
 		return nil, nil
 	}
 
 	result := &types.ToolConfiguration{}
 
-	for _, t := range tools {
-		if t.Kind == provider.ToolKindTextEditor {
-			t = texteditor.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindComputer {
-			t = computeruse.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindShell {
-			t = shell.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindCustom {
-			// Converse only accepts JSON schemas — carry the freeform text in a
-			// single string parameter and unwrap it at the stream boundary
-			t = custom.FunctionTool(t)
-		}
-
-		if t.Kind != provider.ToolKindFunction {
-			return nil, provider.UnsupportedToolError(t)
+	for _, t := range definitions {
+		t, err := tools.Function(t)
+		if err != nil {
+			return nil, err
 		}
 
 		tool := types.ToolSpecification{
@@ -1297,20 +1269,11 @@ func inputHasToolBlocks(messages []provider.Message) bool {
 
 // withHistoryTools ensures toolConfig defines any tool referenced by historical
 // toolUse blocks even when the caller omits or narrows tools on a later turn.
-func withHistoryTools(tools []provider.Tool, messages []provider.Message) []provider.Tool {
-	known := make(map[string]bool, len(tools))
-	for _, t := range tools {
-		switch t.Kind {
-		case provider.ToolKindTextEditor:
-			known[texteditor.FunctionTool(t).Name] = true
-		case provider.ToolKindComputer:
-			known[computeruse.FunctionTool(t).Name] = true
-		case provider.ToolKindShell:
-			known[shell.FunctionTool(t).Name] = true
-		default:
-			if t.Name != "" {
-				known[t.Name] = true
-			}
+func withHistoryTools(definitions []provider.Tool, messages []provider.Message) []provider.Tool {
+	known := make(map[string]bool, len(definitions))
+	for _, t := range definitions {
+		if fn, err := tools.Function(t); err == nil && fn.Name != "" {
+			known[fn.Name] = true
 		}
 	}
 
@@ -1324,14 +1287,14 @@ func withHistoryTools(tools []provider.Tool, messages []provider.Message) []prov
 				continue
 			}
 			known[name] = true
-			tools = append(tools, provider.Tool{
+			definitions = append(definitions, provider.Tool{
 				Name:       name,
 				Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
 			})
 		}
 	}
 
-	return tools
+	return definitions
 }
 
 func convertToolResultFile(val *provider.File) (types.ToolResultContentBlock, error) {

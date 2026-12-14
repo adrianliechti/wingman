@@ -18,9 +18,9 @@ import (
 	backend "github.com/adrianliechti/wingman/pkg/provider/openai"
 	anthropicsdk "github.com/anthropics/anthropic-sdk-go/v2"
 	anthropicoption "github.com/anthropics/anthropic-sdk-go/v2/option"
-	openaisdk "github.com/openai/openai-go/v3"
-	openaioption "github.com/openai/openai-go/v3/option"
-	"github.com/openai/openai-go/v3/responses"
+	openaisdk "github.com/openai/openai-go/v4"
+	openaioption "github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/responses"
 )
 
 // These are real HTTP -> server adapter -> provider adapter -> HTTP round trips.
@@ -153,7 +153,12 @@ func repairSDKCall(t *testing.T, baseURL, frontend string, stream bool, previous
 			input = append(input, previous...)
 			input = append(input, map[string]any{"type": "function_call_output", "call_id": "call_lookup", "output": "result-value"})
 		}
-		client := openaisdk.NewClient(openaioption.WithBaseURL(baseURL), openaioption.WithAPIKey("test"), openaioption.WithMaxRetries(0))
+		client := openaisdk.NewClient(
+			openaioption.WithBaseURL(baseURL),
+			openaioption.WithUnsafeAllowHTTP(),
+			openaioption.WithAPIKey("test"),
+			openaioption.WithMaxRetries(0),
+		)
 		opts := []openaioption.RequestOption{openaioption.WithJSONSet("input", input), openaioption.WithJSONSet("include", []string{"reasoning.encrypted_content"}), openaioption.WithJSONSet("reasoning", map[string]any{"effort": "low", "summary": "auto"})}
 		params := responses.ResponseNewParams{Model: "alias"}
 		var response *responses.Response
@@ -375,7 +380,12 @@ func TestRepairSDKDoesNotRetryAfterOutput(t *testing.T) {
 					failed := false
 					var text strings.Builder
 					if frontend == "responses" {
-						client := openaisdk.NewClient(openaioption.WithBaseURL(endpoint.BaseURL), openaioption.WithAPIKey("test"), openaioption.WithMaxRetries(0))
+						client := openaisdk.NewClient(
+							openaioption.WithBaseURL(endpoint.BaseURL),
+							openaioption.WithUnsafeAllowHTTP(),
+							openaioption.WithAPIKey("test"),
+							openaioption.WithMaxRetries(0),
+						)
 						params := responses.ResponseNewParams{Model: "alias"}
 						opts := []openaioption.RequestOption{openaioption.WithJSONSet("input", []any{
 							map[string]any{"role": "user", "content": "first"},

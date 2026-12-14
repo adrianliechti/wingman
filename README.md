@@ -30,7 +30,7 @@ The platform integrates with a wide range of LLM providers:
 - Custom embedders via gRPC
 
 **Media Processing:**
-- Image generation: OpenAI DALL-E, Google Gemini, xAI
+- Image generation: OpenAI DALL-E, Google Gemini, xAI, Microsoft MAI-Image (Azure AI Foundry)
 - Speech-to-text: OpenAI Whisper, Mistral, Azure Speech, Microsoft MAI-Transcribe (realtime)
 - Text-to-speech: OpenAI TTS, Azure Speech, xAI
 - Music generation: Google Lyria 3.5
@@ -172,6 +172,7 @@ providers:
       - gpt-6.1-sol
       - gpt-6.2-astra
       - gpt-6.2-sol
+      - gpt-6.3-astra
       - gpt-6.1-terra
       - gpt-6-sol
       - gpt-6-luna
@@ -350,6 +351,7 @@ providers:
       - gpt-6.1-sol
       - gpt-6.2-astra
       - gpt-6.2-sol
+      - gpt-6.3-astra
       - gpt-6.1-terra
       - gpt-6-sol
       - gpt-6-luna
@@ -363,13 +365,13 @@ providers:
       - tts-1-hd
 ```
 
-GPT-6.2 Astra and GPT-6.2 Sol use `gpt-6.2-astra` and `gpt-6.2-sol`. Both accept text and image input and produce text, with a 1,050,000-token context window and up to 128,000 output tokens. See the [Astra model documentation](https://developers.openai.com/api/docs/models/gpt-6.2-astra) and [Sol model documentation](https://developers.openai.com/api/docs/models/gpt-6.2-sol).
+GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol accept text and image input and produce text, with a 1,050,000-token context window and up to 128,000 output tokens. GPT-6.3 Astra also accepts inline `input_audio` parts with a base64 `audio_url` in Wingman's Responses API. Raw PCM requires `format.type` set to `audio/pcm` and a `format.sample_rate`. See the [GPT-6.3 Astra model documentation](https://developers.openai.com/api/docs/models/gpt-6.3-astra), [GPT-6.2 Astra model documentation](https://developers.openai.com/api/docs/models/gpt-6.2-astra), and [GPT-6.2 Sol model documentation](https://developers.openai.com/api/docs/models/gpt-6.2-sol).
 
-The `openai` provider uses the Responses API upstream, including for tool calls received through Wingman's Chat Completions and Anthropic endpoints. For GPT-6.2 Astra, GPT-6.2 Sol, GPT-6 Astra, and GPT-6.1 Sol, Wingman maps `none` and `minimal` to `low`. Supported efforts are `low`, `medium`, `high`, `xhigh`, and `max`. Direct OpenAI tool calling requires the Responses API for these models. See the [GPT-6.2 migration guide](https://developers.openai.com/api/docs/guides/latest-model/gpt-6.2-astra#migration-quickstart).
+The `openai` provider uses the Responses API upstream, including for tool calls received through Wingman's Chat Completions and Anthropic endpoints. For GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6 Astra, and GPT-6.1 Sol, Wingman maps `none` and `minimal` to `low`. Supported fixed efforts are `low`, `medium`, `high`, `xhigh`, and `max`. Direct OpenAI tool calling requires the Responses API for these models. See the [GPT-6.3 migration guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.3-astra#migrating-from-gpt-62-astra).
 
-Set `service_tier` to `ultrafast` to request Ultrafast on GPT-6.2. Wingman reports the service tier returned by OpenAI. [OpenAI Ultrafast guide](https://developers.openai.com/api/docs/guides/ultrafast-mode)
+Set `service_tier` to `fast` for Fast mode on GPT-6.3 Astra or `ultrafast` for Ultrafast mode on GPT-6.2. [OpenAI Fast guide](https://developers.openai.com/api/docs/guides/fast-mode), [OpenAI Ultrafast guide](https://developers.openai.com/api/docs/guides/ultrafast-mode)
 
-For multi-turn Responses requests, replay prior output items in order, including encrypted reasoning items, and append new input. GPT-6.2 can discard replayed reasoning when earlier messages or tools change. Wingman returns OpenAI's removal reasons in `input_transformations` when available. To adjust reasoning effort while keeping the original request settings, append a `configuration_update` input item. Wingman keeps supported `additional_tools` declarations at their original input position on native GPT-6.2 Responses requests. Other backends receive the supported tools in their request-wide list. See the [OpenAI guide to preserving the request prefix](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged).
+For multi-turn Responses requests, replay prior output items in order, including encrypted reasoning items, and append new input. OpenAI can discard replayed reasoning when earlier messages or tools change. Wingman returns OpenAI's removal reasons in `input_transformations` when available. To adjust reasoning effort while keeping the original request settings, append a `configuration_update` input item. Wingman keeps supported `additional_tools` declarations at their original input position on native GPT-6.2 and GPT-6.3 Astra Responses requests. Other backends receive the supported tools in their request-wide list. See the [OpenAI guide to preserving the request prefix](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged).
 
 GPT-6.1 Terra uses `gpt-6.1-terra` through the same Responses API integration. Reasoning supports `none`, `low`, `medium` (default), `high`, `xhigh`, and `max`. Wingman preserves `none` and maps `minimal` to `low`. Tool calling requires the Responses API. See the [official model documentation](https://developers.openai.com/api/docs/models/gpt-6.1-terra).
 
@@ -521,15 +523,23 @@ providers:
       - gemini-4-neon
       - gemini-4-hydrogen
       - gemini-3.8-flash
+      - gemini-4-live
+      - gemini-4-live-translate
       - gemini-3.8-flash-tts
       - lyria-3.5 # music generation via /v1/audio/speech
-      - gemini-3.5-transcribe
+      - gemini-transcribe-1
+      - gemini-transcribe-live-1
+      - gemini-nano-banana-3
       - gemini-nano-banana-2.1
       - gemini-3.1-flash-lite-image
       - gemini-omni-1.2-flash # video renderer
       - gemini-embedding-2
       - gemini-decision-1 # native decisions, detected automatically
 ```
+
+`gemini-4-live-translate` uses `/v1/realtime/translations`.
+For Nano Banana 3, request SVG with `output_format: "svg"` on the images
+endpoint or `Accept: image/svg+xml` on `/v1/render`.
 
 [Lyria 3.5](https://aistudio.google.com/docs/music-generation) uses the Gemini
 Interactions API with `store=false`. It needs a paid-tier Gemini API key and
@@ -655,6 +665,28 @@ providers:
 ```
 
 
+#### Azure MAI Image
+
+https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-mai-image
+
+MAI-Image models on an Azure AI Foundry resource. They use their own `/mai/v1/images` API rather than the OpenAI-compatible one, so configure them on an `azure` provider, not an `openai` one. Set `url` to the resource's base URL without an API path; `token` is the resource key, sent as `api-key`. The model `id` is the deployment name. Names containing `image` are detected as renderers.
+
+```yaml
+providers:
+  - type: azure
+    url: https://YOUR_RESOURCE.services.ai.azure.com
+    token: ${AZURE_FOUNDRY_KEY}
+    models:
+      mai-image-2.6:
+        id: MAI-Image-2.6
+      mai-image-2.6-flash:
+        id: MAI-Image-2.6-Flash
+```
+
+Generation requests `/mai/v1/images/generations`. Aspect ratio and resolution become `width` and `height`: every edge is at least 768 px, the aspect ratio is clamped to 1:4–4:1, `1K` (the default once an aspect ratio is given) targets 1024² pixels, the limit of MAI-Image-2.5, and `2K` and above target 1536², the limit of MAI-Image-2.6. Without either, the model picks the size. `background: transparent` is only sent to deployments whose name contains `2.7`, since only MAI-Image-2.7 documents transparency; elsewhere it is dropped. Output is always PNG; `quality` and `output_format` are ignored.
+
+Edits go to `/mai/v1/images/edits` with up to five JPEG or PNG images. Masks and markup are emulated with extra reference images and prompt instructions, and these count toward the five. Size options aren't sent with edits. `auto_aspect_ratio` and `web_grounding` (MAI-Image-2.6) aren't exposed.
+
 #### xAI
 
 https://x.ai/api
@@ -720,6 +752,45 @@ Decision models are listed in `/v1/models` and used through `/v1/systemone` or
 > **Provider interfaces.** Each model serves one of seven roles, inferred from its `type` or set explicitly per model: **completer** (chat/reason), **decider** (typed decisions), **embedder** (vectors), **renderer** (text→image), **synthesizer** (text→speech), **transcriber** (speech→text), **reranker** (relevance). See [`docs/architecture.png`](docs/architecture.png) for the interface × backend matrix.
 
 
+### Model visibility
+
+Set `visibility` on a provider model, router, or agent in `config.yaml`.
+
+| Visibility | Listed in `GET /v1/models` | Direct API access |
+|------------|---------------------------|-------------------|
+| `public` (default) | Yes | Yes |
+| `hidden` | Omitted | Yes |
+| `internal` | Omitted | Blocked |
+
+Access policies still apply. Configured agents, routers, and other workflows
+can name internal models explicitly. When a request or workflow allows an
+omitted model, Wingman uses the first eligible `public` or `hidden` model
+unless you configure a default. Entries that share a Wingman model ID must
+use the same visibility.
+
+Use the mapping form for a provider with model-level settings. The shorthand
+list uses the default visibility for each model. Set `default: true` on one
+text-generation model with `public` or `hidden` visibility. Wingman uses it
+where an API endpoint or workflow allows the completion model to be omitted.
+Agents always require an explicit `model`.
+
+```yaml
+providers:
+  - type: openai
+    token: ${OPENAI_API_KEY}
+    models:
+      gpt-5.4:
+        default: true
+      agent-backend:
+        id: gpt-5.4-mini
+        visibility: internal
+
+agents:
+  assistant:
+    type: assistant
+    model: agent-backend
+```
+
 ### Routers
 
 A router exposes several models under one model ID. With `type: auto`, Wingman asks a configured decision model which healthy route best matches the request. Clients select the router by its ID, for example `"model": "auto"`.
@@ -736,11 +807,15 @@ routers:
         when: Difficult debugging, architectural design, or work that needs sustained reasoning.
 ```
 
-Each `model` names a configured completer or another router, declared in any order. Omitting `decider` uses the first configured decision model. The picker sees an excerpt of the latest user request (the beginning and the end of a long one), up to four preceding user or assistant messages, and markers for images, audio, video, PDFs, or other attachments. It also sees whether tools are available or required, counts of intervening tool results and failures, and any request for structured output or reasoning effort. The selected model receives the conversation through Wingman's usual completion path.
+Each `model` names a configured completer or another router, declared in any order. Omitting `decider` uses the first configured decision model. The picker sees an excerpt of the latest user request and up to four preceding user or assistant messages. Long excerpts keep the beginning, the end, and markers for each attachment type, including images, audio, video, and PDFs. The selected model receives the conversation through Wingman's usual completion path.
 
-Tool results reuse the turn's ranking. Changes to the request excerpt, recent conversation, tool availability or requirement, structured output, or reasoning effort get a separate decision. If a circuit opens, Wingman uses the highest-ranked healthy route. It asks again when a previously unranked route becomes available. A single healthy route skips the decision call.
+The picker also sees whether tools are available or required, any request for structured output or specific output modalities, and the reasoning mode and effort. The latest `configuration_update` sets the effort for the decision. Changes to these settings or the conversation excerpts get a separate decision.
 
-Wingman uses configuration order if there is no user input to evaluate, the decision takes over five seconds, or the decider returns an error, refusal, incomplete distribution, tied winner, or confidence below 0.4. After `failure_threshold` failed decisions in a row, Wingman stops asking the decider for `recovery_timeout` and logs each failed decision. Caller cancellation and local budget rejections propagate to the client.
+Tool results reuse the turn's ranking. If a decision is needed mid-turn, the picker sees counts of intervening tool results and failures. If a circuit opens, Wingman uses the highest-ranked healthy route. It asks again when a previously unranked route becomes available. A single healthy route skips the decision call.
+
+Provider prompt caching is separate from this ranking. A stable `prompt_cache_key` does not pin a conversation to a model. A new user turn can switch models and pay to process a long prefix again. Returning to an earlier model may reuse the prefix it still has cached. For long chats, compare total cost per conversation against a fixed model, including cache reads, writes, uncached input, output, and decision calls.
+
+Wingman uses configuration order when there is no user input, the decider refuses, the top score is tied, or confidence is below 0.4. It also uses configuration order for errors, malformed answers, and decisions that take over five seconds. These failures are logged and left out of the cache. A valid choice must have the highest probability and include a probability for every candidate, with a total within 0.00001 of one. After `failure_threshold` consecutive failures, Wingman stops asking the decider for `recovery_timeout`. Caller cancellation and local budget rejections propagate to the client.
 
 An auto router retries in descending order of the decision model's probabilities. Equally scored backups keep their configuration order. A retry can succeed when the first model is unavailable or rejects the request, for example because its context window is too small. If every route rejects it, the client receives the first rejection. Load balancers return a rejection directly.
 
@@ -773,6 +848,19 @@ The opt-in live replay test uses the OpenAI and Anthropic keys from the environm
 WINGMAN_ROUTER_LIVE=1 go test -v -count=1 -run '^TestAutoRouterLiveCrossProviderReplay$' ./server/openai/responses
 ```
 
+#### Cross-provider compatibility
+
+`task test:matrix` runs the offline [protocol tests](test/protocol). The same client keeps its model name when the upstream changes. Tests run through Wingman's HTTP server, router and SDK adapters with synthetic responses at the provider boundary.
+
+| Client APIs | Upstream adapters | Response modes |
+| --- | --- | --- |
+| OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini GenerateContent | OpenAI Chat Completions, OpenAI Responses, Anthropic, Gemini Interactions, Bedrock Converse, xAI | JSON and streaming |
+
+The suite checks images, structured output, usage, termination and all 30 ordered adapter switches between a tool call and its result. It also replays a conversation from Claude through Gemini to OpenAI, checks which providers receive opaque state, and exercises rate limits, unavailability, first-token timeouts and interrupted streams.
+
+`task test:matrix:live` makes **paid requests**. It compares each client stream with the native response from the same generation. It sends one synthetic text request per client and configured provider, up to 20 requests with a 512-token output limit each. It uses Responses for OpenAI. Missing credentials skip that provider. Invalid credentials or no configured providers fail the run.
+
+Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY` in the environment or the project's `.env`. Bedrock needs `AWS_REGION` and either `AWS_BEARER_TOKEN_BEDROCK` or AWS access key environment variables. Override a model with `WINGMAN_LIVE_<PROVIDER>_MODEL`, for example `WINGMAN_LIVE_BEDROCK_MODEL` for a regional inference profile.
 
 ### Web Access (Search · Scrape · Research)
 
@@ -810,7 +898,7 @@ scrapers:
 
 #### Researchers
 
-Run an end-to-end research workflow. Types: `exa`, `openai`, `anthropic`, `perplexity`, `custom`, or the built-in `agent` that orchestrates your own model with a searcher + scraper.
+Run an end-to-end research workflow with `exa`, `openai`, `anthropic`, or `custom`. The built-in `agent` can also coordinate your own model, searcher and scraper.
 
 ```yaml
 researchers:
@@ -1034,13 +1122,22 @@ extractors:
 
 #### Docling Extractor
 
-[Docling Serve](https://github.com/docling-project/docling-serve). When API-key authentication is enabled, `token` supplies `X-Api-Key` for conversion, polling, and results.
+Wingman uses the Docling Serve v1 async file API and requests Markdown in the response body. The format list follows Docling Serve 1.42.0, which ships Docling 2.158.0. It includes Office and OpenDocument files, EPUB, email, calendars, audio, and video. Conversion depends on the backends enabled on your server. JSON input must be a Docling document. [Docling Serve 1.42.0 release](https://github.com/docling-project/docling-serve/releases/tag/v1.42.0)
+
+Set `url` to the service base URL. If authentication is enabled, `token` supplies the `X-Api-Key` header on uploads, status checks, and result downloads.
 
 ```yaml
 extractors:
   docling:
     type: docling
-    url: http://localhost:5000
+    url: http://localhost:5001
+    token: ${DOCLING_SERVE_API_KEY} # optional
+```
+
+To check a running release, run the live conversion test. It uses `DOCLING_SERVE_API_KEY` when set.
+
+```sh
+DOCLING_TEST_URL=http://localhost:5001 go test -count=1 -run TestDoclingServeLive ./pkg/extractor/docling
 ```
 
 
@@ -1058,13 +1155,24 @@ extractors:
 
 #### Mistral Extractor
 
-Supports PDF, DOCX, PPTX, PNG, JPEG, and AVIF using the fixed Mistral API endpoint. `model` selects the OCR model and defaults to `mistral-ocr-latest`.
+Supports PDF, DOCX, PPTX, PNG, JPEG, and AVIF. `model` selects the OCR model and defaults to `mistral-ocr-latest`. `url` defaults to `https://api.mistral.ai/v1/`; requests go to `{url}/ocr`.
 
 ```yaml
 extractors:
   mistral:
     type: mistral
     token: ${MISTRAL_API_KEY}
+```
+
+Azure AI Foundry serves the same OCR API under `/providers/mistral/azure/ocr`. For `azure.com` hosts the key is sent as `api-key` instead of a bearer token. Set `model` to the deployment's model name, since `mistral-ocr-latest` isn't offered there.
+
+```yaml
+extractors:
+  mistral:
+    type: mistral
+    url: https://YOUR_RESOURCE.services.ai.azure.com/providers/mistral/azure
+    token: ${AZURE_FOUNDRY_KEY}
+    model: mistral-ocr-4-0
 ```
 
 
@@ -1135,7 +1243,9 @@ segmenters:
 
 ### AI Agents
 
-Agents wrap a completer with a system prompt, tools and a control loop, and are then exposed as a regular model id (use the agent's key as the `model` in any request). Two loop types are available:
+Agents wrap a completer with a system prompt, tools, and a control loop. Each
+agent requires a `model` ID for a configured completer, router, or agent. API
+clients can call the agent by its own ID. Wingman supports two loop types.
 
 - **`assistant`** — a tool-calling loop that runs tools until the model produces a final answer.
 - **`react`** — an explicit reason → act → observe loop.
@@ -1264,11 +1374,10 @@ Clients can include `_meta.progressToken` in `tools/call` to receive `notificati
 | `agent` | Planning, search queries and source URLs, retrieval counts, evidence review. |
 | `openai` | Queue/planning, native web search stages, queries and page URLs when supplied by the API, report drafting. The completed response supplies the report and citations. |
 | `anthropic` | Search queries, fetched URLs, search results and tool errors, code analysis, report drafting. Paused server-tool turns continue automatically; cited fetch documents retain their source URLs. |
-| `perplexity` | Source discovery counts, analysis, report drafting. Reasoning text is omitted and numbered citations retain their source URLs. |
 | `exa` | Search/synthesis, streamed report drafting and character milestones, source counts. Non-streaming responses remain supported. |
 | `custom` | Waiting for the remote report. The existing unary gRPC protocol supplies no intermediate events. |
 
-The streaming providers stop when the consumer ends iteration and report incomplete or truncated streams as errors. OpenAI and Perplexity honor the configured `model`.
+The streaming providers stop when the consumer ends iteration and report incomplete or truncated streams as errors. OpenAI honors the configured `model`.
 
 ```json
 {
@@ -1329,7 +1438,7 @@ Live comparison on 2026-10-13, using two runs of each task over HTTP MCP (all ti
 | Hosted Exa deep-reasoning | 7.8–9.9 s | 11.8–14.1 s | 2/4; unrelated source URLs |
 | Hosted Anthropic, claude-sonnet-4-6 | 10.5–10.9 s | 25.3–27.2 s | 2/4; both broader reports too long |
 
-Manual review found additional issues outside the literal grader: Exa overstated disconnect handling from SHOULD NOT to MUST NOT, Anthropic described SSE and resumability recommendations as stronger requirements, and one OpenAI paragraph attached a cancellation citation to a transport-specific disconnect claim. Both production-agent broader reports kept the normative distinctions and cited the relevant sources. Perplexity was not tested live because no API key was available. These are small-sample observations, not universal provider rankings. The routing evaluation used the actual `config.yaml` instructions: 24/24 initial mode choices passed; after correcting invented dates and batch-query syntax observed in earlier runs, all 24 argument checks passed too.
+Manual review found additional issues outside the literal grader: Exa overstated disconnect handling from SHOULD NOT to MUST NOT, Anthropic described SSE and resumability recommendations as stronger requirements, and one OpenAI paragraph attached a cancellation citation to a transport-specific disconnect claim. Both production-agent broader reports kept the normative distinctions and cited the relevant sources. These are small-sample observations, not universal provider rankings. The routing evaluation used the actual `config.yaml` instructions: 24/24 initial mode choices passed; after correcting invented dates and batch-query syntax observed in earlier runs, all 24 argument checks passed too.
 
 Exa extraction is independent of tool context limits. `web_fetch` receives all returned Exa text before applying local pagination or passage selection. The agent uses 6,000-character reads and can select evidence anywhere in the extracted document or continue with `start_index`. Exa can still omit page sections upstream: on Blick, full/HTML/section options mostly added image markup without recovering missing headlines. A longer MCP transports page returned 12,326 characters with both default and full extraction. The production scraper remains Exa with no fallback. Compare extraction modes with `EXA_EXTRACTION_LIVE=1 EXA_EXTRACTION_URL=https://example.com go test ./pkg/scraper/exa -run TestLiveExtractionModes -v`; set `EXA_EXTRACTION_OUTPUT` to save the source text and timings.
 

@@ -9,7 +9,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 
-	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v4"
 )
 
 func TestCompleterInterleavedToolCalls(t *testing.T) {
@@ -163,6 +163,13 @@ func TestCompleterEmptyToolArgumentsAccumulateToEmptyObject(t *testing.T) {
 	}
 	if calls[0].Arguments != "{}" {
 		t.Errorf("arguments: got %q, want {}", calls[0].Arguments)
+	}
+}
+
+func TestConvertMessagesSendsSystemRole(t *testing.T) {
+	messages := convertedMessages(t, []provider.Message{provider.SystemMessage("rules"), provider.UserMessage("hi")})
+	if len(messages) != 2 || messages[0]["role"] != "system" {
+		t.Fatalf("messages = %v, want a system message first", messages)
 	}
 }
 

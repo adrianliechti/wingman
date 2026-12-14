@@ -10,28 +10,16 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/typesafe"
 )
 
-type registeredDecider struct {
-	provider.Decider
-	id string
-}
-
 func (cfg *Config) RegisterDecider(id string, p provider.Decider) {
 	cfg.RegisterModel(id)
-	if cfg.decider == nil {
-		cfg.decider = make(map[string]registeredDecider)
-	}
-	entry := registeredDecider{Decider: p, id: id}
-	if _, ok := cfg.decider[""]; !ok {
-		cfg.decider[""] = entry
-	}
-	cfg.decider[id] = entry
+	cfg.decider.register(id, p, !cfg.isInternalModel(id))
 }
 
 // Decider returns the configured model alias as well as its provider so
 // callers can apply access policies to the actual selection.
 func (cfg *Config) Decider(id string) (string, provider.Decider, error) {
-	if p, ok := cfg.decider[id]; ok {
-		return p.id, p.Decider, nil
+	if model, p, ok := cfg.decider.lookup(id); ok {
+		return model, p, nil
 	}
 	if id == "" {
 		return "", nil, errors.New("no decision model configured")

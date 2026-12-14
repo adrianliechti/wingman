@@ -595,6 +595,14 @@ func (s *openAISession) writeToolCall(event provider.RealtimeEvent) error {
 	if existing := s.response.tools[contentID]; existing != nil && existing.done {
 		return nil
 	}
+	if event.ToolCall.Async {
+		// Speech can resume in this response. Keep it after the call instead
+		// of appending it to the assistant item that preceded the call.
+		if err := s.finishAssistant(); err != nil {
+			return err
+		}
+		s.response.assistant = nil
+	}
 	itemID := event.ItemID
 	if itemID == "" {
 		itemID = newID("item")
@@ -604,6 +612,10 @@ func (s *openAISession) writeToolCall(event provider.RealtimeEvent) error {
 		"id": itemID, "object": "realtime.item", "type": "function_call",
 		"status": "in_progress", "call_id": event.ToolCall.ID,
 		"name": event.ToolCall.Name, "arguments": "",
+	}
+	// Only clients requesting the Wingman extension receive this extra field.
+	if event.ToolCall.Async && provider.ToolAsync(s.config.Tools, event.ToolCall.Name, false) {
+		item["async"] = true
 	}
 	tool := &toolState{
 		contentID: contentID, itemID: itemID, callID: event.ToolCall.ID,

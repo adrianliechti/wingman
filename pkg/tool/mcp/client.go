@@ -179,7 +179,7 @@ func (c *Client) Result(name string, value any) provider.ToolResult {
 		rendered, err := tool.RenderResult(nil, name, value)
 		if err != nil {
 			rendered = tool.TextResult("Error: " + err.Error())
-			rendered.IsError = true
+			rendered.Status = provider.ToolResultFailed
 		}
 		return rendered
 	}
@@ -225,7 +225,7 @@ func (c *Client) Result(name string, value any) provider.ToolResult {
 		data, err := json.Marshal(result.StructuredContent, json.Deterministic(true))
 		if err != nil {
 			failure := tool.TextResult("Error: invalid structured tool result: " + err.Error())
-			failure.IsError = true
+			failure.Status = provider.ToolResultFailed
 			return failure
 		}
 		if !containsStructuredContent(parts, data) {
@@ -237,7 +237,11 @@ func (c *Client) Result(name string, value any) provider.ToolResult {
 		parts = append(parts, provider.Part{Text: "(no content)"})
 	}
 
-	return provider.ToolResult{Parts: parts, IsError: result.IsError}
+	rendered := provider.ToolResult{Parts: parts}
+	if result.IsError {
+		rendered.Status = provider.ToolResultFailed
+	}
+	return rendered
 }
 
 func containsStructuredContent(parts []provider.Part, data []byte) bool {

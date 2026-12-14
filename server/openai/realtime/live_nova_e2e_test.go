@@ -2,18 +2,13 @@ package realtime_test
 
 import (
 	"encoding/base64"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/adrianliechti/wingman/config"
 	"github.com/adrianliechti/wingman/pkg/provider/bedrock"
-	"github.com/adrianliechti/wingman/server/openai/realtime"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
 )
 
@@ -151,14 +146,7 @@ func startNovaAdapter(t *testing.T) (liveTarget, func()) {
 		t.Fatalf("create Nova realtime provider: %v", err)
 	}
 
-	const alias = "nova-live-e2e"
-	cfg := &config.Config{}
-	cfg.RegisterRealtime(alias, upstream)
-	router := chi.NewRouter()
-	realtime.New(cfg).Attach(router)
-	server := httptest.NewServer(router)
-	target := "ws" + strings.TrimPrefix(server.URL, "http") + "/realtime?model=" + url.QueryEscape(alias)
-	return liveTarget{name: "nova-adapter", url: target}, server.Close
+	return startRealtimeAdapter(t, modelID, upstream)
 }
 
 // Nova Sonic expects audioInput events to remain continuous for the lifetime
@@ -196,10 +184,11 @@ func readNovaUntil(
 		}
 	}()
 
-	events := readLiveUntil(t, name, conn, timeout, done)
-	close(stop)
-	<-stopped
-	return events
+	defer func() {
+		close(stop)
+		<-stopped
+	}()
+	return readLiveUntil(t, name, conn, timeout, done)
 }
 
 func assertNovaAudioResponse(t *testing.T, label string, events []map[string]any) {

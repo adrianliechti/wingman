@@ -170,9 +170,9 @@ func TestConvertRequest_ToolResultError(t *testing.T) {
 			Role: provider.MessageRoleUser,
 			Content: []provider.Content{
 				provider.ToolResultContent(provider.ToolResult{
-					ID:      "toolu_1",
-					IsError: true,
-					Parts:   []provider.Part{{Text: "permission denied"}},
+					ID:     "toolu_1",
+					Status: provider.ToolResultFailed,
+					Parts:  []provider.Part{{Text: "permission denied"}},
 				}),
 			},
 		},

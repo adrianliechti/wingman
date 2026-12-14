@@ -333,6 +333,8 @@ func FunctionTool(t provider.Tool) provider.Tool {
 			Name:        NameApplyPatch,
 			Description: applyPatchDescription,
 			Parameters:  applyPatchSchema(),
+			Async:       t.Async,
+			Deferred:    t.Deferred,
 		}
 	}
 

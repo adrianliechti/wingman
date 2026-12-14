@@ -14,20 +14,26 @@ func TestResolveConfigurationUpdates(t *testing.T) {
 		{Content: []Content{ConfigurationUpdateContent(ConfigurationUpdate{ReasoningEffort: EffortMedium})}},
 		AssistantMessage("Ready"),
 		{Role: MessageRoleSystem, Content: []Content{
+			TextContent("Answer in English"),
 			ConfigurationUpdateContent(ConfigurationUpdate{ReasoningEffort: EffortLow}),
 			TextContent("Keep it brief"),
 		}},
 		UserMessage("Continue"),
 	}
 	resolved, updated := ResolveConfigurationUpdates(messages, options)
-	want := []Message{UserMessage("Plan"), AssistantMessage("Ready"), SystemMessage("Keep it brief"), UserMessage("Continue")}
+	want := []Message{
+		UserMessage("Plan"),
+		AssistantMessage("Ready"),
+		{Role: MessageRoleSystem, Content: []Content{TextContent("Answer in English"), TextContent("Keep it brief")}},
+		UserMessage("Continue"),
+	}
 	if !reflect.DeepEqual(resolved, want) {
 		t.Fatalf("history changed: %#v", resolved)
 	}
 	if updated.ReasoningOptions.Effort != EffortLow || !updated.ReasoningOptions.IncludeSignature || !updated.ReasoningOptions.IncludeSummary {
 		t.Fatalf("lost configuration: %+v", updated.ReasoningOptions)
 	}
-	if options.ReasoningOptions.Effort != EffortHigh || messages[1].Content[0].ConfigurationUpdate == nil || len(messages[3].Content) != 2 {
+	if options.ReasoningOptions.Effort != EffortHigh || messages[1].Content[0].ConfigurationUpdate == nil || messages[3].Content[1].ConfigurationUpdate == nil {
 		t.Fatal("modified inputs needed for another provider's positional replay")
 	}
 	resolved, updated = ResolveConfigurationUpdates(messages[1:2], nil)

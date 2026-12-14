@@ -484,3 +484,14 @@ func eventTypes(events []provider.RealtimeEvent) []provider.RealtimeEventType {
 	}
 	return result
 }
+
+func TestNovaAsyncTools(t *testing.T) {
+	r := &Realtime{Config: &Config{model: "amazon.nova-2-sonic-v1:0"}}
+	mode := r.RealtimeCapabilities().AsyncTools
+	if err := mode.Validate([]provider.Tool{{Name: "lookup", Async: new(true)}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := mode.Validate([]provider.Tool{{Name: "lookup", Async: new(false)}}, nil); err == nil {
+		t.Fatal("Nova 2 Sonic cannot force a tool to block")
+	}
+}

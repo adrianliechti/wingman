@@ -641,6 +641,42 @@ func TestSilentReasoningMeetsDeadline(t *testing.T) {
 	}
 }
 
+func TestBufferedResponseMeetsDeadline(t *testing.T) {
+	buffered := completerFunc(func(ctx context.Context, _ []provider.Message, _ *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+		return func(yield func(*provider.Completion, error) bool) {
+			provider.NotifyPending(ctx)
+			select {
+			case <-time.After(80 * time.Millisecond):
+				yield(assistantChunk(provider.TextContent("valid")), nil)
+			case <-ctx.Done():
+				yield(nil, ctx.Err())
+			}
+		}
+	})
+	backup := &mockCompleter{response: "backup"}
+	c, _ := NewCompleter([]provider.Completer{buffered, backup}, firstCandidate, WithFirstTokenTimeout(20*time.Millisecond))
+	result, err := collect(t, c, t.Context())
+	if err != nil || result.Message.Text() != "valid" || backup.calls.Load() != 0 {
+		t.Fatalf("buffering triggered failover: %v %v", result, err)
+	}
+}
+
+func TestFailedStatusAfterOutput(t *testing.T) {
+	first := completerFunc(func(context.Context, []provider.Message, *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+		return func(yield func(*provider.Completion, error) bool) {
+			if yield(assistantChunk(provider.TextContent("partial")), nil) {
+				yield(&provider.Completion{Status: provider.CompletionStatusFailed}, nil)
+			}
+		}
+	})
+	backup := &mockCompleter{response: "backup"}
+	c, _ := NewCompleter([]provider.Completer{first, backup}, firstCandidate)
+	result, err := collect(t, c, t.Context())
+	if provider.KindFromError(err) != provider.ErrorKindInternal || result.Message.Text() != "partial" || backup.calls.Load() != 0 || c.stats[0].Metrics().ErrorRate <= 0 {
+		t.Fatalf("wrong failure after commit: %v %v", result, err)
+	}
+}
+
 func TestEmptyAnswerIsDelivered(t *testing.T) {
 	empty := completerFunc(func(context.Context, []provider.Message, *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
 		return func(yield func(*provider.Completion, error) bool) {

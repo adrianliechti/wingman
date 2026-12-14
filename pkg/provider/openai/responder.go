@@ -9,19 +9,22 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"mime"
 	"slices"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/adapter"
+	"github.com/adrianliechti/wingman/pkg/provider/tools"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/packages/param"
-	"github.com/openai/openai-go/v3/responses"
-	"github.com/openai/openai-go/v3/shared"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/packages/param"
+	"github.com/openai/openai-go/v4/responses"
+	"github.com/openai/openai-go/v4/shared"
 )
 
 var _ provider.Completer = (*Responder)(nil)
@@ -48,10 +51,33 @@ func NewResponder(url, model string, options ...Option) (*Responder, error) {
 }
 
 func (r *Responder) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	return func(yield func(*provider.Completion, error) bool) {
-		if options == nil {
-			options = new(provider.CompleteOptions)
+	protocol := adapter.Protocol{Tools: responseTools(r.model), Compaction: adapter.EncryptedCompaction}
+	return protocol.Complete(ctx, messages, options, r.complete)
+}
+
+// Responses-compatible endpoints and opaque deployment names default to
+// ordinary functions. A proxy may also expose a known OpenAI model ID.
+func responseTools(model string) tools.Adapter {
+	adapter := tools.Adapter{NativeAllowed: true}
+	model, ok := strings.CutPrefix(strings.ToLower(model), "gpt-")
+	if !ok {
+		return adapter
+	}
+	version, variant, _ := strings.Cut(model, "-")
+	switch version {
+	case "5.4", "5.5", "5.6":
+		adapter.NativeSearch = true
+	case "6", "6.1", "6.2", "6.3":
+		adapter.NativeSearch = true
+		if variant == "astra" || strings.HasPrefix(variant, "astra-") {
+			adapter.Async = provider.AsyncByDeclaration
 		}
+	}
+	return adapter
+}
+
+func (r *Responder) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+	return func(yield func(*provider.Completion, error) bool) {
 		emitted := false
 		forward := yield
 		yield = func(delta *provider.Completion, err error) bool {
@@ -616,7 +642,7 @@ func (r *Responder) Complete(ctx context.Context, messages []provider.Message, o
 			if !emitted && req.ServiceTier != "" && unsupportedTier(err) {
 				fallback := *options
 				fallback.Tier = ""
-				r.Complete(ctx, messages, &fallback)(yield)
+				r.complete(ctx, messages, &fallback)(yield)
 				return
 			}
 			yield(nil, convertError(err))
@@ -775,7 +801,7 @@ func (r *Responder) convertResponsesRequest(messages []provider.Message, options
 	}
 
 	if options.Schema != nil {
-		if options.Schema.Name == "json_object" {
+		if options.Schema.Properties == nil {
 			req.Text.Format = responses.ResponseFormatTextConfigUnionParam{
 				OfJSONObject: &responses.ResponseFormatJSONObjectParam{},
 			}
@@ -853,6 +879,10 @@ func containsCompactionTrigger(messages []provider.Message) bool {
 	return false
 }
 
+func (r *Responder) supportsAdditionalTools() bool {
+	return r.isOpenAI() && (isGPT62(r.model) || isGPT63Astra(r.model))
+}
+
 func (r *Responder) convertResponsesInput(messages []provider.Message, freeformPatch bool) (responses.ResponseNewParamsInputUnion, error) {
 	var separated []provider.Message
 	for _, message := range sanitizeToolIDs(messages) {
@@ -878,7 +908,7 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 					}
 				}
 			}
-			if addition := content.AdditionalTools; addition != nil && r.isOpenAI() && isGPT62(r.model) {
+			if addition := content.AdditionalTools; addition != nil && r.supportsAdditionalTools() {
 				tools, err := r.convertResponsesTools(addition.Tools)
 				if err != nil {
 					return responses.ResponseNewParamsInputUnion{}, err
@@ -968,18 +998,23 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 				}
 
 				if c.File != nil {
-					url := "data:" + c.File.ContentType + ";base64," + base64.StdEncoding.EncodeToString(c.File.Content)
-
 					switch {
 					case isImage(c.File.ContentType):
 						part := &responses.ResponseInputImageParam{
-							ImageURL: openai.String(url),
+							ImageURL: openai.String(dataURL(c.File.ContentType, c.File.Content)),
 							Detail:   responses.ResponseInputImageDetail(c.File.ImageDetail),
 						}
 						if c.CacheControl != nil && supportsCacheBreakpoints(r.model) {
 							part.PromptCacheBreakpoint = inputImageBreakpoint(c.CacheControl)
 						}
 						message.Content = append(message.Content, responses.ResponseInputContentUnionParam{OfInputImage: part})
+
+					case isGPT63Astra(r.model) && strings.HasPrefix(c.File.ContentType, "audio/"):
+						part, err := responseAudioParam(c.File, c.CacheControl)
+						if err != nil {
+							return responses.ResponseNewParamsInputUnion{}, err
+						}
+						message.Content = append(message.Content, responses.ResponseInputContentUnionParam{OfInputAudio: part})
 
 					default:
 						// Forward as a generic input_file — OpenAI Responses' wire
@@ -993,7 +1028,7 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 						message.Content = append(message.Content, responses.ResponseInputContentUnionParam{
 							OfInputFile: &responses.ResponseInputFileParam{
 								Filename: openai.String(name),
-								FileData: openai.String(url),
+								FileData: openai.String(dataURL(c.File.ContentType, c.File.Content)),
 							},
 						})
 					}
@@ -1028,7 +1063,7 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 							CallID: c.ToolResult.ID,
 							Status: "completed",
 						}
-						if c.ToolResult.IsError {
+						if c.ToolResult.Status == provider.ToolResultFailed {
 							output.Status = "failed"
 						}
 
@@ -1085,7 +1120,8 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 						})
 
 					case provider.ToolKindToolSearch:
-						loaded := toolsearch.Tools(c.ToolResult.Payload)
+						status, payload := toolsearch.Output(*c.ToolResult)
+						loaded := toolsearch.Tools(payload)
 						maps.Copy(loadedTools, provider.ToolAliases(loaded))
 						for _, tool := range loaded {
 							if len(tool.Tools) == 0 {
@@ -1095,7 +1131,8 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 							}
 						}
 						tso := &responses.ResponseToolSearchOutputItemParam{
-							Status: responses.ResponseToolSearchOutputItemParamStatusCompleted,
+							Status: responses.ResponseToolSearchOutputItemParamStatus(status),
+							Tools:  []responses.ResponseToolSearchOutputItemParamToolUnion{},
 						}
 						if c.ToolResult.Execution == "client" && c.ToolResult.ID != "" {
 							tso.CallID = openai.String(c.ToolResult.ID)
@@ -1105,13 +1142,12 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 						if c.ToolResult.Execution != "" {
 							tso.Execution = responses.ResponseToolSearchOutputItemParamExecution(c.ToolResult.Execution)
 						}
-						if len(c.ToolResult.Payload) > 0 {
-							var raw []jsontext.Value
-							if err := json.Unmarshal(c.ToolResult.Payload, &raw); err == nil {
-								for _, tool := range raw {
-									tso.Tools = append(tso.Tools, param.Override[responses.ResponseToolSearchOutputItemParamToolUnion](tool))
-								}
-							}
+						var raw []jsontext.Value
+						if err := json.Unmarshal(payload, &raw); err != nil {
+							return responses.ResponseNewParamsInputUnion{}, err
+						}
+						for _, tool := range raw {
+							tso.Tools = append(tso.Tools, param.Override[responses.ResponseToolSearchOutputItemParamToolUnion](tool))
 						}
 						result = append(result, responses.ResponseInputItemUnionParam{
 							OfToolSearchOutput: tso,
@@ -1358,6 +1394,32 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 	}, nil
 }
 
+func dataURL(mediaType string, content []byte) string {
+	return "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(content)
+}
+
+func responseAudioParam(file *provider.File, cache *provider.CacheControl) (*responses.ResponseReturnedInputAudioParam, error) {
+	mediaType, params, err := mime.ParseMediaType(file.ContentType)
+	if err != nil {
+		return nil, err
+	}
+	part := &responses.ResponseReturnedInputAudioParam{
+		AudioURL: openai.String(dataURL(mediaType, file.Content)),
+	}
+	if mediaType == "audio/pcm" {
+		rate, err := provider.PCMRate(params)
+		if err != nil {
+			return nil, err
+		}
+		part.Format = responses.ResponseReturnedInputAudioFormatParam{Type: mediaType, SampleRate: openai.Int(int64(rate))}
+	}
+	if cache != nil {
+		part.PromptCacheBreakpoint = responses.NewResponseReturnedInputAudioPromptCacheBreakpointParam()
+		part.PromptCacheBreakpoint.Ttl = cacheTTL(cache.Retention)
+	}
+	return part, nil
+}
+
 func responseFunctionCallParam(call provider.ToolCall, name, arguments string) *responses.ResponseFunctionToolCallParam {
 	item := &responses.ResponseFunctionToolCallParam{
 		CallID:    call.ID,
@@ -1425,7 +1487,7 @@ func toolResultOutputUnion(r *provider.ToolResult) responses.ResponseInputItemFu
 		}
 
 		if p.File != nil {
-			url := "data:" + p.File.ContentType + ";base64," + base64.StdEncoding.EncodeToString(p.File.Content)
+			url := dataURL(p.File.ContentType, p.File.Content)
 
 			switch {
 			case isImage(p.File.ContentType):
@@ -1482,7 +1544,7 @@ func customToolResultOutputUnion(r *provider.ToolResult) responses.ResponseCusto
 		}
 
 		if p.File != nil {
-			url := "data:" + p.File.ContentType + ";base64," + base64.StdEncoding.EncodeToString(p.File.Content)
+			url := dataURL(p.File.ContentType, p.File.Content)
 
 			switch {
 			case isImage(p.File.ContentType):
@@ -1518,7 +1580,7 @@ func (r *Responder) convertResponsesTools(tools []provider.Tool) ([]responses.To
 	var result []responses.ToolUnionParam
 
 	for _, t := range tools {
-		if t.InputScoped && r.isOpenAI() && isGPT62(r.model) {
+		if t.InputScoped && r.supportsAdditionalTools() {
 			continue
 		}
 
@@ -1620,34 +1682,15 @@ func (r *Responder) convertResponsesTools(tools []provider.Tool) ([]responses.To
 					})
 					continue
 				}
-				parameters := inner.Parameters
-
-				if inner.Strict != nil && *inner.Strict {
-					parameters = ensureStrictSchema(parameters)
-				}
-
-				parameters, err := schemaFields(parameters)
+				fn, err := functionToolParam(inner)
 				if err != nil {
 					return nil, err
 				}
-				fn := responses.NamespaceToolToolFunctionParam{
-					Name:       inner.Name,
-					Parameters: parameters,
-				}
-				if inner.Description != "" {
-					fn.Description = openai.String(inner.Description)
-				}
-				if inner.Strict != nil {
-					fn.Strict = openai.Bool(*inner.Strict)
-				}
-				if inner.Deferred != nil && *inner.Deferred {
-					fn.DeferLoading = openai.Bool(true)
-				}
-				if inner.Async != nil {
-					fn.Async = openai.Bool(*inner.Async)
-				}
 				ns.Tools = append(ns.Tools, responses.NamespaceToolToolUnionParam{
-					OfFunction: &fn,
+					OfFunction: &responses.NamespaceToolToolFunctionParam{
+						Name: fn.Name, Description: fn.Description, Parameters: fn.Parameters,
+						Strict: fn.Strict, DeferLoading: fn.DeferLoading, Async: fn.Async,
+					},
 				})
 			}
 			if len(ns.Tools) > 0 {
@@ -1669,43 +1712,39 @@ func (r *Responder) convertResponsesTools(tools []provider.Tool) ([]responses.To
 			continue
 		}
 
-		parameters := t.Parameters
-
-		if t.Strict != nil && *t.Strict {
-			parameters = ensureStrictSchema(parameters)
-		}
-
-		parameters, err := schemaFields(parameters)
+		function, err := functionToolParam(t)
 		if err != nil {
 			return nil, err
 		}
-		function := &responses.FunctionToolParam{
-			Name: t.Name,
-
-			Parameters: parameters,
-		}
-
-		if t.Description != "" {
-			function.Description = openai.String(t.Description)
-		}
-
-		if t.Strict != nil {
-			function.Strict = openai.Bool(*t.Strict)
-		}
-
-		if t.Deferred != nil && *t.Deferred {
-			function.DeferLoading = openai.Bool(true)
-		}
-		if t.Async != nil {
-			function.Async = openai.Bool(*t.Async)
-		}
-
-		result = append(result, responses.ToolUnionParam{
-			OfFunction: function,
-		})
+		result = append(result, responses.ToolUnionParam{OfFunction: function})
 	}
 
 	return result, nil
+}
+
+func functionToolParam(t provider.Tool) (*responses.FunctionToolParam, error) {
+	parameters := t.Parameters
+	if t.Strict != nil && *t.Strict {
+		parameters = ensureStrictSchema(parameters)
+	}
+	parameters, err := schemaFields(parameters)
+	if err != nil {
+		return nil, err
+	}
+	fn := &responses.FunctionToolParam{Name: t.Name, Parameters: parameters}
+	if t.Description != "" {
+		fn.Description = openai.String(t.Description)
+	}
+	if t.Strict != nil {
+		fn.Strict = openai.Bool(*t.Strict)
+	}
+	if t.Deferred != nil && *t.Deferred {
+		fn.DeferLoading = openai.Bool(true)
+	}
+	if t.Async != nil {
+		fn.Async = openai.Bool(*t.Async)
+	}
+	return fn, nil
 }
 
 func customToolParam(t provider.Tool) *responses.CustomToolParam {
@@ -1793,7 +1832,7 @@ func computerCallOutputParam(r *provider.ToolResult) *responses.ResponseInputIte
 
 	for _, p := range r.Parts {
 		if p.File != nil {
-			url := "data:" + p.File.ContentType + ";base64," + base64.StdEncoding.EncodeToString(p.File.Content)
+			url := dataURL(p.File.ContentType, p.File.Content)
 			output.Output.ImageURL = openai.String(url)
 			break
 		}

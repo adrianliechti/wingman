@@ -270,6 +270,14 @@ func (t *ToolChoice) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 				value.Mode, value.AllowedTools = wire.Mode, wire.AllowedTools
 			}
 		}
+		if (wire.Type == "allowed_tools" || wire.Type == "function" || wire.AllowedTools != nil) && len(value.AllowedTools) == 0 {
+			return errors.New("tool_choice requires at least one named function")
+		}
+		for _, tool := range value.AllowedTools {
+			if tool.Type != "function" || tool.Name == "" {
+				return errors.New("only named functions are supported in allowed_tools")
+			}
+		}
 	}
 	*t = value
 	return nil
@@ -287,6 +295,7 @@ type InputItemType string
 
 const (
 	InputItemTypeMessage              InputItemType = "message"
+	InputItemTypeAgentMessage         InputItemType = "agent_message"
 	InputItemTypeAdditionalTools      InputItemType = "additional_tools"
 	InputItemTypeReasoning            InputItemType = "reasoning"
 	InputItemTypeCompaction           InputItemType = "compaction"
@@ -630,6 +639,30 @@ func (item *InputItem) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	case InputItemTypeMessage, "":
 		value.Type = InputItemTypeMessage
 		target = &value.InputMessage
+	case InputItemTypeAgentMessage:
+		var message struct {
+			Author    string         `json:"author"`
+			Recipient string         `json:"recipient"`
+			Content   []InputContent `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &message, dec.Options(), jsonutil.PreserveNumbers); err != nil {
+			return err
+		}
+		content := message.Content
+		if message.Author != "" || message.Recipient != "" {
+			content = append([]InputContent{{
+				Type: InputContentText,
+				Text: fmt.Sprintf("Agent message from %s to %s:", message.Author, message.Recipient),
+			}}, content...)
+		}
+		*item = InputItem{
+			Type: InputItemTypeMessage,
+			InputMessage: &InputMessage{
+				Role:    MessageRoleUser,
+				Content: content,
+			},
+		}
+		return nil
 	case InputItemTypeAdditionalTools:
 		target = &value.InputAdditionalTools
 	case InputItemTypeReasoning:
@@ -744,6 +777,9 @@ type InputContent struct {
 	ImageURL string                `json:"image_url,omitzero"`
 	Detail   *provider.ImageDetail `json:"detail,omitzero"`
 
+	AudioURL    string            `json:"audio_url,omitzero"`
+	AudioFormat *InputAudioFormat `json:"format,omitzero"`
+
 	Filename string `json:"filename,omitzero"`
 	FileURL  string `json:"file_url,omitzero"`
 	FileData string `json:"file_data,omitzero"`
@@ -751,11 +787,17 @@ type InputContent struct {
 	PromptCacheBreakpoint *PromptCacheBreakpoint `json:"prompt_cache_breakpoint,omitzero"`
 }
 
+type InputAudioFormat struct {
+	Type       string `json:"type"`
+	SampleRate int    `json:"sample_rate,omitzero"`
+}
+
 type InputContentType string
 
 const (
 	InputContentText    InputContentType = "input_text"
 	InputContentImage   InputContentType = "input_image"
+	InputContentAudio   InputContentType = "input_audio"
 	InputContentFile    InputContentType = "input_file"
 	InputContentRefusal InputContentType = "refusal"
 

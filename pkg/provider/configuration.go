@@ -13,12 +13,18 @@ func ResolveConfigurationUpdates(messages []Message, options *CompleteOptions) (
 	for i, message := range messages {
 		var content []Content
 		updated := false
-		for _, part := range message.Content {
+		for j, part := range message.Content {
 			if part.ConfigurationUpdate == nil {
-				content = append(content, part)
+				if updated {
+					content = append(content, part)
+				}
 				continue
 			}
-			updated = true
+			// Only copy content for messages that actually contain updates.
+			if !updated {
+				content = append(make([]Content, 0, len(message.Content)-1), message.Content[:j]...)
+				updated = true
+			}
 			if value := part.ConfigurationUpdate.ReasoningEffort; value != "" {
 				effort = value
 			}

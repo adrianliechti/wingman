@@ -77,6 +77,7 @@ func TestGeminiLiveThinkingSetup(t *testing.T) {
 		level string
 	}{
 		{"gemini-3.8-live", ""},
+		{"gemini-4-live", ""},
 		{"gemini-3.8-live-extended-thinking", "LOW"},
 		{"models/gemini-3.8-live-extended-thinking", "LOW"},
 		{"MODELS/GEMINI-3.8-LIVE-EXTENDED-THINKING", "LOW"},
@@ -100,6 +101,36 @@ func TestGeminiLiveThinkingSetup(t *testing.T) {
 				t.Fatalf("unexpected thinkingConfig for %s: %#v", tc.model, thinking)
 			}
 		})
+	}
+}
+
+func TestGeminiLiveTranslation(t *testing.T) {
+	client, err := NewRealtime("", "gemini-4-live-translate", WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !client.RealtimeCapabilities().TranslationOnly {
+		t.Fatal("translation session must be marked as dedicated")
+	}
+	options := client.Defaults()
+	options.Output.Language = "fr"
+	options.Input.Transcription = &provider.RealtimeTranscription{}
+	setup := client.setup(options)["setup"].(map[string]any)
+	generation := setup["generationConfig"].(map[string]any)
+	if config := generation["translationConfig"].(map[string]any); config["targetLanguageCode"] != "fr" {
+		t.Fatalf("translationConfig = %v", config)
+	}
+	if generation["speechConfig"] != nil || setup["realtimeInputConfig"] != nil {
+		t.Fatalf("unexpected voice or activity override: %v", setup)
+	}
+	var message geminiServerMessage
+	if err := json.Unmarshal([]byte(`{"serverContent":{"turnComplete":true,"inputTranscription":{"text":"hello"},"outputTranscription":{"text":"bonjour"},"modelTurn":{"parts":[{"inlineData":{"data":"AAAAAA==","mimeType":"audio/pcm;rate=24000"}}]}}}`), &message); err != nil {
+		t.Fatal(err)
+	}
+	session := &geminiRealtimeSession{translation: true}
+	events := session.translate(message)
+	if len(events) != 3 || events[0].Type != provider.RealtimeEventAudioDelta || len(events[0].Audio) != 4 || events[1].Role != provider.MessageRoleUser || events[1].Text != "hello" || events[2].Role != provider.MessageRoleAssistant || events[2].Text != "bonjour" {
+		t.Fatalf("translated events = %+v", events)
 	}
 }
 
@@ -133,22 +164,26 @@ func TestGeminiThinkingWaitsForIdle(t *testing.T) {
 	}
 }
 
-func TestGeminiThinkingToolHandoff(t *testing.T) {
+func TestGeminiThinkingAsyncToolHandoff(t *testing.T) {
 	session := newGeminiTranslationTestSession()
+	session.asyncTools = liveAsyncTools("gemini-3.8-live-extended-thinking")
 	first := session.translate(decodeGeminiMessage(t, `{"serverContent":{"outputTranscription":{"text":"Checking."},"turnComplete":true,"interactionStatus":"IN_PROGRESS"}}`))
 	assertGeminiEventTypes(t, first, provider.RealtimeEventResponseStarted, provider.RealtimeEventContentStarted, provider.RealtimeEventTextDelta)
 	responseID := first[0].ResponseID
 	called := session.translate(decodeGeminiMessage(t, `{"toolCall":{"functionCalls":[{"id":"call-1","name":"get_weather"}]}}`))
-	assertGeminiEventTypes(t, called, provider.RealtimeEventContentDone, provider.RealtimeEventContentStarted, provider.RealtimeEventToolCall, provider.RealtimeEventContentDone, provider.RealtimeEventResponseDone)
-	if called[4].ResponseID != responseID || called[4].StopReason != "tool_call" {
-		t.Fatalf("tool handoff = %#v", called[4])
+	assertGeminiEventTypes(t, called, provider.RealtimeEventContentDone, provider.RealtimeEventContentStarted, provider.RealtimeEventToolCall, provider.RealtimeEventContentDone)
+	if called[2].ResponseID != responseID || !called[2].ToolCall.Async {
+		t.Fatalf("tool handoff = %#v", called[2])
 	}
 
-	// The next spoken response must still wait for the background task.
+	// Speech after the call belongs to the same response until IDLE.
 	after := session.translate(decodeGeminiMessage(t, `{"serverContent":{"outputTranscription":{"text":"Still working."},"turnComplete":true}}`))
-	assertGeminiEventTypes(t, after, provider.RealtimeEventResponseStarted, provider.RealtimeEventContentStarted, provider.RealtimeEventTextDelta)
+	assertGeminiEventTypes(t, after, provider.RealtimeEventContentStarted, provider.RealtimeEventTextDelta)
 	done := session.translate(decodeGeminiMessage(t, `{"serverContent":{"interactionStatus":"IDLE"}}`))
 	assertGeminiEventTypes(t, done, provider.RealtimeEventContentDone, provider.RealtimeEventResponseDone)
+	if done[1].ResponseID != responseID {
+		t.Fatal("tool call split the interaction")
+	}
 }
 
 func TestGeminiThinkingInterruptionCompletesResponse(t *testing.T) {
@@ -581,5 +616,79 @@ func TestGeminiLiveToolNumbers(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing tool response")
+	}
+}
+
+func TestGeminiLiveToolBehavior(t *testing.T) {
+	for _, tt := range []struct {
+		model string
+		async *bool
+		want  string
+	}{
+		{"gemini-4-live", nil, ""},
+		{"gemini-4-live", new(true), "NON_BLOCKING"},
+		{"models/gemini-3.8-live", new(false), "BLOCKING"},
+		{"gemini-2.5-flash-native-audio-preview", new(true), "NON_BLOCKING"},
+		{"gemini-3.8-live-extended-thinking-preview", new(true), ""},
+		{"gemini-3.8-live-extended-thinking-preview", new(false), "reject"},
+		{"gemini-3.1-flash-live-preview", new(true), "reject"},
+		{"gemini-3.1-flash-live-preview", new(false), ""},
+		{"gemini-4-live-translate", new(true), "reject"},
+	} {
+		options := provider.RealtimeOptions{Tools: []provider.Tool{{Name: "lookup", Async: tt.async}}}
+		err := validateGeminiRealtimeModelOptions(tt.model, options)
+		if tt.want == "reject" {
+			if err == nil {
+				t.Errorf("%s accepted an unsupported tool behavior", tt.model)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tt.model, err)
+		}
+		setup := geminiSetup(tt.model, options)["setup"].(map[string]any)
+		tools := setup["tools"].([]map[string]any)
+		fn := tools[0]["functionDeclarations"].([]map[string]any)[0]
+		if got, _ := fn["behavior"].(string); got != tt.want {
+			t.Errorf("%s: behavior %q, want %q", tt.model, got, tt.want)
+		}
+	}
+}
+
+func TestGeminiLiveAsyncToolContinuesTurn(t *testing.T) {
+	s, frames, closeCapture := newGeminiWireCapture(t)
+	defer closeCapture()
+	s.options.Tools = []provider.Tool{{Name: "lookup", Async: new(true)}, {Name: "status"}}
+	s.asyncTools = liveAsyncTools("gemini-4-live")
+	events := s.translate(decodeGeminiMessage(t, `{"toolCall":{"functionCalls":[{"id":"a","name":"status"},{"id":"b","name":"lookup"}]}}`))
+	assertGeminiEventTypes(t, events, provider.RealtimeEventResponseStarted,
+		provider.RealtimeEventContentStarted, provider.RealtimeEventToolCall, provider.RealtimeEventContentDone,
+		provider.RealtimeEventContentStarted, provider.RealtimeEventToolCall, provider.RealtimeEventContentDone)
+	if !events[2].ToolCall.Async || !events[5].ToolCall.Async {
+		t.Fatal("non-blocking calls lost async flag")
+	}
+	done := s.translate(decodeGeminiMessage(t, `{"serverContent":{"modelTurn":{"parts":[{"text":"Still here."}]},"turnComplete":true}}`))
+	assertGeminiEventTypes(t, done, provider.RealtimeEventContentStarted, provider.RealtimeEventTextDelta, provider.RealtimeEventContentDone, provider.RealtimeEventResponseDone)
+	if done[3].ResponseID != events[0].ResponseID {
+		t.Fatal("non-blocking calls split one response")
+	}
+	s.translate(decodeGeminiMessage(t, `{"toolCallCancellation":{"ids":["a"]}}`))
+	if err := s.SendToolResult(t.Context(), "a", "stale"); err == nil {
+		t.Fatal("accepted result after cancellation")
+	}
+	if err := s.SendToolResult(t.Context(), "b", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frame := <-frames:
+		result := frame["toolResponse"].(map[string]any)["functionResponses"].([]any)[0].(map[string]any)
+		if result["id"] != "b" || result["name"] != "lookup" || result["scheduling"] != nil || result["willContinue"] != nil {
+			t.Fatalf("bad late result: %v", frame)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no tool result sent")
+	}
+	if err := s.SendToolResult(t.Context(), "b", "duplicate"); err == nil {
+		t.Fatal("accepted duplicate result")
 	}
 }

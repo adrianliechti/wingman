@@ -86,6 +86,34 @@ func TestExtractUnsupportedDoesNotCallAPI(t *testing.T) {
 	}
 }
 
+func TestExtractAzureEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		url, endpoint, header, value string
+	}{
+		{"https://resource.services.ai.azure.com/providers/mistral/azure", "https://resource.services.ai.azure.com/providers/mistral/azure/ocr", "api-key", "key"},
+		{"https://mistral.proxy.test/v1/", "https://mistral.proxy.test/v1/ocr", "Authorization", "Bearer key"},
+	} {
+		t.Run(tt.url, func(t *testing.T) {
+			client, err := New(WithURL(tt.url), WithToken("key"), WithClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() != tt.endpoint || req.Header.Get(tt.header) != tt.value {
+					t.Errorf("request = %s, headers %v", req.URL, req.Header)
+				}
+				if tt.header == "api-key" && req.Header.Get("Authorization") != "" {
+					t.Error("Azure request also carries a bearer token")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"pages":[{"index":0,"markdown":"text"}]}`))}, nil
+			})}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := client.Extract(context.Background(), extractor.File{Name: "report.pdf", Content: []byte("%PDF")}, nil)
+			if err != nil || result.Text != "text" {
+				t.Fatalf("result = %+v, error = %v", result, err)
+			}
+		})
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

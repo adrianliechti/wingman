@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"io"
@@ -18,11 +19,7 @@ import (
 	"github.com/adrianliechti/wingman/config"
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/policy/noop"
-	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/adapter/signatures"
-	"github.com/adrianliechti/wingman/pkg/provider/anthropic"
-	"github.com/adrianliechti/wingman/pkg/provider/google"
-	"github.com/adrianliechti/wingman/pkg/provider/openai"
 
 	"github.com/joho/godotenv"
 )
@@ -66,7 +63,7 @@ func (c *nativeCapture) RoundTrip(req *http.Request) (*http.Response, error) {
 	c.mu.Lock()
 	c.responses = append(c.responses, capturedResponse{
 		status: resp.StatusCode, contentType: resp.Header.Get("Content-Type"), body: raw,
-		requestBody: requestBody, requestID: resp.Header.Get("Request-Id"),
+		requestBody: requestBody, requestID: cmp.Or(resp.Header.Get("Request-Id"), resp.Header.Get("X-Request-Id"), resp.Header.Get("X-Amzn-RequestId")),
 	})
 	c.mu.Unlock()
 	return resp, nil
@@ -128,40 +125,34 @@ type liveBackend struct {
 const (
 	liveOpenAIModel    = "gpt-6.2-sol"
 	liveAnthropicModel = "claude-sonnet-5-5"
-	liveGeminiModel    = "gemini-4-argon"
+	liveGeminiModel    = "gemini-4-carbon"
 )
 
 func referenceBackends(t *testing.T) (*config.Config, []liveBackend) {
 	t.Helper()
-	cfg := &config.Config{Policy: noop.New()}
 	backends := []liveBackend{
 		{name: "openai-responses", protocol: "responses", model: liveOpenAIModel},
 		{name: "openai-chat", protocol: "chat", model: liveOpenAIModel},
 		{name: "anthropic", protocol: "anthropic", model: liveAnthropicModel},
 		{name: "gemini", protocol: "interactions", model: liveGeminiModel},
 	}
+	return configureReferenceBackends(t, backends), backends
+}
+
+func configureReferenceBackends(t *testing.T, backends []liveBackend) *config.Config {
+	t.Helper()
+	cfg := &config.Config{Policy: noop.New()}
 	for i := range backends {
 		b := &backends[i]
 		b.capture = &nativeCapture{}
 		client := &http.Client{Transport: b.capture, Timeout: 120 * time.Second}
-		var backend provider.Completer
-		var err error
-		switch b.name {
-		case "openai-responses":
-			backend, err = openai.NewResponder("https://api.openai.com/v1", b.model, openai.WithClient(client), openai.WithToken(os.Getenv("OPENAI_API_KEY")), openai.WithMaxRetries(0))
-		case "openai-chat":
-			backend, err = openai.NewCompleter("https://api.openai.com/v1", b.model, openai.WithClient(client), openai.WithToken(os.Getenv("OPENAI_API_KEY")), openai.WithMaxRetries(0))
-		case "anthropic":
-			backend, err = anthropic.NewCompleter("https://api.anthropic.com", b.model, anthropic.WithClient(client), anthropic.WithToken(os.Getenv("ANTHROPIC_API_KEY")), anthropic.WithMaxRetries(0))
-		case "gemini":
-			backend, err = google.NewCompleter(b.model, google.WithClient(client), google.WithToken(os.Getenv("GEMINI_API_KEY")))
-		}
+		backend, err := newBackend(b.name, b.model, os.Getenv(target(b.name).key), client)
 		if err != nil {
 			t.Fatal(err)
 		}
 		cfg.RegisterCompleter(b.name, signatures.ScopedTo(b.model, backend))
 	}
-	return cfg, backends
+	return cfg
 }
 
 func TestLiveNativeResponseParity(t *testing.T) {
@@ -205,32 +196,7 @@ func TestLiveNativeResponseParity(t *testing.T) {
 						requireStatus(t, native.status, 200, native.body)
 						want := readReference(t, backend.protocol, strings.Contains(native.contentType, "text/event-stream"), native.body)
 						got := readReference(t, p.name, stream, raw)
-						if !want.done || !got.done {
-							t.Fatal("missing successful terminal state")
-						}
-						if scenario == "text" && strings.TrimSpace(want.text) == "" {
-							t.Fatal("reference returned no text")
-						}
-						if scenario == "tool" && len(want.calls) != 1 {
-							t.Fatalf("reference returned %d tools, want 1", len(want.calls))
-						}
-						equal(t, "text from same generation", got.text, want.text)
-						equal(t, "normalized stop reason", got.finish, want.finish)
-						if !reflect.DeepEqual(got.calls, want.calls) {
-							t.Fatalf("tool payload changed: got %+v, native %+v", got.calls, want.calls)
-						}
-						if want.input <= 0 || want.output <= 0 {
-							t.Fatalf("missing native usage: %+v", want)
-						}
-						equal(t, "input tokens", got.input, want.input)
-						equal(t, "output tokens including reasoning", got.output, want.output)
-						equal(t, "cache read tokens", got.cached, want.cached)
-						if want.reasoningKnown {
-							if want.reasoning > 0 && !got.reasoningKnown {
-								t.Error("reported reasoning-token breakdown was lost")
-							}
-							equal(t, "reasoning tokens", got.reasoning, want.reasoning)
-						}
+						compareGeneration(t, scenario, want, got)
 					})
 				}
 			}
@@ -347,4 +313,34 @@ func sortCalls(calls []referenceCall) {
 		}
 		return strings.Compare(a.Arguments, b.Arguments)
 	})
+}
+
+func compareGeneration(t *testing.T, scenario string, want, got referenceResult) {
+	t.Helper()
+	if !want.done || !got.done {
+		t.Fatal("missing successful terminal state")
+	}
+	if scenario == "text" && strings.TrimSpace(want.text) == "" {
+		t.Fatal("reference returned no text")
+	}
+	if scenario == "tool" && len(want.calls) != 1 {
+		t.Fatalf("reference returned %d tools, want 1", len(want.calls))
+	}
+	equal(t, "text from same generation", got.text, want.text)
+	equal(t, "normalized stop reason", got.finish, want.finish)
+	if !reflect.DeepEqual(got.calls, want.calls) {
+		t.Fatalf("tool payload changed: got %+v, native %+v", got.calls, want.calls)
+	}
+	if want.input <= 0 || want.output <= 0 {
+		t.Fatalf("missing native usage: %+v", want)
+	}
+	equal(t, "input tokens", got.input, want.input)
+	equal(t, "output tokens including reasoning", got.output, want.output)
+	equal(t, "cache read tokens", got.cached, want.cached)
+	if want.reasoningKnown {
+		if want.reasoning > 0 && !got.reasoningKnown {
+			t.Error("reported reasoning-token breakdown was lost")
+		}
+		equal(t, "reasoning tokens", got.reasoning, want.reasoning)
+	}
 }

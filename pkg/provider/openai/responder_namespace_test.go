@@ -20,6 +20,7 @@ func TestResponderTools_NamespaceCustomChild(t *testing.T) {
 					{
 						Kind:        provider.ToolKindCustom,
 						Name:        "exec",
+						Async:       new(true),
 						Description: "Run JavaScript code.",
 						Format: &provider.ToolFormat{
 							Type:       "grammar",
@@ -29,6 +30,7 @@ func TestResponderTools_NamespaceCustomChild(t *testing.T) {
 					},
 					{
 						Name:        "wait",
+						Async:       new(false),
 						Description: "Waits on a yielded exec cell.",
 						Parameters:  map[string]any{"type": "object"},
 					},
@@ -61,7 +63,7 @@ func TestResponderTools_NamespaceCustomChild(t *testing.T) {
 	}
 
 	exec := byName["exec"]
-	if exec == nil || exec["type"] != "custom" {
+	if exec == nil || exec["type"] != "custom" || exec["async"] != true {
 		t.Fatalf("exec child: %+v", exec)
 	}
 	format := exec["format"].(map[string]any)
@@ -70,7 +72,7 @@ func TestResponderTools_NamespaceCustomChild(t *testing.T) {
 	}
 
 	wait := byName["wait"]
-	if wait == nil || wait["type"] != "function" {
+	if wait == nil || wait["type"] != "function" || wait["async"] != false {
 		t.Fatalf("wait child: %+v", wait)
 	}
 }
@@ -122,8 +124,10 @@ func TestResponderAdditionalToolsPosition(t *testing.T) {
 	}{
 		{"https://api.openai.com/v1", "gpt-6.2-astra", true},
 		{"https://api.openai.com/v1", "gpt-6.2-sol", true},
+		{"https://api.openai.com/v1", "gpt-6.3-astra", true},
 		{"https://api.openai.com/v1", "gpt-4o", false},
 		{"https://example.test/v1", "gpt-6.2-sol", false},
+		{"https://example.test/v1", "gpt-6.3-astra", false},
 	} {
 		t.Run(tc.endpoint+"/"+tc.model, func(t *testing.T) {
 			responder, err := NewResponder(tc.endpoint, tc.model)

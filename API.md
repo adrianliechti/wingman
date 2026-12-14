@@ -16,6 +16,12 @@ as a stream, preserving support for larger uploads.
 
 List available models or get a specific model by ID.
 
+`GET /v1/models` lists provider models first, followed by routers and then agents.
+It preserves declaration order within each section, including the order of
+providers and their models. Each ID appears once, at its first declaration.
+Visibility and access policies filter the list. Setting `default: true` leaves
+the order unchanged.
+
 ## Chat Completions
 
 **Endpoint:** `POST /v1/chat/completions`
@@ -70,6 +76,8 @@ Wingman returns `store: false`. When the backend supplies encrypted reasoning, p
 
 Image content parts accept `detail`: `auto`, `low`, `high`, or `original`. Responses preserves this preference for user images and images in function or custom tool outputs when forwarding to an OpenAI Responses backend. Omission keeps the backend default.
 
+For GPT-6.3 Astra and [Gemini models that accept audio](https://ai.google.dev/gemini-api/docs/audio), send an `input_audio` part in a user message. Set `audio_url` to a base64 data URL. WAV and MP3 need no other fields. For raw mono, signed 16-bit little-endian PCM, set `format.type` to `audio/pcm` and `format.sample_rate` to 8000–48000 Hz. Wingman passes PCM through to Astra and adds a WAV header for Gemini, preserving the samples and rate.
+
 Prompt caching is on by default on every backend that supports it: the stable prefix is cached automatically, as on OpenAI, and cached tokens are reported in `usage.input_tokens_details.cached_tokens`. A `prompt_cache_breakpoint` on an input content part marks the end of a reusable prefix: GPT-5.6 and later take it natively, Claude backends receive it as a cache breakpoint, and other backends keep caching implicitly.
 
 Processing tier preferences use `Tier` internally and `service_tier` on the OpenAI-compatible wire. `auto`, omission, and unknown values keep the backend's default and share the empty internal value. `default` explicitly requests standard processing. Known values map as follows; unsupported preferences are omitted:
@@ -90,6 +98,62 @@ Claude's mapping uses fast inference rather than its legacy Priority Tier capaci
 The response's `service_tier` reports the provider's effective tier, including downgrades. Native `standard` is returned as `default`. It is `null` before the provider reports it or when that metadata is unavailable; the requested preference is never used as proof of the tier actually served.
 
 References (checked 2026-10-16): [OpenAI Flex](https://developers.openai.com/api/docs/guides/flex-processing), [OpenAI Priority/Fast](https://developers.openai.com/api/docs/guides/fast-mode), [Azure](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/flex-processing), [Gemini Flex](https://ai.google.dev/gemini-api/docs/flex-inference?hl=en), [Gemini Priority](https://ai.google.dev/gemini-api/docs/priority-inference), [Bedrock](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ServiceTier.html), [Claude](https://platform.claude.com/docs/en/api/service-tiers), [xAI](https://docs.x.ai/developers/advanced-api-usage/priority-processing), [OpenRouter](https://openrouter.ai/docs/guides/features/service-tiers), [Mistral](https://docs.mistral.ai/inference/priority-tier).
+
+## Switching completion providers
+
+Wingman checks completed strict JSON answers against the original schema before
+returning them. Gemini and Anthropic response schemas use strict validation by
+default. Streaming clients receive the answer after validation. A failed check
+can trigger failover before any answer is sent. Refusals, incomplete turns and tool requests keep their normal
+completion status.
+
+Function allowlists apply even when the upstream lacks a native allowlist.
+Wingman limits the declarations and checks returned calls. The application
+remains responsible for authorizing and executing tools.
+
+When replaying compacted history on another model, include the readable
+summary. Wingman can forward it as conversation text. Encrypted-only history
+requires the original model. Once output reaches a streaming client, Wingman
+cannot switch models. Chat, Messages and Gemini streams report an error if a
+terminal correction would require replacing text or calls already sent.
+
+## Asynchronous tools
+
+Your application runs each tool and returns the result with its original call ID. Keep the full history when continuing a request. A router can switch upstreams between turns without changing the client API. The independent `defer_loading` option controls when the model sees a tool's schema.
+
+Wingman uses hosted search on supported [OpenAI](https://developers.openai.com/api/docs/guides/tools-tool-search) and [Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) models. On older models and unrecognized deployments, it sends the catalog as ordinary tools. This can increase input tokens. Client-executed search stays callable as a function. See [provider compatibility](docs/provider-adapters.md) for the upstream contracts.
+
+| Client API | How to request a later result |
+| --- | --- |
+| [OpenAI Responses](https://developers.openai.com/api/docs/guides/async-tool-calling) | Set `async: true` on a function or custom tool. Wingman returns the flag on calls and preserves it when replaying through a router. |
+| [OpenAI GPT Realtime](https://developers.openai.com/blog/realtime-api) | The session can continue with a function call pending. Omit `async` or set it to `true`. There is no upstream switch to force a function to block. |
+| [Gemini Live](https://docs.cloud.google.com/gemini/platform/models/live-api/asynchronous-function-calling) | Set `async` on a Realtime session function. Wingman maps `true` to `NON_BLOCKING` and `false` to `BLOCKING`. Omission uses the model default. |
+| [Amazon Nova 2 Sonic](https://docs.aws.amazon.com/nova/latest/nova2-userguide/sonic-async-tools.html) | All functions run asynchronously. Omit `async` or set it to `true`. |
+| [Claude Messages](#messages) | Declare the wait tool. Decide whether to keep each call open when you send the first result. |
+
+For completers, Wingman uses native async declarations on GPT-6 Astra models and native running results on supported Claude models when the client's protocol matches. Otherwise the [tool adapter](pkg/provider/tools/adapter.go) translates the request for each upstream attempt.
+
+- A Responses client can send another turn while an async call is open. The upstream may pause after issuing the call until the client sends the next request.
+- A Messages client can declare `wait_20261101` and send `status: "running"`. On other upstreams, Wingman presents `wait` as a regular function with an optional `timeout_seconds` argument. The application still answers each wait and enforces the timeout.
+- On upstreams requiring one immediate result per call, Wingman pairs progress and the latest outcome with the original call in the replayed history. This can change the order the model sees updates in and reduce prompt cache reuse. The original history stays intact for retries. Wingman neither runs background jobs nor stores their results between requests.
+
+On the Realtime endpoint, `async` is an optional Wingman extension. Set it in `session.update` before starting the session. When you omit it, the model keeps its default behavior and function call events keep the standard format.
+
+```json
+{"type":"session.update","session":{"type":"realtime","tools":[{"type":"function","name":"lookup","async":true,"parameters":{"type":"object"}}]}}
+```
+
+Start work on `response.output_item.done` for the function call. Speech can continue before `response.done`. Send one final `function_call_output` with the original `call_id` using `conversation.item.create`. Wingman rejects results for cancelled Gemini calls.
+
+[Gemini Live model support](https://ai.google.dev/gemini-api/docs/live-api/tools#async-function-calling) varies. Gemini 4 Live and 3.8 Live default to non-blocking. 3.8 Live Extended Thinking requires it. Gemini 2.5 Flash Live supports explicit opt-in and 3.1 Flash Live only supports blocking calls.
+
+### Live compatibility checks
+
+Run `task test:async` to make paid requests using synthetic data. Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY` in the environment or `.env`. Nova Sonic skips when the AWS credential chain cannot supply SigV4 credentials.
+
+The HTTP checks run the same Responses and Messages workflows against OpenAI, Claude and Gemini Interactions. They compare Wingman's output with the same upstream generation and verify calls, IDs, progress, waits and final results. The local `TestAsyncToolFailover` test simulates a provider outage during a pending call without contacting live APIs.
+
+The Realtime checks open one session per provider, ask a second question while a tool is pending, then verify the spoken answer uses the result sent with the original call ID.
 
 ## Decisions
 
@@ -191,6 +255,9 @@ To start an isolated server instead, append
 | `response_format`  | String | Audio format         |
 | `instructions`     | String | Voice instructions   |
 
+Gemini TTS returns WAV by default. Set `response_format` to `pcm` for streaming
+raw samples. Other explicit formats return HTTP 400.
+
 Select `lyria-3.5` to generate music from a text prompt. Describe the genre,
 instrumentation, tempo, and any vocals in `input`. Lyria ignores `voice`,
 `speed`, and `instructions`. The endpoint returns the complete track after
@@ -227,10 +294,12 @@ curl --fail-with-body http://localhost:8080/v1/audio/speech \
 | `quality`          | String | `low`, `medium`, `high`, `xhigh`, `max` (`standard`/`hd` accepted) |
 | `resolution`       | String | `512`, `1K`, `2K`, `4K`                                |
 | `background`       | String | `transparent` or `opaque`                             |
-| `output_format`    | String | `png`, `jpeg`, or `webp`                              |
+| `output_format`    | String | `png`, `jpeg`, `webp`, or `svg` on supported models   |
 | `response_format`  | String | url or b64_json                                       |
 
 Geometry and quality are provider-neutral: `size`/`aspect_ratio`/`quality`/`resolution` are mapped to each model's supported values (aspect ratios snap to the nearest available, unsupported options are dropped), so the same request works across providers. The extreme ratios `1:4`, `4:1`, `1:8` and `8:1` are native on Nano Banana 2.1 and Gemini 3.1 Flash Image; other models snap to their nearest ratio (GPT Image 2.5 clamps to 1:3 / 3:1).
+
+GPT Image 2.6 Flare and Sunburst and Gemini Nano Banana 3 support SVG generation. OpenAI projects with SVG model selection can set `svg.model` and optionally `svg.reasoning.effort`. Nano Banana 3 also supports `8K` resolution and the extreme aspect ratios listed above.
 
 ## Image Edit
 
@@ -248,10 +317,12 @@ Geometry and quality are provider-neutral: `size`/`aspect_ratio`/`quality`/`reso
 | `quality`          | String | `low`, `medium`, `high`, `xhigh`, `max` (`standard`/`hd` accepted) |
 | `resolution`       | String | `512`, `1K`, `2K`, `4K`                                |
 | `background`       | String | `transparent` or `opaque`                             |
-| `output_format`    | String | `png`, `jpeg`, or `webp`                              |
+| `output_format`    | String | `png`, `jpeg`, `webp`, or `svg` on supported models   |
 | `response_format`  | String | url or b64_json                                       |
 
-`mask` and `markup` must be PNG files matching the first image's dimensions. Only fully transparent mask pixels (alpha = 0) mark editable regions. OpenAI sends masks natively. Google and OpenRouter emulate masks with a black-and-white reference and prompt instructions; adherence is best effort. xAI rejects masks because this adapter sends only one edit image. Markup is composited onto the first image; when combined with a mask, it is sent as a separate annotated reference so the original stays intact. Native OpenAI markup remains disabled after the endpoint rejected the field on 2026-11-04.
+`mask` and `markup` must be PNG files matching the first image's dimensions. Only fully transparent mask pixels (alpha = 0) mark editable regions. OpenAI sends masks natively. Google, OpenRouter and xAI emulate masks with a black-and-white reference and prompt instructions. Adherence is best effort. [xAI edits](https://docs.grok.com/developers/model-capabilities/images/multi-image-editing) accept up to five images in total, including generated guide references. Markup is composited onto the first image; when combined with a mask, it is sent as a separate annotated reference so the original stays intact. Native OpenAI markup remains disabled after the endpoint rejected the field on 2026-11-04.
+
+For OpenAI SVG edits, upload a PNG, JPEG, or WebP reference as multipart form data. Projects with SVG model selection can send `svg[model]` and optionally `svg[reasoning][effort]`.
 
 ---
 
@@ -282,6 +353,12 @@ Anthropic-compatible endpoints. See [Anthropic API Reference](https://docs.anthr
 | `context_management`  | Object       | Context management with compaction edits       |
 | `compaction`          | Object       | `{"type":"summarize"}` requests on-demand Claude compaction |
 | `cache_control`       | Object       | Breakpoints on system and message blocks; the prefix is cached by default on Claude backends, GPT-5.6 and later receive them as `prompt_cache_breakpoint`, and `ttl: "1h"` asks for extended retention |
+
+### Asynchronous tool results
+
+To use [Claude-style async tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/make-tool-calls-async) with any [compatible upstream](#asynchronous-tools), include `{"type":"wait_20261101","name":"wait","max_wait_seconds":60}` alongside your client-defined tools. The optional limit is 1–86400 seconds. Your application enforces it and answers each wait call separately.
+
+Send `{"type":"tool_result","tool_use_id":"job","status":"running","content":"Started"}` in a user message to keep a call open. Keep its declaration, call, and results in subsequent requests. Send the first result immediately after the call. For each ID, send at most one result between assistant turns and stop after the final result. Wingman treats `completed` as ordinary success and `failed` as `is_error: true` with nonempty error text. Omit `is_error` when sending `status`.
 
 ## Count Tokens
 
@@ -324,7 +401,8 @@ The tier is a top-level request field for both `generateContent` and `streamGene
 |----------------------|---------|---------------------------------------------|
 | `stopSequences`      | Array   | Stop sequences                              |
 | `maxOutputTokens`    | Integer | Maximum tokens to generate                  |
-| `candidateCount`     | Integer | Number of candidates to generate            |
+| `candidateCount`     | Integer | Only 1 candidate is supported               |
+| `responseModalities` | Array   | Text, image, audio or video on supported Gemini models |
 | `responseMimeType`   | String  | Response MIME type                          |
 | `responseSchema`     | Object  | JSON schema for structured output           |
 | `responseJsonSchema` | Object  | JSON schema (alternative format)            |
@@ -442,7 +520,7 @@ Generate images from text descriptions.
 | `resolution`    | String   | `512`, `1K`, `2K`, `4K`                              |
 | `background`    | String   | `transparent` or `opaque`                           |
 
-Returns the raw image bytes. The output format is negotiated via the `Accept` header (`image/png`, `image/jpeg`, `image/webp`). Geometry and quality options are mapped to each model's supported values (see [Image Generation](#image-generation)).
+Returns the raw image bytes. The output format is negotiated via the `Accept` header (`image/png`, `image/jpeg`, `image/webp`, `image/svg+xml`). For OpenAI SVG model selection, use the `svg_model` and `svg_reasoning_effort` form fields. Geometry and quality options are mapped to each model's supported values (see [Image Generation](#image-generation)).
 
 ```bash
 curl -X POST -F "input=a sunset over mountains" -F "aspect_ratio=16:9" \
@@ -602,7 +680,7 @@ references distinguish several kinds of options:
 | Additional behavior or output | Exa deep search, answers/summaries, images, streaming, structured output, freshness/snapshots, subpages, strict language or moderation controls | Ignored; the response contains only Wingman's supported retrieval fields. |
 | Optional metadata or future fields | User attribution, usage, favicons, newly introduced parameters | Ignored. |
 
-Checked against Exa 3.0 on 2026-10-20 and the official Exa SDKs 2.26.0.
+Checked against Exa 3.0 on 2026-10-20. The SDK probes use version 2.30.0 of both official Exa clients.
 The portable endpoint retains its 20-result and 300/150-hostname limits;
 the Exa provider itself supports 100 results and 1200 included/excluded domains.
 Exa's domain paths, location objects, `objective`, synthesized
@@ -668,7 +746,7 @@ searcher-plus-scraper fallback. An unavailable page
 must retain its retrieval failure rather than silently substituting a snippet
 for full text or initiating an unrequested fresh crawl.
 
-Exa SDK 2.26.0 defaults `search()` to requesting text, even though its HTTP
+Exa SDK 2.30.0 defaults `search()` to requesting text, even though its HTTP
 content controls are optional. The official SDK probes explicitly request
 both text and dynamic highlights through each backend.
 Absent or empty search `contents` does not request text in Wingman. The

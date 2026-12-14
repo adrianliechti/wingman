@@ -2,7 +2,6 @@ package extractor
 
 import (
 	"mime"
-	"path"
 	"slices"
 	"strings"
 )
@@ -21,8 +20,9 @@ func (c Capabilities) MaySupport(file File) bool {
 	if c.UnknownFormats {
 		return true
 	}
+	name := strings.ToLower(file.Name)
 	if slices.ContainsFunc(c.Extensions, func(extension string) bool {
-		return strings.EqualFold(extension, path.Ext(file.Name)) && extension != ""
+		return strings.HasPrefix(extension, ".") && strings.HasSuffix(name, strings.ToLower(extension))
 	}) {
 		return true
 	}

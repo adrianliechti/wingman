@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,10 @@ import (
 )
 
 const defaultGeminiLiveURL = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+// Gemini keeps sending audio frames after audioStreamEnd, even in silence.
+// Use the fixed drain window from Google's Live Translation WebSocket example.
+const geminiTranslationDrain = 5 * time.Second
 
 var _ provider.Realtime = (*Realtime)(nil)
 
@@ -94,16 +99,39 @@ func (r *Realtime) Defaults() provider.RealtimeOptions {
 		defaults.Output.Modalities = []provider.RealtimeModality{provider.RealtimeModalityText}
 		defaults.Output.Transcription = false
 	}
+	if matchesModel(r.model, liveTranslationModels) {
+		defaults.Input.TurnDetection = nil
+		defaults.Output.Language = "es"
+		defaults.Output.Voice = ""
+	}
 	return defaults
 }
 
 func (r *Realtime) RealtimeCapabilities() provider.RealtimeCapabilities {
+	translation := matchesModel(r.model, liveTranslationModels)
 	return provider.RealtimeCapabilities{
+		AsyncTools:        liveAsyncTools(r.model),
 		TranscriptionOnly: matchesModel(r.model, LiveTranscriptionModels),
+		TranslationOnly:   translation,
 		// Gemini reports automatic and manually-signaled activity using native
 		// voiceActivity messages.
-		InputActivityEvents: true,
+		InputActivityEvents: !translation,
 		Interruption:        matchesModel(r.model, ClientContentInterruptModels),
+	}
+}
+
+func liveAsyncTools(model string) provider.AsyncToolSupport {
+	switch {
+	case matchesModel(model, liveTranslationModels), matchesModel(model, LiveTranscriptionModels):
+		return provider.NoAsyncTools
+	case matchesModel(model, LiveThinkingModels):
+		return provider.AsyncOnly
+	case matchesModel(model, []string{"gemini-4-live", "gemini-3.8-live"}):
+		return provider.AsyncByDefault
+	case matchesModel(model, []string{"gemini-2.5-flash-native-audio", "gemini-2.5-flash-live", "gemini-live-2.5-flash"}):
+		return provider.AsyncByDeclaration
+	default:
+		return provider.NoAsyncTools
 	}
 }
 
@@ -140,7 +168,9 @@ func (r *Realtime) Connect(ctx context.Context, options *provider.RealtimeOption
 		events:                 make(chan provider.RealtimeEvent, 128),
 		ready:                  make(chan error, 1),
 		options:                resolved,
+		asyncTools:             liveAsyncTools(r.model),
 		toolNames:              make(map[string]string),
+		translation:            matchesModel(r.model, liveTranslationModels),
 		clientContentInterrupt: matchesModel(r.model, ClientContentInterruptModels),
 	}
 	go session.receive()
@@ -257,6 +287,9 @@ func mergeGeminiRealtimeOptions(defaults provider.RealtimeOptions, options *prov
 	if result.Output.Voice == "" {
 		result.Output.Voice = defaults.Output.Voice
 	}
+	if result.Output.Language == "" {
+		result.Output.Language = defaults.Output.Language
+	}
 	if result.Input.Audio.Encoding == "" {
 		result.Input.Audio = defaults.Input.Audio
 	}
@@ -292,6 +325,20 @@ func validateGeminiRealtimeOptions(options provider.RealtimeOptions) error {
 }
 
 func validateGeminiRealtimeModelOptions(model string, options provider.RealtimeOptions) error {
+	if err := liveAsyncTools(model).Validate(options.Tools, options.History); err != nil {
+		return err
+	}
+	if matchesModel(model, liveTranslationModels) {
+		if len(options.Output.Modalities) != 1 || options.Output.Modalities[0] != provider.RealtimeModalityAudio {
+			return errors.New("gemini live translation: response modality must be audio")
+		}
+		if strings.TrimSpace(options.Output.Language) == "" {
+			return errors.New("gemini live translation: target language is required")
+		}
+		if len(options.Tools) > 0 || len(options.History) > 0 {
+			return errors.New("gemini live translation: tools and history are unsupported")
+		}
+	}
 	if !matchesModel(model, LiveTranscriptionModels) {
 		return nil
 	}
@@ -336,6 +383,7 @@ func geminiSetup(model string, options provider.RealtimeOptions) map[string]any 
 	}
 	if len(options.Tools) > 0 && options.ToolChoice != provider.ToolChoiceNone {
 		functions := make([]map[string]any, 0, len(options.Tools))
+		asyncTools := liveAsyncTools(model)
 		for _, tool := range options.Tools {
 			if tool.Name == "" {
 				continue
@@ -343,14 +391,23 @@ func geminiSetup(model string, options provider.RealtimeOptions) map[string]any 
 			// parameters is Gemini's restricted protobuf Schema and rejects
 			// otherwise-valid JSON Schema keywords used by Wingman tools. The
 			// Value-typed parametersJsonSchema field preserves those schemas.
-			functions = append(functions, map[string]any{
+			fn := map[string]any{
 				"name": tool.Name, "description": tool.Description,
 				"parametersJsonSchema": tool.Parameters,
-			})
+			}
+			if tool.Async != nil && asyncTools.Configurable() {
+				fn["behavior"] = "BLOCKING"
+				if *tool.Async {
+					fn["behavior"] = "NON_BLOCKING"
+				}
+			}
+			functions = append(functions, fn)
 		}
 		setup["tools"] = []map[string]any{{"functionDeclarations": functions}}
 	}
-	if config := geminiRealtimeInputConfig(options.Input.TurnDetection); config != nil {
+	if matchesModel(model, liveTranslationModels) {
+		generation["translationConfig"] = map[string]any{"targetLanguageCode": strings.TrimSpace(options.Output.Language)}
+	} else if config := geminiRealtimeInputConfig(options.Input.TurnDetection); config != nil {
 		setup["realtimeInputConfig"] = config
 	}
 	if options.Input.Transcription != nil {
@@ -426,7 +483,11 @@ type geminiRealtimeSession struct {
 	events                 chan provider.RealtimeEvent
 	ready                  chan error
 	options                provider.RealtimeOptions
+	asyncTools             provider.AsyncToolSupport
 	clientContentInterrupt bool
+	translation            bool
+	translationEnding      atomic.Bool
+	translationAudioBytes  int64
 
 	sendMu    sync.Mutex
 	stateMu   sync.Mutex
@@ -460,7 +521,10 @@ func (s *geminiRealtimeSession) SendAudio(ctx context.Context, audio []byte) err
 	if len(audio) == 0 {
 		return nil
 	}
-	if s.options.Input.TurnDetection.Disabled() {
+	if s.translationEnding.Load() {
+		return errors.New("gemini live translation: audio stream has ended")
+	}
+	if !s.translation && s.options.Input.TurnDetection.Disabled() {
 		if err := s.beginManualActivity(ctx); err != nil {
 			return err
 		}
@@ -472,6 +536,16 @@ func (s *geminiRealtimeSession) SendAudio(ctx context.Context, audio []byte) err
 }
 
 func (s *geminiRealtimeSession) CommitAudio(ctx context.Context) error {
+	if s.translation {
+		if !s.translationEnding.CompareAndSwap(false, true) {
+			return nil
+		}
+		if err := s.send(ctx, map[string]any{"realtimeInput": map[string]any{"audioStreamEnd": true}}); err != nil {
+			s.translationEnding.Store(false)
+			return err
+		}
+		return s.conn.NetConn().SetReadDeadline(time.Now().Add(geminiTranslationDrain))
+	}
 	if s.options.Input.TurnDetection.Disabled() {
 		return s.endManualActivity(ctx)
 	}
@@ -483,6 +557,9 @@ func (s *geminiRealtimeSession) ClearAudio(context.Context) error {
 }
 
 func (s *geminiRealtimeSession) SendMessage(ctx context.Context, message provider.Message) error {
+	if s.translation {
+		return provider.UnsupportedRealtimeOperation("text input for Gemini Live Translation")
+	}
 	text := message.Text()
 	if text == "" {
 		return errors.New("gemini live: text message is empty")
@@ -524,8 +601,8 @@ func (s *geminiRealtimeSession) endManualActivity(ctx context.Context) error {
 
 func (s *geminiRealtimeSession) SendToolResult(ctx context.Context, id, output string) error {
 	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	name := s.toolNames[id]
-	s.stateMu.Unlock()
 	if id == "" || name == "" {
 		return errors.New("gemini live: unknown tool call id")
 	}
@@ -538,9 +615,7 @@ func (s *geminiRealtimeSession) SendToolResult(ctx context.Context, id, output s
 	}}}}); err != nil {
 		return err
 	}
-	s.stateMu.Lock()
 	delete(s.toolNames, id)
-	s.stateMu.Unlock()
 	return nil
 }
 
@@ -610,7 +685,10 @@ func (s *geminiRealtimeSession) receive() {
 			if !ready {
 				s.signalReady(fmt.Errorf("gemini live: read setupComplete: %w", err))
 			}
-			if !s.closed.Load() {
+			var networkError net.Error
+			if s.translationEnding.Load() && !s.closed.Load() && (websocket.IsCloseError(err, websocket.CloseNormalClosure) || (errors.As(err, &networkError) && networkError.Timeout())) {
+				s.emit(provider.RealtimeEvent{Type: provider.RealtimeEventResponseDone, StopReason: "completed"})
+			} else if !s.closed.Load() {
 				s.emit(provider.RealtimeEvent{Type: provider.RealtimeEventError, Err: fmt.Errorf("gemini live: read event: %w", err)})
 			}
 			return
@@ -698,6 +776,9 @@ type geminiTranscription struct {
 }
 
 func (s *geminiRealtimeSession) translate(message geminiServerMessage) []provider.RealtimeEvent {
+	if s.translation {
+		return s.translateAudio(message)
+	}
 	var events []provider.RealtimeEvent
 	usageEmitted := false
 	appendUsage := func() {
@@ -773,8 +854,6 @@ func (s *geminiRealtimeSession) translate(message geminiServerMessage) []provide
 			events = append(events, s.ensureResponse()...)
 			s.interrupted = true
 			events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventInterrupted, ResponseID: s.responseID})
-		}
-		if content.Interrupted {
 			events = append(events, s.finishAssistant()...)
 		}
 		if content.TurnComplete || content.InteractionStatus == "IDLE" {
@@ -805,7 +884,11 @@ func (s *geminiRealtimeSession) translate(message geminiServerMessage) []provide
 	if message.ToolCall != nil {
 		events = append(events, s.finishAssistant()...)
 		events = append(events, s.ensureResponse()...)
+		blocking := false
+		defaultAsync := s.asyncTools == provider.AsyncByDefault || s.asyncTools == provider.AsyncOnly
 		for _, call := range message.ToolCall.FunctionCalls {
+			async := provider.ToolAsync(s.options.Tools, call.Name, defaultAsync)
+			blocking = blocking || !async
 			args := call.Args
 			if len(args) == 0 || string(args) == "null" {
 				args = jsontext.Value("{}")
@@ -821,13 +904,17 @@ func (s *geminiRealtimeSession) translate(message geminiServerMessage) []provide
 			itemID := "item_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 			events = append(events,
 				provider.RealtimeEvent{Type: provider.RealtimeEventContentStarted, ResponseID: s.responseID, ContentID: contentID, ItemID: itemID, ContentType: provider.RealtimeContentTool, Role: provider.MessageRoleAssistant},
-				provider.RealtimeEvent{Type: provider.RealtimeEventToolCall, ResponseID: s.responseID, ContentID: contentID, ItemID: itemID, ToolCall: &provider.ToolCall{ID: call.ID, Name: call.Name, Arguments: string(arguments)}},
+				provider.RealtimeEvent{Type: provider.RealtimeEventToolCall, ResponseID: s.responseID, ContentID: contentID, ItemID: itemID, ToolCall: &provider.ToolCall{ID: call.ID, Name: call.Name, Arguments: string(arguments), Async: async}},
 				provider.RealtimeEvent{Type: provider.RealtimeEventContentDone, ResponseID: s.responseID, ContentID: contentID, ItemID: itemID, ContentType: provider.RealtimeContentTool},
 			)
 		}
-		appendUsage()
-		events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventResponseDone, ResponseID: s.responseID, StopReason: "tool_call"})
-		s.resetResponse()
+		// Non-blocking calls may be followed by more speech in this turn.
+		// Each call is already available at output_item.done.
+		if blocking {
+			appendUsage()
+			events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventResponseDone, ResponseID: s.responseID, StopReason: "tool_call"})
+			s.resetResponse()
+		}
 	}
 
 	if message.ToolCallCancellation != nil && len(message.ToolCallCancellation.IDs) > 0 {
@@ -841,6 +928,37 @@ func (s *geminiRealtimeSession) translate(message geminiServerMessage) []provide
 		s.stateMu.Unlock()
 	}
 	appendUsage()
+	return events
+}
+
+func (s *geminiRealtimeSession) translateAudio(message geminiServerMessage) []provider.RealtimeEvent {
+	content := message.ServerContent
+	if content == nil {
+		return nil
+	}
+	var events []provider.RealtimeEvent
+	if content.ModelTurn != nil {
+		for _, part := range content.ModelTurn.Parts {
+			if part.InlineData == nil || part.InlineData.Data == "" {
+				continue
+			}
+			audio, err := base64.StdEncoding.DecodeString(part.InlineData.Data)
+			if err != nil {
+				events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventError, Err: fmt.Errorf("gemini live: decode audio: %w", err)})
+				continue
+			}
+			s.translationAudioBytes += int64(len(audio))
+			elapsed := time.Duration(s.translationAudioBytes) * time.Second / (24000 * 2)
+			events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventAudioDelta, Role: provider.MessageRoleAssistant, Audio: audio, AudioEnd: elapsed})
+		}
+	}
+	elapsed := time.Duration(s.translationAudioBytes) * time.Second / (24000 * 2)
+	if transcript := content.InputTranscription; transcript != nil && transcript.Text != "" {
+		events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventTextDelta, Role: provider.MessageRoleUser, Text: transcript.Text, AudioEnd: elapsed})
+	}
+	if transcript := content.OutputTranscription; transcript != nil && transcript.Text != "" {
+		events = append(events, provider.RealtimeEvent{Type: provider.RealtimeEventTextDelta, Role: provider.MessageRoleAssistant, Text: transcript.Text, AudioEnd: elapsed})
+	}
 	return events
 }
 

@@ -395,7 +395,7 @@ func TestApplyPatchCallOutputPreservesFailure(t *testing.T) {
 	}
 
 	result := messages[0].Content[0].ToolResult
-	if result == nil || !result.IsError {
+	if result == nil || result.Status != provider.ToolResultFailed {
 		t.Fatalf("expected failed tool result, got %+v", result)
 	}
 	if len(result.Parts) != 1 || result.Parts[0].Text != "file not found" {

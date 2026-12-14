@@ -18,7 +18,10 @@ type ImageCreateRequest struct {
 	FrameCount      *int64 `json:"frame_count,omitzero"`
 	FrameDurationMS *int64 `json:"frame_duration_ms,omitzero"`
 	SVG             *struct {
-		Model string `json:"model"`
+		Model     string `json:"model"`
+		Reasoning struct {
+			Effort string `json:"effort"`
+		} `json:"reasoning"`
 	} `json:"svg,omitzero"`
 
 	ResponseFormat string `json:"response_format,omitzero"`

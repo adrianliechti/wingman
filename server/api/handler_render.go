@@ -44,6 +44,7 @@ func (h *Handler) handleRender(w http.ResponseWriter, r *http.Request) {
 		Resolution: provider.ParseResolution(r.FormValue("resolution")),
 		Complexity: r.FormValue("complexity"),
 		SVGModel:   r.FormValue("svg_model"),
+		SVGEffort:  provider.Effort(r.FormValue("svg_reasoning_effort")),
 
 		Background: provider.ParseBackground(r.FormValue("background")),
 		Format:     acceptFormat(r),

@@ -559,6 +559,18 @@ func TestRealtimeConversationItemDelete(t *testing.T) {
 	})
 }
 
+func TestRealtimeAsyncToolUpdateWithNative16kHzInput(t *testing.T) {
+	defaults := newFakeRealtime().Defaults()
+	defaults.Input.Audio.SampleRate = 16000
+	config := newSessionConfig(defaults)
+	if err := config.apply(jsontext.Value(`{"type":"realtime","tools":[{"type":"function","name":"lookup","async":true}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := config.options(nil).Input.Audio.SampleRate; got != 24000 {
+		t.Fatalf("input rate = %d, want 24000", got)
+	}
+}
+
 func TestRealtimeAudioFormatParsing(t *testing.T) {
 	current := provider.RealtimeAudioFormat{
 		Encoding: provider.RealtimeAudioPCM, SampleRate: 16000, SampleSize: 16, Channels: 1,
@@ -1254,4 +1266,66 @@ func assertCompletedResponse(t *testing.T, event map[string]any, outputCount int
 func formatTrace(events []map[string]any) string {
 	data, _ := json.Marshal(events, jsontext.WithIndent("  "), json.Deterministic(true))
 	return string(data)
+}
+
+func TestRealtimeAsyncFunction(t *testing.T) {
+	upstream := newFakeRealtime()
+	upstream.capabilities.AsyncTools = provider.AsyncByDefault
+	conn := openTestRealtime(t, upstream)
+	assertEventType(t, readWireEvent(t, conn), "session.created")
+	assertEventType(t, readWireEvent(t, conn), "conversation.created")
+	writeWireEvent(t, conn, map[string]any{"type": "session.update", "session": map[string]any{
+		"type": "realtime", "tools": []any{
+			map[string]any{"type": "function", "name": "lookup", "async": true},
+			map[string]any{"type": "function", "name": "confirm", "async": false},
+			map[string]any{"type": "function", "name": "default"},
+		},
+	}})
+	updated := readWireEvent(t, conn)
+	assertEventType(t, updated, "session.updated")
+	tools := updated["session"].(map[string]any)["tools"].([]any)
+	if tools[0].(map[string]any)["async"] != true || tools[1].(map[string]any)["async"] != false || tools[2].(map[string]any)["async"] != nil {
+		t.Fatalf("session tools lost async settings: %v", tools)
+	}
+	writeWireEvent(t, conn, map[string]any{"type": "response.create"})
+	waitSignal(t, upstream.session.responded, "response.create")
+	if !provider.ToolAsync(upstream.options[0].Tools, "lookup", false) {
+		t.Fatal("provider did not receive async setting")
+	}
+	upstream.session.emit(
+		provider.RealtimeEvent{Type: provider.RealtimeEventResponseStarted, ResponseID: "r"},
+		provider.RealtimeEvent{Type: provider.RealtimeEventContentStarted, ResponseID: "r", ContentID: "before", ItemID: "pre", Role: provider.MessageRoleAssistant, ContentType: provider.RealtimeContentAudio},
+		provider.RealtimeEvent{Type: provider.RealtimeEventTextDelta, ResponseID: "r", ContentID: "before", Text: "Checking."},
+		provider.RealtimeEvent{Type: provider.RealtimeEventContentDone, ResponseID: "r", ContentID: "before"},
+		provider.RealtimeEvent{Type: provider.RealtimeEventToolCall, ResponseID: "r", ToolCall: &provider.ToolCall{Name: "lookup", ID: "a", Async: true, Arguments: "{}"}},
+		provider.RealtimeEvent{Type: provider.RealtimeEventContentStarted, ResponseID: "r", ContentID: "after", ItemID: "post", Role: provider.MessageRoleAssistant, ContentType: provider.RealtimeContentAudio},
+		provider.RealtimeEvent{Type: provider.RealtimeEventTextDelta, ResponseID: "r", ContentID: "after", Text: "Anything else?"},
+		provider.RealtimeEvent{Type: provider.RealtimeEventContentDone, ResponseID: "r", ContentID: "after"},
+		provider.RealtimeEvent{Type: provider.RealtimeEventResponseDone, ResponseID: "r"},
+	)
+	trace := readThrough(t, conn, "response.done")
+	for _, event := range trace {
+		if event["type"] == "response.output_item.added" || event["type"] == "response.output_item.done" {
+			item := event["item"].(map[string]any)
+			if item["type"] == "function_call" && (item["async"] != true || item["call_id"] != "a") {
+				t.Fatalf("lost async function metadata: %v", event)
+			}
+		}
+	}
+	response := findEvent(t, trace, "response.done")["response"].(map[string]any)
+	output := response["output"].([]any)
+	if len(output) != 3 || output[0].(map[string]any)["id"] != "pre" || output[1].(map[string]any)["async"] != true || output[2].(map[string]any)["id"] != "post" {
+		t.Fatalf("expected speech, async tool call, then more speech in one response: %v", output)
+	}
+
+	// Native non-blocking calls still work for clients using the standard wire format.
+	upstream.session.emit(
+		provider.RealtimeEvent{Type: provider.RealtimeEventResponseStarted, ResponseID: "next"},
+		provider.RealtimeEvent{Type: provider.RealtimeEventToolCall, ResponseID: "next", ToolCall: &provider.ToolCall{Name: "default", ID: "b", Async: true, Arguments: "{}"}},
+		provider.RealtimeEvent{Type: provider.RealtimeEventResponseDone, ResponseID: "next"},
+	)
+	trace = readThrough(t, conn, "response.done")
+	if item := findEvent(t, trace, "response.output_item.done")["item"].(map[string]any); item["async"] != nil {
+		t.Fatalf("unexpected extension on default tool: %v", item)
+	}
 }

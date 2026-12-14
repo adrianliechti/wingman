@@ -89,8 +89,42 @@ providers:
 	}
 }
 
-func TestAzureSpeechConfigurationRequiresURL(t *testing.T) {
-	for _, modelType := range []string{"synthesizer", "transcriber"} {
+func TestAzureMAIImageConfiguration(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path != "/mai/v1/images/generations" || r.Header.Get("api-key") != "test-key" {
+			t.Errorf("request = %s, api-key = %q", r.URL, r.Header.Get("api-key"))
+		}
+		io.WriteString(w, `{"data":[{"b64_json":"iVBORw0KGgo="}]}`)
+	}))
+	defer server.Close()
+
+	cfg, err := parseTestConfig(t, `
+providers:
+  - type: azure
+    url: `+server.URL+`
+    token: test-key
+    models:
+      - MAI-Image-2.6
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderer, err := cfg.Renderer("MAI-Image-2.6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := renderer.Render(context.Background(), "a robot", nil); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("requests = %d", calls)
+	}
+}
+
+func TestAzureConfigurationRequiresURL(t *testing.T) {
+	for _, modelType := range []string{"synthesizer", "transcriber", "renderer"} {
 		t.Run(modelType, func(t *testing.T) {
 			_, err := parseTestConfig(t, `
 providers:

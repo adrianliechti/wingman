@@ -20,7 +20,7 @@ func (cfg *Config) RegisterRealtime(id string, p provider.Realtime) {
 	}
 
 	capabilities := p.RealtimeCapabilities()
-	if _, ok := cfg.realtime[""]; !ok && !capabilities.TranscriptionOnly && !capabilities.TranslationOnly {
+	if _, ok := cfg.realtime[""]; !ok && !cfg.isInternalModel(id) && !capabilities.TranscriptionOnly && !capabilities.TranslationOnly {
 		cfg.realtime[""] = p
 	}
 

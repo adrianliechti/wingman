@@ -16,14 +16,14 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/openai"
 )
 
-type openAITransport func(*http.Request) (*http.Response, error)
+type upstreamTransport func(*http.Request) (*http.Response, error)
 
-func (f openAITransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+func (f upstreamTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestOpenAIFilteredResponse(t *testing.T) {
 	// The upstream delivers the refusal only in its final snapshot and
 	// reports a different effective service tier from the one requested.
-	client := &http.Client{Transport: openAITransport(func(req *http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: upstreamTransport(func(req *http.Request) (*http.Response, error) {
 		var body map[string]any
 		if err := json.UnmarshalRead(req.Body, &body); err != nil {
 			return nil, err

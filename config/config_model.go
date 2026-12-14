@@ -2,8 +2,8 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
@@ -23,16 +23,50 @@ func (cfg *Config) RegisterModel(id string) {
 	cfg.models[id] = provider.Model{
 		ID: id,
 	}
+	cfg.modelOrder = append(cfg.modelOrder, id)
+}
+
+type modelVisibility string
+
+const (
+	visibilityPublic   modelVisibility = "public"
+	visibilityHidden   modelVisibility = "hidden"
+	visibilityInternal modelVisibility = "internal"
+)
+
+func (cfg *Config) registerModelVisibility(id string, visibility modelVisibility) error {
+	if visibility == "" {
+		visibility = visibilityPublic
+	}
+	switch visibility {
+	case visibilityPublic, visibilityHidden, visibilityInternal:
+	default:
+		return fmt.Errorf("model %q: invalid visibility %q (expected public, hidden, or internal)", id, visibility)
+	}
+	if id == "" && visibility != visibilityPublic {
+		return fmt.Errorf("model visibility %q requires a model ID", visibility)
+	}
+	if existing, ok := cfg.modelVisibility[id]; ok && existing != visibility {
+		return fmt.Errorf("model %q has conflicting visibility %q and %q", id, existing, visibility)
+	}
+	cfg.modelVisibility[id] = visibility
+	return nil
+}
+
+func (cfg *Config) isInternalModel(id string) bool {
+	return cfg.modelVisibility[id] == visibilityInternal
 }
 
 func (cfg *Config) Models() []provider.Model {
 	var result []provider.Model
 
-	for _, m := range cfg.models {
-		result = append(result, m)
+	for _, id := range cfg.modelOrder {
+		switch cfg.modelVisibility[id] {
+		case visibilityHidden, visibilityInternal:
+			continue
+		}
+		result = append(result, cfg.models[id])
 	}
-
-	sort.SliceStable(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 
 	return result
 }
@@ -45,6 +79,34 @@ func (cfg *Config) Model(id string) (*provider.Model, error) {
 	}
 
 	return nil, errors.New("model not found: " + id)
+}
+
+type modelRegistry[T any] struct {
+	models    map[string]T
+	defaultID string
+}
+
+func (r *modelRegistry[T]) register(id string, model T, canDefault bool) {
+	if r.models == nil {
+		r.models = make(map[string]T)
+	}
+	if _, hasDefault := r.models[r.defaultID]; id == "" || (!hasDefault && canDefault) {
+		r.defaultID = id
+	}
+	r.models[id] = model
+}
+
+func (r *modelRegistry[T]) resolveID(id string) string {
+	if id == "" {
+		return r.defaultID
+	}
+	return id
+}
+
+func (r *modelRegistry[T]) lookup(id string) (string, T, bool) {
+	id = r.resolveID(id)
+	model, ok := r.models[id]
+	return id, model, ok
 }
 
 type ModelType string
@@ -64,7 +126,9 @@ const (
 type modelConfig struct {
 	ID string `yaml:"id"`
 
-	Type modelTypes `yaml:"type"`
+	Type       modelTypes      `yaml:"type"`
+	Visibility modelVisibility `yaml:"visibility"`
+	Default    bool            `yaml:"default"`
 
 	Name        string `yaml:"name"`
 	Description string `yaml:"description"`

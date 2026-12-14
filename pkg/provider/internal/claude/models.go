@@ -2,6 +2,21 @@ package claude
 
 import "strings"
 
+// ToolSearchModels support the hosted regex and BM25 search tools.
+var ToolSearchModels = []string{
+	"fable-5", "mythos-5", "opus-5", "sonnet-5", "haiku-5-5",
+	"opus-4-8", "opus-4-7", "opus-4-6", "opus-4-5",
+	"sonnet-4-6", "sonnet-4-5", "haiku-4-5",
+}
+
+// AsyncToolModels support running client tool results with wait_20261101
+// on the Messages API. Bedrock Converse has no equivalent.
+var AsyncToolModels = []string{
+	"fable-5", "mythos-5",
+	"opus-4-8", "opus-5",
+	"sonnet-5", "haiku-5-5",
+}
+
 // AlwaysThinkingModels reject an explicit `thinking: {type: "disabled"}` —
 // thinking cannot be turned off on these models.
 var AlwaysThinkingModels = []string{

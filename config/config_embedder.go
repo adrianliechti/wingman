@@ -16,7 +16,7 @@ func (cfg *Config) RegisterEmbedder(id string, p provider.Embedder) {
 		cfg.embedder = make(map[string]provider.Embedder)
 	}
 
-	if _, ok := cfg.embedder[""]; !ok {
+	if _, ok := cfg.embedder[""]; !ok && !cfg.isInternalModel(id) {
 		cfg.embedder[""] = p
 	}
 

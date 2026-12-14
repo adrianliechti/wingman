@@ -2,6 +2,7 @@ package responses
 
 import (
 	"encoding/json/v2"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -10,7 +11,56 @@ import (
 
 	"github.com/adrianliechti/wingman/config"
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
+	"github.com/adrianliechti/wingman/pkg/policy/noop"
+	"github.com/adrianliechti/wingman/pkg/provider"
 )
+
+func TestResponsesAgentMessage(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			completer := &namespaceCompleter{reply: provider.ToolCall{ID: "call_reply", Name: "lookup", Arguments: `{}`}}
+			cfg := &config.Config{Policy: noop.New()}
+			cfg.RegisterCompleter("test", completer)
+			body := fmt.Sprintf(`{"model":"test","stream":%t,"input":[
+				{"type":"message","role":"user","content":[{"type":"input_text","text":"Review this change."}]},
+				{"id":"agent_1","author":"/root/review_standards","recipient":"/root","content":[{"type":"input_text","text":"Standards review complete."}],"type":"agent_message"},
+				{"type":"agent_message","id":"agent_2","author":"/root/review_spec","recipient":"/root","content":[{"type":"input_text","text":"Spec review complete."}]}
+			]}`, stream)
+			rec := httptest.NewRecorder()
+			New(cfg).handleResponses(rec, httptest.NewRequest(http.MethodPost, "/responses", strings.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if len(completer.gotMessages) != 3 {
+				t.Fatalf("expected 3 messages, got %+v", completer.gotMessages)
+			}
+			for index, expected := range []struct {
+				text      string
+				author    string
+				recipient string
+			}{
+				{text: "Review this change."},
+				{text: "Standards review complete.", author: "/root/review_standards", recipient: "/root"},
+				{text: "Spec review complete.", author: "/root/review_spec", recipient: "/root"},
+			} {
+				message := completer.gotMessages[index]
+				if message.Role != provider.MessageRoleUser {
+					t.Errorf("message %d role = %q, want user", index, message.Role)
+				}
+				encoded, err := json.Marshal(message.Content)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(encoded), expected.text) {
+					t.Errorf("message %d lost content: %s", index, encoded)
+				}
+				if index > 0 && !strings.Contains(string(encoded), fmt.Sprintf("Agent message from %s to %s:", expected.author, expected.recipient)) {
+					t.Errorf("message %d lost routing: %s", index, encoded)
+				}
+			}
+		})
+	}
+}
 
 func TestInputUnionsV2(t *testing.T) {
 	// Discriminators are last, and opaque values must survive every nested codec.

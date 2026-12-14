@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -90,7 +91,11 @@ func (c *Client) Extract(ctx context.Context, file extractor.File, options *extr
 	req.Header.Set("Content-Type", "application/json")
 
 	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+		if isAzure(c.url) {
+			req.Header.Set("api-key", c.token)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
 	}
 
 	resp, err := c.client.Do(req)
@@ -159,6 +164,13 @@ func (c *Client) ExtractCapabilities() extractor.Capabilities {
 		MediaTypes: slices.Clone(SupportedMimeTypes),
 		Extensions: slices.Clone(SupportedExtensions),
 	}
+}
+
+// isAzure reports whether the endpoint is an Azure Foundry deployment of the
+// Mistral OCR API, which takes the key in an api-key header.
+func isAzure(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	return err == nil && strings.HasSuffix(strings.ToLower(u.Hostname()), ".azure.com")
 }
 
 func convertError(resp *http.Response) error {

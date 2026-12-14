@@ -13,7 +13,7 @@ func (cfg *Config) RegisterReranker(id string, p provider.Reranker) {
 		cfg.reranker = make(map[string]provider.Reranker)
 	}
 
-	if _, ok := cfg.reranker[""]; !ok {
+	if _, ok := cfg.reranker[""]; !ok && !cfg.isInternalModel(id) {
 		cfg.reranker[""] = p
 	}
 

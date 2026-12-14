@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/adrianliechti/wingman/pkg/policy"
+	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/tokens"
 )
 
@@ -63,6 +64,11 @@ func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	tools, err := toTools(req.Tools)
 
 	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	if err := provider.AsyncByResult.Validate(tools, messages); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}

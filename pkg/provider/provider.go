@@ -1,5 +1,11 @@
 package provider
 
+import (
+	"bytes"
+	"errors"
+	"strconv"
+)
+
 type Model struct {
 	ID string
 }
@@ -8,9 +14,29 @@ type File struct {
 	Name string
 
 	Content     []byte
-	ContentType string
+	ContentType string // Raw mono PCM16 carries its rate here, e.g. audio/pcm;rate=16000.
 	// ImageDetail selects the image resolution profile when supported.
 	ImageDetail ImageDetail
+}
+
+// URI returns the reference carried in Content for URI-only media.
+func (f File) URI() string {
+	if bytes.HasPrefix(f.Content, []byte("https://")) || bytes.HasPrefix(f.Content, []byte("http://")) || bytes.HasPrefix(f.Content, []byte("gs://")) {
+		return string(f.Content)
+	}
+	return ""
+}
+
+// PCMRate reads the MIME parameters of a raw mono PCM16 input.
+func PCMRate(params map[string]string) (int, error) {
+	if channels := params["channels"]; channels != "" && channels != "1" {
+		return 0, errors.New("PCM audio must be mono")
+	}
+	rate, err := strconv.Atoi(params["rate"])
+	if err != nil || rate < 8000 || rate > 48000 {
+		return 0, errors.New("PCM audio requires a sample rate from 8000 to 48000 Hz")
+	}
+	return rate, nil
 }
 
 // ImageDetail selects how much visual detail a provider uses for an image.
@@ -54,8 +80,8 @@ type Tool struct {
 	Description string
 
 	Strict   *bool
-	Deferred *bool
-	Async    *bool
+	Deferred *bool // Load the schema on discovery.
+	Async    *bool // Allow a later result. Nil keeps the provider default.
 
 	Execution  string
 	Parameters map[string]any
@@ -65,7 +91,8 @@ type Tool struct {
 	Format  *ToolFormat
 	Display *Display
 
-	MaxCharacters int
+	MaxCharacters  int
+	MaxWaitSeconds *int
 }
 
 type ToolFormat struct {
@@ -83,6 +110,7 @@ const (
 	ToolKindComputer   ToolKind = "computer"
 	ToolKindShell      ToolKind = "shell"
 	ToolKindToolSearch ToolKind = "tool_search"
+	ToolKindWait       ToolKind = "wait"
 )
 
 type Display struct {
@@ -94,12 +122,20 @@ type Display struct {
 	Environment string
 }
 
+// ToolResultStatus describes one result. Only a running result leaves the
+// call open for further updates on the same ID.
+type ToolResultStatus uint8
+
+const (
+	ToolResultCompleted ToolResultStatus = iota // The zero value is a successful final result.
+	ToolResultRunning
+	ToolResultFailed
+)
+
 type ToolResult struct {
-	ID string
-
-	Kind ToolKind
-
-	IsError bool
+	ID     string
+	Kind   ToolKind
+	Status ToolResultStatus
 
 	// Execution is set on tool_search_output results to indicate "server"
 	// (hosted) or "client" (BYOT) execution.
@@ -125,6 +161,8 @@ type Part struct {
 	File *File
 }
 
+// Schema requests structured output. Nil Properties selects JSON object
+// mode. A schema name is only a label and never selects a format.
 type Schema struct {
 	Name        string
 	Description string

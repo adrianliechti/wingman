@@ -35,6 +35,89 @@ providers:
 	}
 }
 
+func TestModelDeclarationOrder(t *testing.T) {
+	cfg, err := parseTestConfig(t, `
+providers:
+  - type: openai-compatible
+    models:
+      gpt-4o:
+      gpt-4.1:
+        default: true
+  - type: openai-compatible
+    models: [gpt-4o-mini, gpt-4o, gpt-4.1-nano]
+routers:
+  team:
+    type: roundrobin
+    models: [pool]
+  pool:
+    type: roundrobin
+    models: [gpt-4o]
+agents:
+  writer:
+    type: assistant
+    model: team
+  editor:
+    type: assistant
+    model: pool
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var ids []string
+	for _, model := range cfg.Models() {
+		ids = append(ids, model.ID)
+	}
+	want := []string{"gpt-4o", "gpt-4.1", "gpt-4o-mini", "gpt-4.1-nano", "team", "pool", "writer", "editor"}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("listed models = %v, want %v", ids, want)
+	}
+	if got := cfg.CompletionModelID(""); got != "gpt-4.1" {
+		t.Fatalf("default model = %q, want gpt-4.1", got)
+	}
+}
+
+func TestModelVisibilityValidation(t *testing.T) {
+	for _, tc := range []struct{ config, want string }{
+		{`
+providers:
+  - type: openai-compatible
+    models:
+      gpt-4o:
+        visibility: private
+`, `model "gpt-4o": invalid visibility "private"`},
+		{`
+providers:
+  - type: openai-compatible
+    models: [gpt-4o]
+routers:
+  gpt-4o:
+    type: roundrobin
+    models: [gpt-4o]
+    visibility: internal
+`, `model "gpt-4o" has conflicting visibility "public" and "internal"`},
+	} {
+		_, err := parseTestConfig(t, tc.config)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("got %v, want error containing %q", err, tc.want)
+		}
+	}
+}
+
+func TestDefaultCompleterValidation(t *testing.T) {
+	const provider = "providers:\n  - type: openai-compatible\n    models: "
+	for _, tc := range []struct{ models, want string }{
+		{"{gpt-4o: {default: true}, gpt-4o-mini: {default: true}}", "both set default: true"},
+		{"{gpt-4o: {default: true, visibility: internal}}", "default requires public or hidden visibility"},
+		{"{text-embedding-3-small: {default: true}}", "default requires a completion model"},
+	} {
+		_, err := parseTestConfig(t, provider+tc.models)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("models %s: got %v, want error containing %q", tc.models, err, tc.want)
+		}
+	}
+}
+
 func TestDetectDecisionModels(t *testing.T) {
 	for _, tt := range []struct {
 		id   string
@@ -99,6 +182,7 @@ func TestDetectModelTypes(t *testing.T) {
 		{"openai", "gpt-6-luna", []ModelType{ModelTypeCompleter, ModelTypeDecider}},
 		{"openai", "gpt-6.2-astra", []ModelType{ModelTypeCompleter}},
 		{"openai", "gpt-6.2-sol", []ModelType{ModelTypeCompleter}},
+		{"openai", "gpt-6.3-astra", []ModelType{ModelTypeCompleter}},
 		{"openai", "gpt-6-sol", []ModelType{ModelTypeCompleter}},
 		{"openai-compatible", "gpt-6-luna", []ModelType{ModelTypeCompleter}},
 		{"openai-compatible", "whisper-large-v3", []ModelType{ModelTypeTranscriber}},
@@ -106,6 +190,11 @@ func TestDetectModelTypes(t *testing.T) {
 		{"openrouter", "thinkingmachines/inkling-2-small", []ModelType{ModelTypeCompleter}},
 		{"mistral", "voxtral-mini-transcribe", []ModelType{ModelTypeTranscriber}},
 		{"gemini", "gemini-3.5-transcribe", []ModelType{ModelTypeTranscriber}},
+		{"gemini", "gemini-transcribe-1", []ModelType{ModelTypeTranscriber}},
+		{"gemini", "gemini-transcribe-live-1", []ModelType{ModelTypeRealtime}},
+		{"gemini", "gemini-4-live", []ModelType{ModelTypeRealtime}},
+		{"gemini", "gemini-4-live-translate", []ModelType{ModelTypeRealtime}},
+		{"gemini", "gemini-nano-banana-3", []ModelType{ModelTypeRenderer}},
 		{"gemini", "lyria-3-clip-preview", []ModelType{ModelTypeSynthesizer}},
 		{"openai", "unknown-model", nil},
 	} {

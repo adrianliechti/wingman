@@ -14,12 +14,15 @@ import (
 )
 
 func TestCapabilities_FormatMatching(t *testing.T) {
-	capability := extractor.Capabilities{MediaTypes: []string{"application/pdf", "image/*"}, Extensions: []string{".pdf"}}
+	capability := extractor.Capabilities{MediaTypes: []string{"application/pdf", "image/*"}, Extensions: []string{".pdf", ".tar.gz"}}
 	for _, test := range []struct {
 		file extractor.File
 		want bool
 	}{
 		{extractor.File{Name: "REPORT.PDF"}, true},
+		{extractor.File{Name: "archive.TAR.GZ"}, true},
+		{extractor.File{Name: "archive.gz"}, false},
+		{extractor.File{Name: "archive.tar.gz/other"}, false},
 		{extractor.File{ContentType: "Application/PDF; charset=binary"}, true},
 		{extractor.File{ContentType: "image/png"}, true},
 		{extractor.File{Name: "report.txt", ContentType: "text/plain"}, false},

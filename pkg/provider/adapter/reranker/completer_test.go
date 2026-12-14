@@ -32,3 +32,21 @@ func TestRerankParsesFinalAnswerAfterJSONCommentary(t *testing.T) {
 		t.Fatalf("rankings = %+v", result)
 	}
 }
+
+func TestRerankLimits(t *testing.T) {
+	for _, r := range []provider.Reranker{FromCompleter("", nil), FromEmbedder("", nil)} {
+		for _, n := range []int{-1, 0} {
+			got, err := r.Rerank(t.Context(), "query", []string{"doc"}, &provider.RerankOptions{Limit: &n})
+			if len(got) != 0 || (err != nil) != (n < 0) {
+				t.Fatalf("%T limit %d: %v, %v", r, n, got, err)
+			}
+		}
+		if got, err := r.Rerank(t.Context(), "query", nil, nil); len(got) != 0 || err != nil {
+			t.Fatalf("%T empty input: %v, %v", r, got, err)
+		}
+	}
+	scores := []provider.Ranking{{Text: "low"}, {Text: "first", Score: 1}, {Text: "second", Score: 1}}
+	if got := topRankings(scores, 2); len(got) != 2 || got[0].Text != "first" || got[1].Text != "second" {
+		t.Fatalf("unstable scores: %v", got)
+	}
+}

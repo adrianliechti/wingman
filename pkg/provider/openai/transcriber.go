@@ -15,8 +15,8 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 
 	"github.com/google/uuid"
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/shared/constant"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/shared/constant"
 )
 
 var _ provider.Transcriber = (*Transcriber)(nil)

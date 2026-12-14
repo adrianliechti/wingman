@@ -10,7 +10,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 
 	"github.com/google/uuid"
-	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v4"
 )
 
 var _ provider.Synthesizer = (*Synthesizer)(nil)

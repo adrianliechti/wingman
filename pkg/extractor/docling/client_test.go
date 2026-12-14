@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -30,20 +31,23 @@ func TestExtractAsyncProtocol(t *testing.T) {
 			if req.Method != http.MethodPost {
 				t.Errorf("submission method = %s", req.Method)
 			}
-			reader, err := req.MultipartReader()
+			if err := req.ParseMultipartForm(1024); err != nil {
+				t.Fatal(err)
+			}
+			part, header, err := req.FormFile("files")
 			if err != nil {
 				t.Fatal(err)
 			}
-			part, err := reader.NextPart()
-			if err != nil {
-				t.Fatal(err)
-			}
+			defer part.Close()
 			data, err := io.ReadAll(part)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if part.FormName() != "files" || part.FileName() != "report.pdf" || string(data) != "input" {
+			if header.Filename != "report.pdf" || string(data) != "input" {
 				t.Error("invalid file upload")
+			}
+			if req.PostForm.Get("to_formats") != "md" || req.PostForm.Get("target_type") != "inbody" {
+				t.Errorf("conversion options = %v", req.PostForm)
 			}
 			response = `{"task_id":"job","task_status":"pending"}`
 		case "/v1/status/poll/job":
@@ -86,9 +90,16 @@ func TestExtractResponseErrors(t *testing.T) {
 	}{
 		{"submission HTTP error", "submit", `permission denied`, "permission denied", http.StatusForbidden},
 		{"missing task ID", "submit", `{}`, "missing task ID", http.StatusOK},
+		{"failed submission", "submit", `{"task_id":"job","task_status":"failure","failure":{"message":"queue unavailable"}}`, "queue unavailable", http.StatusOK},
 		{"poll HTTP error", "poll", `job missing`, "job missing", http.StatusNotFound},
 		{"failed task", "poll", `{"task_status":"failure"}`, "failure", http.StatusOK},
+		{"structured failure", "poll", `{"task_status":"failure","failure":{"message":"conversion timed out"},"error_message":"generic error"}`, "conversion timed out", http.StatusOK},
+		{"legacy failure", "poll", `{"task_status":"failure","error_message":"invalid source"}`, "invalid source", http.StatusOK},
+		{"missing poll status", "poll", `{}`, "task status", http.StatusOK},
+		{"skipped task", "poll", `{"task_status":"skipped"}`, "skipped", http.StatusOK},
 		{"result HTTP error", "result", `result missing`, "result missing", http.StatusNotFound},
+		{"failed outcome", "result", `{"kind":"TaskFailureResult","failure":{"message":"worker unavailable"}}`, "worker unavailable", http.StatusOK},
+		{"document error", "result", `{"status":"failure","errors":[{"error_message":"invalid document"}]}`, "invalid document", http.StatusOK},
 		{"missing document", "result", `{"status":"success"}`, "missing document", http.StatusOK},
 		{"failed conversion", "result", `{"status":"failure","document":{"md_content":"partial"}}`, "not successful", http.StatusOK},
 	} {
@@ -138,7 +149,7 @@ func TestAwaitTaskCancellationClosesPollResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if err := client.awaitTask(ctx, "job"); !errors.Is(err, context.Canceled) {
+	if err := client.awaitTask(ctx, TaskResult{TaskID: "job"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v", err)
 	}
 	if !body.closed || time.Since(start) > time.Second {
@@ -161,27 +172,94 @@ func TestReadDocumentJSONContent(t *testing.T) {
 	}
 }
 
-func TestExtractMediaTypeWithoutFilename(t *testing.T) {
-	client, err := New("https://docling.test", WithClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		reader, err := req.MultipartReader()
-		if err != nil {
-			t.Fatal(err)
+func TestExtractUploadFilename(t *testing.T) {
+	for _, tt := range []struct {
+		name, contentType, wantName, wantType string
+	}{
+		{"", "Application/PDF; charset=binary", "document.pdf", "application/pdf"},
+		{"", "Text/Plain; charset=utf-8", "document.txt", "text/plain"},
+		{"", "application/vnd.box.boxnote", "document.boxnote", "application/vnd.box.boxnote"},
+		{"", "audio/mp4", "document.m4a", "audio/mp4"},
+		{"", "video/mp4", "document.mp4", "video/mp4"},
+		{"upload", "message/rfc822", "upload.eml", "message/rfc822"},
+		{"blob.bin", "application/epub+zip", "blob.bin.epub", "application/epub+zip"},
+		{"DUMP.WIKI.GZ", "", "DUMP.WIKI.GZ", "application/octet-stream"},
+		{"events.ICS", "text/plain", "events.ICS", "text/plain"},
+	} {
+		t.Run(tt.wantName, func(t *testing.T) {
+			client, err := New("https://docling.test", WithClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var response string
+				switch req.URL.Path {
+				case "/v1/convert/file/async":
+					part, header, err := req.FormFile("files")
+					if err != nil {
+						t.Fatal(err)
+					}
+					part.Close()
+					if header.Filename != tt.wantName || header.Header.Get("Content-Type") != tt.wantType {
+						t.Errorf("upload headers = %v", header.Header)
+					}
+					response = `{"task_id":"job","task_status":"partial_success"}`
+				case "/v1/result/job":
+					response = `{"status":"partial_success","document":{"md_content":"extracted"},"errors":[{"error_message":"page skipped"}]}`
+				default:
+					t.Fatalf("unexpected path %s", req.URL.Path)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response))}, nil
+			})}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := extractor.File{Name: tt.name, ContentType: tt.contentType}
+			if !client.ExtractCapabilities().MaySupport(file) {
+				t.Fatal("file excluded by advertised capabilities")
+			}
+			result, err := client.Extract(t.Context(), file, nil)
+			if err != nil || result.Text != "extracted" {
+				t.Fatalf("result = %+v, error = %v", result, err)
+			}
+		})
+	}
+}
+
+func TestExtractUnsupported(t *testing.T) {
+	client := &Client{}
+	for _, file := range []extractor.File{{Name: "archive.gz"}, {ContentType: "application/octet-stream"}} {
+		if client.ExtractCapabilities().MaySupport(file) {
+			t.Errorf("advertised support for %+v", file)
 		}
-		part, err := reader.NextPart()
-		if err != nil {
-			t.Fatal(err)
+		if _, err := client.Extract(t.Context(), file, nil); !errors.Is(err, extractor.ErrUnsupported) {
+			t.Errorf("Extract(%+v) error = %v", file, err)
 		}
-		if part.FileName() != "document.pdf" || part.Header.Get("Content-Type") != "application/pdf" {
-			t.Errorf("upload headers = %v", part.Header)
-		}
-		return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader("stop after checking upload"))}, nil
-	})}))
+	}
+}
+
+func TestDoclingServeLive(t *testing.T) {
+	endpoint := os.Getenv("DOCLING_TEST_URL")
+	if endpoint == "" {
+		t.Skip("set DOCLING_TEST_URL to run against Docling Serve")
+	}
+	client, err := New(endpoint, WithToken(os.Getenv("DOCLING_SERVE_API_KEY")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = client.Extract(context.Background(), extractor.File{ContentType: "Application/PDF; charset=binary", Content: []byte("input")}, nil)
-	if err == nil || !strings.Contains(err.Error(), "stop after checking upload") {
-		t.Fatalf("error = %v", err)
+	const marker = "Wingman conversion check"
+	for _, file := range []extractor.File{
+		{ContentType: "text/plain", Content: []byte(marker)},
+		{Name: "message.eml", Content: []byte("From: sender@example.org\r\nTo: reader@example.org\r\nSubject: Example\r\nContent-Type: text/plain\r\n\r\n" + marker + "\r\n")},
+		{Name: "event.ics", Content: []byte("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Wingman//EN\r\nBEGIN:VEVENT\r\nUID:example\r\nDTSTAMP:20260101T120000Z\r\nDTSTART:20260102T120000Z\r\nSUMMARY:" + marker + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")},
+	} {
+		t.Run(file.Name+file.ContentType, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			doc, err := client.Extract(ctx, file, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(doc.Text, marker) {
+				t.Fatalf("missing marker in extracted content %q", doc.Text)
+			}
+		})
 	}
 }
 

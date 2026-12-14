@@ -3,7 +3,6 @@ package reranker
 import (
 	"context"
 	"encoding/json/v2"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -60,8 +59,9 @@ var rankingsSchema = &provider.Schema{
 }
 
 func (a *CompleterAdapter) Rerank(ctx context.Context, query string, texts []string, options *provider.RerankOptions) ([]provider.Ranking, error) {
-	if options == nil {
-		options = new(provider.RerankOptions)
+	limit, err := rankingLimit(len(texts), options)
+	if err != nil || limit == 0 {
+		return nil, err
 	}
 
 	var prompt strings.Builder
@@ -127,15 +127,5 @@ func (a *CompleterAdapter) Rerank(ctx context.Context, query string, texts []str
 		})
 	}
 
-	sort.SliceStable(results, func(i, j int) bool {
-		return results[i].Score > results[j].Score
-	})
-
-	if options.Limit != nil {
-		limit := min(*options.Limit, len(results))
-
-		results = results[:limit]
-	}
-
-	return results, nil
+	return topRankings(results, limit), nil
 }

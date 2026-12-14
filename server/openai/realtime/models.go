@@ -158,7 +158,9 @@ func newSessionConfig(defaults provider.RealtimeOptions) sessionConfig {
 		Instructions: defaults.Instructions,
 		Voice:        defaults.Output.Voice,
 
-		InputAudio:  defaults.Input.Audio,
+		// Use the wire rate even when a provider (e.g. Gemini) defaults to
+		// 16 kHz. A tools-only update must accept the advertised format.
+		InputAudio:  openAIAudioFormat(defaults.Input.Audio.Encoding),
 		OutputAudio: defaults.Output.Audio,
 
 		MaxTokens: defaults.MaxTokens,
@@ -899,8 +901,11 @@ func parseTools(data jsontext.Value) ([]provider.Tool, error) {
 		return nil, errors.New("tools must be an array")
 	}
 	for _, tool := range fields {
-		if err := validateObjectFields("realtime tool", tool, "type", "name", "description", "parameters"); err != nil {
+		if err := validateObjectFields("realtime tool", tool, "type", "name", "description", "parameters", "async"); err != nil {
 			return nil, err
+		}
+		if raw, ok := tool["async"]; ok && raw.Kind() != 't' && raw.Kind() != 'f' {
+			return nil, errors.New("realtime tool async must be a boolean")
 		}
 	}
 	var values []struct {
@@ -908,6 +913,7 @@ func parseTools(data jsontext.Value) ([]provider.Tool, error) {
 		Name        string         `json:"name"`
 		Description string         `json:"description"`
 		Parameters  map[string]any `json:"parameters"`
+		Async       *bool          `json:"async"`
 	}
 	if err := jsonutil.Unmarshal(data, &values); err != nil {
 		return nil, errors.New("tools must be an array")
@@ -929,6 +935,7 @@ func parseTools(data jsontext.Value) ([]provider.Tool, error) {
 			Name:        value.Name,
 			Description: value.Description,
 			Parameters:  value.Parameters,
+			Async:       value.Async,
 		})
 	}
 
@@ -985,6 +992,9 @@ func parseResponseInput(data jsontext.Value) ([]provider.Message, error) {
 			input = append(input, provider.Message{ID: item.ID, Role: provider.MessageRoleAssistant, Content: []provider.Content{provider.ToolCallContent(call)}})
 
 		case "function_call_output":
+			if item.Status == "running" || item.Status == "in_progress" {
+				return nil, errors.New("realtime function call output must be final")
+			}
 			result := provider.ToolResult{ID: item.CallID, Parts: []provider.Part{{Text: item.Output}}}
 			input = append(input, provider.Message{ID: item.ID, Role: provider.MessageRoleUser, Content: []provider.Content{provider.ToolResultContent(result)}})
 
@@ -1213,12 +1223,16 @@ func (c sessionConfig) object(id, model string) map[string]any {
 
 	tools := make([]map[string]any, 0, len(c.Tools))
 	for _, tool := range c.Tools {
-		tools = append(tools, map[string]any{
+		fn := map[string]any{
 			"type":        "function",
 			"name":        tool.Name,
 			"description": tool.Description,
 			"parameters":  tool.Parameters,
-		})
+		}
+		if tool.Async != nil {
+			fn["async"] = *tool.Async
+		}
+		tools = append(tools, fn)
 	}
 
 	result := map[string]any{

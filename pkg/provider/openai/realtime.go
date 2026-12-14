@@ -126,7 +126,7 @@ func isTranslationModel(model string) bool {
 }
 
 func (r *Realtime) RealtimeCapabilities() provider.RealtimeCapabilities {
-	return provider.RealtimeCapabilities{
+	caps := provider.RealtimeCapabilities{
 		TranscriptionOnly:   isTranscriptionModel(r.model),
 		TranslationOnly:     isTranslationModel(r.model),
 		SessionUpdates:      true,
@@ -135,13 +135,18 @@ func (r *Realtime) RealtimeCapabilities() provider.RealtimeCapabilities {
 		Interruption:        true,
 		InputActivityEvents: true,
 	}
+	// GPT Realtime accepts later outputs while the session continues.
+	// There is no per-function behavior field on the upstream socket.
+	if !caps.TranscriptionOnly && !caps.TranslationOnly && strings.HasPrefix(strings.ToLower(r.model), "gpt-realtime") {
+		caps.AsyncTools = provider.AsyncOnly
+	}
+	return caps
 }
 
 func (r *Realtime) Connect(ctx context.Context, options *provider.RealtimeOptions) (provider.RealtimeSession, error) {
 	resolved := mergeOpenAIRealtimeOptions(r.Defaults(), options)
-	transcription := isTranscriptionModel(r.model)
-	translation := isTranslationModel(r.model)
-	if err := validateOpenAIRealtimeOptions(resolved, transcription || translation); err != nil {
+	caps := r.RealtimeCapabilities()
+	if err := validateOpenAIRealtimeOptions(resolved, caps); err != nil {
 		return nil, err
 	}
 
@@ -173,17 +178,15 @@ func (r *Realtime) Connect(ctx context.Context, options *provider.RealtimeOption
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	session := &openAIRealtimeSession{
-		ctx:         sessionCtx,
-		cancel:      cancel,
-		conn:        conn,
-		events:      make(chan provider.RealtimeEvent, 128),
-		ready:       make(chan error, 1),
-		contents:    make(map[string]provider.RealtimeContentType),
-		transcripts: make(map[string]*strings.Builder),
-		translation: translation,
-	}
-	if transcription {
-		session.transcriptionModel = r.model
+		ctx:          sessionCtx,
+		cancel:       cancel,
+		conn:         conn,
+		events:       make(chan provider.RealtimeEvent, 128),
+		ready:        make(chan error, 1),
+		contents:     make(map[string]provider.RealtimeContentType),
+		transcripts:  make(map[string]*strings.Builder),
+		model:        r.model,
+		capabilities: caps,
 	}
 	go session.receive()
 
@@ -316,7 +319,11 @@ func mergeOpenAIRealtimeOptions(defaults provider.RealtimeOptions, options *prov
 	return result
 }
 
-func validateOpenAIRealtimeOptions(options provider.RealtimeOptions, inputOnly bool) error {
+func validateOpenAIRealtimeOptions(options provider.RealtimeOptions, caps provider.RealtimeCapabilities) error {
+	if err := caps.AsyncTools.Validate(options.Tools, options.History); err != nil {
+		return err
+	}
+	inputOnly := caps.TranscriptionOnly || caps.TranslationOnly
 	formats := map[string]provider.RealtimeAudioFormat{"input": options.Input.Audio}
 	if !inputOnly {
 		formats["output"] = options.Output.Audio
@@ -367,8 +374,8 @@ type openAIRealtimeSession struct {
 	uncommitted []string
 	incomplete  []string
 
-	transcriptionModel string
-	translation        bool
+	model        string
+	capabilities provider.RealtimeCapabilities
 }
 
 var _ provider.RealtimeSession = (*openAIRealtimeSession)(nil)
@@ -377,15 +384,15 @@ func (s *openAIRealtimeSession) Update(ctx context.Context, options *provider.Re
 	if options == nil {
 		return errors.New("openai realtime: session options are required")
 	}
-	if err := validateOpenAIRealtimeOptions(*options, s.transcriptionModel != "" || s.translation); err != nil {
+	if err := validateOpenAIRealtimeOptions(*options, s.capabilities); err != nil {
 		return err
 	}
 
 	session := openAISessionObject(*options)
-	if s.transcriptionModel != "" {
-		session = openAITranscriptionSessionObject(s.transcriptionModel, *options)
+	if s.capabilities.TranscriptionOnly {
+		session = openAITranscriptionSessionObject(s.model, *options)
 	}
-	if s.translation {
+	if s.capabilities.TranslationOnly {
 		session = openAITranslationSessionObject(*options)
 	}
 
@@ -598,7 +605,7 @@ func (s *openAIRealtimeSession) SendAudio(ctx context.Context, audio []byte) err
 		return nil
 	}
 	eventType := "input_audio_buffer.append"
-	if s.translation {
+	if s.capabilities.TranslationOnly {
 		eventType = "session.input_audio_buffer.append"
 	}
 	return s.send(ctx, map[string]any{
@@ -609,7 +616,7 @@ func (s *openAIRealtimeSession) SendAudio(ctx context.Context, audio []byte) err
 
 func (s *openAIRealtimeSession) CommitAudio(ctx context.Context) error {
 	eventType := "input_audio_buffer.commit"
-	if s.translation {
+	if s.capabilities.TranslationOnly {
 		// A translation has no turns: committing flushes the stream and ends it.
 		eventType = "session.close"
 	}
@@ -707,6 +714,9 @@ func (s *openAIRealtimeSession) Respond(ctx context.Context, options *provider.R
 	}
 	if options.MaxTokens != nil {
 		response["max_output_tokens"] = *options.MaxTokens
+	}
+	if err := s.capabilities.AsyncTools.Validate(options.Tools, options.Input); err != nil {
+		return err
 	}
 	if options.Tools != nil {
 		response["tools"] = openAITools(options.Tools)
@@ -972,7 +982,7 @@ func (s *openAIRealtimeSession) translate(data []byte) []provider.RealtimeEvent 
 		}
 		return []provider.RealtimeEvent{
 			{Type: provider.RealtimeEventContentStarted, ResponseID: value.ResponseID, ContentID: id, ItemID: value.ItemID, ContentType: provider.RealtimeContentTool, Role: provider.MessageRoleAssistant},
-			{Type: provider.RealtimeEventToolCall, ResponseID: value.ResponseID, ContentID: id, ItemID: value.ItemID, ToolCall: &provider.ToolCall{ID: value.CallID, Name: value.Name, Arguments: value.Arguments}},
+			{Type: provider.RealtimeEventToolCall, ResponseID: value.ResponseID, ContentID: id, ItemID: value.ItemID, ToolCall: &provider.ToolCall{ID: value.CallID, Name: value.Name, Arguments: value.Arguments, Async: s.capabilities.AsyncTools == provider.AsyncOnly}},
 			{Type: provider.RealtimeEventContentDone, ResponseID: value.ResponseID, ContentID: id, ItemID: value.ItemID, ContentType: provider.RealtimeContentTool},
 		}
 

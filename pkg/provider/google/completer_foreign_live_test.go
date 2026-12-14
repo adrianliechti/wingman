@@ -22,7 +22,7 @@ func TestComplete_LiveUnsignedToolReplay(t *testing.T) {
 	if key == "" {
 		t.Fatal("GEMINI_API_KEY is required")
 	}
-	c, err := NewCompleter("gemini-4-argon", WithToken(key))
+	c, err := NewCompleter("gemini-4-carbon", WithToken(key))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,8 +7,8 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 
-	"github.com/openai/openai-go/v3/azure"
-	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v4/azure"
+	"github.com/openai/openai-go/v4/option"
 )
 
 type Config struct {
@@ -93,23 +93,20 @@ func (c *Config) init() {
 func (c *Config) Options() []option.RequestOption {
 	c.init()
 
-	options := []option.RequestOption{
-		option.WithBaseURL(c.url),
-		option.WithHTTPClient(c.client),
-		option.WithMaxRetries(0), // Clients own retries unless explicitly configured.
+	options := []option.RequestOption{option.WithBaseURL(c.url)}
+	client := c.client
+	if c.token != "" {
+		endpoint, _ := url.Parse(c.url)
+		switch {
+		case c.isAzure():
+			options = append(options, option.WithHeader("Api-Key", c.token))
+		case endpoint != nil && endpoint.Scheme == "http" && endpoint.Host != "":
+			client = withHTTPBearer(client, endpoint.Host, c.token)
+		default:
+			options = append(options, option.WithAPIKey(c.token))
+		}
 	}
-
-	if c.isAzure() && c.token != "" {
-		options = append(options, option.WithHeader("Api-Key", c.token))
-	} else if c.token != "" {
-		options = append(options, option.WithAPIKey(c.token))
-	}
-
-	if c.maxRetries != nil {
-		options = append(options, option.WithMaxRetries(*c.maxRetries))
-	}
-
-	return options
+	return append(options, c.clientOptions(client)...)
 }
 
 // AzureOptions returns SDK request options using azure.WithEndpoint which
@@ -118,25 +115,48 @@ func (c *Config) Options() []option.RequestOption {
 // For non-Azure endpoints this falls back to Options().
 // Used by: Synthesizer, Transcriber, Renderer.
 func (c *Config) AzureOptions() []option.RequestOption {
-	c.init()
-
 	if !c.isAzure() {
 		return c.Options()
 	}
+	c.init()
 
-	options := []option.RequestOption{
-		option.WithHTTPClient(c.client),
-		azure.WithEndpoint(c.url, "2025-04-01-preview"),
-		option.WithMaxRetries(0),
-	}
-
+	options := append(c.clientOptions(c.client), azure.WithEndpoint(c.url, "2025-04-01-preview"))
 	if c.token != "" {
 		options = append(options, azure.WithAPIKey(c.token))
 	}
-
-	if c.maxRetries != nil {
-		options = append(options, option.WithMaxRetries(*c.maxRetries))
-	}
-
 	return options
+}
+
+func (c *Config) clientOptions(client *http.Client) []option.RequestOption {
+	retries := 0 // Clients own retries unless explicitly configured.
+	if c.maxRetries != nil {
+		retries = *c.maxRetries
+	}
+	return []option.RequestOption{option.WithHTTPClient(client), option.WithMaxRetries(retries)}
+}
+
+// The SDK requires HTTPS for its bearer auth. Explicit HTTP upstreams attach
+// the token in the configured transport and scope it to the original host.
+func withHTTPBearer(client *http.Client, host, token string) *http.Client {
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	configured := *client
+	configured.Transport = httpBearerTransport{next: transport, host: host, token: token}
+	return &configured
+}
+
+type httpBearerTransport struct {
+	next  http.RoundTripper
+	host  string
+	token string
+}
+
+func (t httpBearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme == "http" && strings.EqualFold(req.URL.Host, t.host) {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+t.token)
+	}
+	return t.next.RoundTrip(req)
 }

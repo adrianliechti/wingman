@@ -220,18 +220,11 @@ func toMessage(index int, m MessageParam) (*provider.Message, error) {
 			}))
 
 		case "tool_result":
-			// Tool result in user message
-			parts, err := toToolResultParts(path+".tool_result.content", block.Content)
-
+			output, err := toToolResult(path, block)
 			if err != nil {
 				return nil, err
 			}
-
-			result := provider.ToolResultContent(provider.ToolResult{
-				ID:      block.ToolUseID,
-				IsError: block.IsError,
-				Parts:   parts,
-			})
+			result := provider.ToolResultContent(output)
 			result.CacheControl = blockCacheControl(block.CacheControl)
 			content = append(content, result)
 
@@ -346,6 +339,40 @@ func toFile(source *BlockSource) (*provider.File, error) {
 	}
 
 	return file, nil
+}
+
+func toToolResult(path string, block ContentBlockParam) (provider.ToolResult, error) {
+	result := provider.ToolResult{ID: block.ToolUseID}
+	if block.Status != "" && block.IsError != nil {
+		return result, fmt.Errorf("%s: status and is_error are mutually exclusive", path)
+	}
+	parts, err := toToolResultParts(path+".tool_result.content", block.Content)
+	if err != nil {
+		return result, err
+	}
+	result.Parts = parts
+	status := block.Status
+	if block.IsError != nil && *block.IsError {
+		status = "failed"
+	}
+	switch status {
+	case "", "completed":
+	case "running":
+		result.Status = provider.ToolResultRunning
+	case "failed":
+		if len(parts) == 0 {
+			return result, fmt.Errorf("%s.content: a failed result requires error text", path)
+		}
+		for _, part := range parts {
+			if part.File != nil || part.Text == "" {
+				return result, fmt.Errorf("%s.content: a failed result requires error text", path)
+			}
+		}
+		result.Status = provider.ToolResultFailed
+	default:
+		return result, fmt.Errorf("%s.status: expected running, completed or failed", path)
+	}
+	return result, nil
 }
 
 func toToolResultParts(path string, content any) ([]provider.Part, error) {
@@ -467,6 +494,14 @@ func toTools(tools []ToolParam) ([]provider.Tool, error) {
 
 	for i, t := range tools {
 		switch {
+		case t.Type == "wait_20261101":
+			if t.Name != "wait" {
+				return nil, fmt.Errorf("tools.%d.name: wait_20261101 requires name wait", i)
+			}
+			result = append(result, provider.Tool{
+				Name: t.Name, Kind: provider.ToolKindWait, MaxWaitSeconds: t.MaxWaitSeconds,
+			})
+
 		case strings.Contains(t.Type, "_toolset_"):
 			// Tool collections require shared member identities and result types.
 			// Other backends cannot emulate this protocol as a legacy tool.
@@ -523,7 +558,7 @@ func toTools(tools []ToolParam) ([]provider.Tool, error) {
 
 		default:
 			return nil, fmt.Errorf(
-				"tools.%d: Input tag '%s' found using 'type' does not match any of the expected tags: 'custom', 'text_editor_*', 'computer_*', 'bash_*', 'tool_search_tool_*'",
+				"tools.%d: Input tag '%s' found using 'type' does not match any of the expected tags: 'custom', 'text_editor_*', 'computer_*', 'bash_*', 'tool_search_tool_*', 'wait_20261101'",
 				i, t.Type,
 			)
 		}

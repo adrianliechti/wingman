@@ -46,7 +46,7 @@ func TestResponsesLiveCrossProviderReplay(t *testing.T) {
 		return values[name]
 	}
 	client := &http.Client{Timeout: 90 * time.Second}
-	gemini, err := google.NewCompleter("gemini-4-argon", google.WithToken(key("GEMINI_API_KEY")), google.WithClient(client))
+	gemini, err := google.NewCompleter("gemini-4-carbon", google.WithToken(key("GEMINI_API_KEY")), google.WithClient(client))
 	if err != nil {
 		t.Fatal(err)
 	}

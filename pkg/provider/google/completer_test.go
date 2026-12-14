@@ -55,7 +55,7 @@ func TestComplete_InteractionRequest(t *testing.T) {
 			provider.ToolCallContent(provider.ToolCall{ID: "c1", Name: "lookup", Namespace: "weather", Arguments: `{"city":"Zurich"}`}),
 		}},
 		{Role: provider.MessageRoleUser, Content: []provider.Content{provider.ToolResultContent(provider.ToolResult{
-			ID: "c1", IsError: true, Parts: []provider.Part{{Text: `{"error":"unavailable"}`}, {File: &provider.File{Content: []byte("image"), ContentType: "image/png"}}},
+			ID: "c1", Status: provider.ToolResultFailed, Parts: []provider.Part{{Text: `{"error":"unavailable"}`}, {File: &provider.File{Content: []byte("image"), ContentType: "image/png"}}},
 		})}},
 		{Role: provider.MessageRoleUser, Content: []provider.Content{provider.FileContent(&provider.File{Content: []byte("pdf"), ContentType: "application/pdf"})}},
 	}
@@ -160,7 +160,7 @@ func TestConvertMessages_PreservesNumericArgumentsAndTextResults(t *testing.T) {
 	arguments := `{"id":9007199254740993,"decimal":0.1234567890123456789}`
 	steps, err := convertMessages([]provider.Message{
 		{Role: provider.MessageRoleAssistant, Content: []provider.Content{provider.ReasoningContent(provider.Reasoning{Signature: "sig"}), provider.ToolCallContent(provider.ToolCall{ID: "c1", Name: "lookup", Arguments: arguments})}},
-		{Role: provider.MessageRoleUser, Content: []provider.Content{provider.ToolResultContent(provider.ToolResult{ID: "c1", IsError: true, Parts: []provider.Part{{Text: "first"}, {Text: " second"}}})}},
+		{Role: provider.MessageRoleUser, Content: []provider.Content{provider.ToolResultContent(provider.ToolResult{ID: "c1", Status: provider.ToolResultFailed, Parts: []provider.Part{{Text: "first"}, {Text: " second"}}})}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -225,6 +225,8 @@ func TestConvertMessages_RejectsInvalidContent(t *testing.T) {
 		{{Role: provider.MessageRoleAssistant, Content: []provider.Content{provider.ToolCallContent(provider.ToolCall{ID: "c1", Name: "lookup", Arguments: `[1]`})}}},
 		{{Role: provider.MessageRoleAssistant, Content: []provider.Content{provider.ToolCallContent(provider.ToolCall{ID: "c1", Name: "lookup", Arguments: `{} {}`})}}},
 		{{Role: provider.MessageRoleUser, Content: []provider.Content{provider.FileContent(&provider.File{ContentType: "application/octet-stream", Content: []byte("binary")})}}},
+		{{Role: provider.MessageRoleUser, Content: []provider.Content{provider.FileContent(&provider.File{ContentType: "audio/pcm", Content: []byte{0, 1}})}}},
+		{{Role: provider.MessageRoleUser, Content: []provider.Content{provider.FileContent(&provider.File{ContentType: "audio/pcm;rate=16000;channels=2", Content: []byte{0, 1, 2, 3}})}}},
 		{{Role: provider.MessageRoleUser, Content: []provider.Content{provider.ToolResultContent(provider.ToolResult{ID: "c1", Parts: []provider.Part{{File: &provider.File{ContentType: "application/zip", Content: []byte("archive")}}}})}}},
 	} {
 		if _, err := convertMessages(messages); err == nil {

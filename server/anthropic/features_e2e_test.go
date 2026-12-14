@@ -19,6 +19,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/google"
 	"github.com/adrianliechti/wingman/pkg/provider/openai"
 	"github.com/adrianliechti/wingman/pkg/provider/xai"
+	"github.com/adrianliechti/wingman/pkg/router"
 	"github.com/adrianliechti/wingman/server/openai/responses"
 	"github.com/adrianliechti/wingman/test/harness"
 
@@ -180,9 +181,6 @@ func TestDefaultThinkingE2E(t *testing.T) {
 }
 
 func TestEffortAndStrictToolsAcrossProvidersE2E(t *testing.T) {
-	t.Setenv("AWS_ACCESS_KEY_ID", "test")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
-	t.Setenv("AWS_REGION", "us-east-1")
 	for _, backend := range []string{"claude", "claude-fallback", "responses", "chat", "gemini", "xai", "bedrock"} {
 		for _, api := range []string{"messages", "responses"} {
 			t.Run(backend+"/"+api, func(t *testing.T) {
@@ -313,7 +311,7 @@ func featureBackend(t *testing.T, backend string, capture func(*http.Request, ma
 	t.Helper()
 	wire := claudeFeatureStream
 	switch backend {
-	case "responses", "xai":
+	case "responses", "responses-legacy", "xai":
 		wire = responsesFeatureStream
 	case "chat":
 		wire = "data: {\"id\":\"chatcmpl_test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
@@ -352,14 +350,18 @@ data: {"event_type":"interaction.completed","interaction":{"id":"int_test","stat
 	var p provider.Completer
 	var err error
 	switch backend {
-	case "claude", "claude-fallback":
+	case "claude", "claude-fallback", "claude-legacy":
 		model := "claude-opus-5"
 		if backend == "claude-fallback" {
 			model = "claude-sonnet-4-6"
+		} else if backend == "claude-legacy" {
+			model = "claude-opus-4-1"
 		}
 		p, err = anthropic.NewCompleter("https://upstream.invalid", model, anthropic.WithClient(client))
 	case "responses":
 		p, err = openai.NewResponder("https://upstream.invalid", "gpt-6-astra", openai.WithClient(client))
+	case "responses-legacy":
+		p, err = openai.NewResponder("https://upstream.invalid", "gpt-4o", openai.WithClient(client))
 	case "chat":
 		p, err = openai.NewCompleter("https://upstream.invalid", "gpt-6-astra", openai.WithClient(client))
 	case "gemini":
@@ -367,10 +369,234 @@ data: {"event_type":"interaction.completed","interaction":{"id":"int_test","stat
 	case "xai":
 		p, err = xai.NewCompleter("grok-4", xai.WithToken("test"), xai.WithClient(client))
 	case "bedrock":
+		t.Setenv("AWS_ACCESS_KEY_ID", "test")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+		t.Setenv("AWS_REGION", "us-east-1")
 		p, err = bedrock.NewCompleter("anthropic.claude-opus-4-6-v1", bedrock.WithClient(client))
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	return p
+}
+
+func TestToolSearchFailureReplay(t *testing.T) {
+	var payload map[string]any
+	router := featureRouter(featureBackend(t, "responses", func(_ *http.Request, body map[string]any) { payload = body }))
+	rec := featurePost(t, router, "/responses", map[string]any{
+		"model": "target",
+		"input": []any{
+			map[string]any{"type": "tool_search_call", "call_id": "search", "execution": "client", "arguments": map[string]any{}},
+			map[string]any{"type": "tool_search_output", "call_id": "search", "execution": "client", "status": "incomplete", "tools": []any{}},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	output := payload["input"].([]any)[1].(map[string]any)
+	tools, ok := output["tools"].([]any)
+	if output["status"] != "incomplete" || !ok || len(tools) != 0 {
+		t.Fatalf("lost incomplete search on replay: %v", output)
+	}
+}
+
+func TestToolSearchDeclarationRouting(t *testing.T) {
+	body := map[string]any{
+		"model": "target", "input": "Look it up.",
+		"tools": []any{
+			map[string]any{"type": "tool_search", "execution": "server"},
+			map[string]any{"type": "function", "name": "lookup", "defer_loading": true, "parameters": map[string]any{"type": "object"}},
+			map[string]any{"type": "function", "name": "ping", "parameters": map[string]any{"type": "object"}},
+		},
+	}
+	for _, backend := range []string{"responses", "responses-legacy", "claude", "claude-legacy", "gemini", "bedrock", "chat", "xai"} {
+		t.Run(backend, func(t *testing.T) {
+			var wire []byte
+			router := featureRouter(featureBackend(t, backend, func(_ *http.Request, b map[string]any) { wire, _ = json.Marshal(b) }))
+			rec := featurePost(t, router, "/responses", body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("tool search: %d %s", rec.Code, rec.Body)
+			}
+			native := backend == "responses" || backend == "claude"
+			if !bytes.Contains(wire, []byte("lookup")) || bytes.Contains(wire, []byte("tool_search")) != native || bytes.Contains(wire, []byte("defer_loading")) != native {
+				t.Fatalf("unexpected search declaration: %s", wire)
+			}
+		})
+	}
+}
+
+func TestAsyncToolDeclarationRouting(t *testing.T) {
+	body := map[string]any{
+		"model": "target", "input": "Look it up.",
+		"tools": []any{map[string]any{"type": "function", "name": "lookup", "async": true, "parameters": map[string]any{"type": "object"}}},
+	}
+	for _, backend := range []string{"responses", "claude", "gemini", "bedrock", "chat", "xai"} {
+		t.Run(backend, func(t *testing.T) {
+			var payload map[string]any
+			router := featureRouter(featureBackend(t, backend, func(_ *http.Request, b map[string]any) { payload = b }))
+			rec := featurePost(t, router, "/responses", body)
+			if rec.Code != http.StatusOK || payload == nil {
+				t.Fatalf("tool declaration: %d %s", rec.Code, rec.Body)
+			}
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(raw, []byte("lookup")) || bytes.Contains(raw, []byte(`"async":true`)) != (backend == "responses") {
+				t.Fatalf("unexpected upstream declaration: %s", raw)
+			}
+		})
+	}
+}
+
+func TestAsyncToolHistory(t *testing.T) {
+	var payload map[string]any
+	router := featureRouter(featureBackend(t, "claude", func(_ *http.Request, body map[string]any) { payload = body }))
+	var request map[string]any
+	if err := json.Unmarshal([]byte(`{
+		"model":"target","max_tokens":512,
+		"tools":[{"name":"build","input_schema":{"type":"object"}},{"name":"wait","type":"wait_20261101","max_wait_seconds":60}],
+		"messages":[
+			{"role":"user","content":"Build it."},
+			{"role":"assistant","content":[{"type":"tool_use","id":"job","name":"build","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"job","status":"running","content":"Started"}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"w1","name":"wait","input":{"timeout_seconds":10}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"w1","content":"Progress"},{"type":"tool_result","tool_use_id":"job","status":"running","content":"50%"}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"w2","name":"wait","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"w2","content":"Done"},{"type":"tool_result","tool_use_id":"job","status":"failed","content":"Build failed"}]}
+		]
+	}`), &request); err != nil {
+		t.Fatal(err)
+	}
+	rec := featurePost(t, router, "/messages", request)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	wait := payload["tools"].([]any)[1].(map[string]any)
+	if wait["type"] != "wait_20261101" || wait["name"] != "wait" || wait["max_wait_seconds"] != float64(60) {
+		t.Fatalf("unexpected wait declaration: %v", wait)
+	}
+	messages := payload["messages"].([]any)
+	for i, id := range map[int]string{2: "", 4: "w1", 6: "w2"} {
+		parts := messages[i].(map[string]any)["content"].([]any)
+		if id != "" && parts[0].(map[string]any)["tool_use_id"] != id {
+			t.Fatalf("lost wait result: %v", parts)
+		}
+		result := parts[len(parts)-1].(map[string]any)
+		if result["tool_use_id"] != "job" || (i < 6 && (result["status"] != "running" || result["is_error"] != nil)) || (i == 6 && result["is_error"] != true) {
+			t.Fatalf("unexpected job result: %v", result)
+		}
+	}
+	for _, backend := range []string{"claude-fallback", "gemini", "bedrock", "chat", "responses", "xai"} {
+		t.Run(backend, func(t *testing.T) {
+			var upstream []byte
+			other := featureRouter(featureBackend(t, backend, func(_ *http.Request, body map[string]any) {
+				upstream, _ = json.Marshal(body)
+			}))
+			if rec := featurePost(t, other, "/messages", request); rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body)
+			}
+			if bytes.Contains(upstream, []byte("wait_20261101")) || bytes.Contains(upstream, []byte(`"status":"running"`)) {
+				t.Fatalf("leaked Claude-specific fields: %s", upstream)
+			}
+			for _, want := range []string{"timeout_seconds", "Started", "50%", "Build failed", "w1", "w2"} {
+				if !bytes.Contains(upstream, []byte(want)) {
+					t.Errorf("missing %s: %s", want, upstream)
+				}
+			}
+		})
+	}
+}
+
+// A Responses client keeps the same model alias throughout. The primary
+// handles the call and its result. The intervening turn fails over before
+// streaming, so the fallback must receive the original async conversation.
+func TestAsyncToolFailover(t *testing.T) {
+	const callStream = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_call","type":"message","role":"assistant","model":"claude-opus-5","content":[],"usage":{"input_tokens":20,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_lookup","name":"lookup","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	var attempts []string
+	client := &http.Client{Transport: featureTransport(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		attempts = append(attempts, string(data))
+		stream := callStream
+		switch len(attempts) {
+		case 2:
+			return &http.Response{StatusCode: 503, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"api_error","message":"temporarily unavailable"}}`)), Request: r}, nil
+		case 3:
+			stream = claudeFeatureStream
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream)), Request: r}, nil
+	})}
+	primary, err := anthropic.NewCompleter("https://upstream.invalid", "claude-opus-5", anthropic.WithClient(client), anthropic.WithMaxRetries(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retry map[string]any
+	fallback := featureBackend(t, "responses", func(_ *http.Request, body map[string]any) { retry = body })
+	route, err := router.NewCompleter([]provider.Completer{primary, fallback}, func(candidates []int, _ []*router.ProviderStats) int {
+		return candidates[0]
+	}, router.WithDistinctMembers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := featureRouter(route)
+	history := []any{map[string]any{"role": "user", "content": "Look it up."}}
+	send := func() []any {
+		t.Helper()
+		rec := featurePost(t, handler, "/responses", map[string]any{
+			"model": "target", "input": history,
+			"tools": []any{map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}, "async": true}},
+		})
+		if rec.Code != 200 {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body)
+		}
+		var reply struct {
+			Output []any `json:"output"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil || len(reply.Output) == 0 {
+			t.Fatalf("missing response output: %s", rec.Body)
+		}
+		history = append(history, reply.Output...)
+		return reply.Output
+	}
+	call := send()[0].(map[string]any)
+	if call["async"] != true || call["call_id"] != "toolu_lookup" {
+		t.Fatalf("missing async call: %v", call)
+	}
+	history = append(history, map[string]any{"role": "user", "content": "Any news?"})
+	send()
+	if len(attempts) != 2 || !strings.Contains(attempts[1], "still running") || retry == nil {
+		t.Fatalf("expected failover with a pending call: %v %v", attempts, retry)
+	}
+	input := retry["input"].([]any)
+	if retry["tools"].([]any)[0].(map[string]any)["async"] != true || input[1].(map[string]any)["async"] != true || len(input) != 3 {
+		t.Fatalf("adaptation leaked to the fallback: %v", retry)
+	}
+	history = append(history, map[string]any{"type": "function_call_output", "call_id": call["call_id"], "output": "SAPPHIRE"})
+	send()
+	if len(attempts) != 3 || strings.Count(attempts[2], "SAPPHIRE") != 1 || !strings.Contains(attempts[2], `"tool_use_id":"toolu_lookup"`) || strings.Contains(attempts[2], "still running") {
+		t.Fatalf("lost or duplicated late result: %v", attempts)
+	}
 }

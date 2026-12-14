@@ -18,7 +18,7 @@ func (cfg *Config) RegisterTranscriber(id string, p provider.Transcriber) {
 		cfg.transcriber = make(map[string]provider.Transcriber)
 	}
 
-	if _, ok := cfg.transcriber[""]; !ok {
+	if _, ok := cfg.transcriber[""]; !ok && !cfg.isInternalModel(id) {
 		cfg.transcriber[""] = p
 	}
 

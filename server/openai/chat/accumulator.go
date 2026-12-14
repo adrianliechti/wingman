@@ -69,7 +69,9 @@ func NewStreamingAccumulator(model string, handler StreamEventHandler) *Streamin
 
 // Add processes a completion chunk and emits appropriate events
 func (s *StreamingAccumulator) Add(c provider.Completion) error {
-	s.accumulator.Add(c)
+	if err := s.accumulator.AddStream(c); err != nil {
+		return err
+	}
 	if c.Tier != "" {
 		s.tier = c.Tier
 	}

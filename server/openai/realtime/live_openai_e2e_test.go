@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/wingman/config"
+	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/openai"
 	"github.com/adrianliechti/wingman/server/openai/realtime"
 
@@ -399,13 +400,17 @@ func startOpenAIAdapter(t *testing.T, settings liveSettings) (liveTarget, func()
 	if err != nil {
 		t.Fatalf("create OpenAI realtime provider: %v", err)
 	}
+	return startRealtimeAdapter(t, settings.realtimeModel, upstream)
+}
+
+func startRealtimeAdapter(t *testing.T, model string, upstream provider.Realtime) (liveTarget, func()) {
+	t.Helper()
 	cfg := &config.Config{}
-	cfg.RegisterRealtime(settings.realtimeModel, upstream)
+	cfg.RegisterRealtime(model, upstream)
 	router := chi.NewRouter()
-	realtime.New(cfg).Attach(router)
+	router.Route("/v1", realtime.New(cfg).Attach)
 	server := httptest.NewServer(router)
-	target := "ws" + strings.TrimPrefix(server.URL, "http") + "/realtime?model=" + url.QueryEscape(settings.realtimeModel)
-	return liveTarget{name: "wingman-adapter", url: target}, server.Close
+	return liveTarget{name: model, url: openAIWebSocketURL(t, server.URL+"/v1", model)}, server.Close
 }
 
 func loadOrSynthesizeAudio(t *testing.T, settings liveSettings, pathEnv, phrase string) []byte {
@@ -674,17 +679,7 @@ func assertToolPartialOrder(t *testing.T, label string, events []map[string]any)
 	created := firstLiveEvent(events, "response.created")
 	argumentsDone := firstLiveEvent(events, "response.function_call_arguments.done")
 	responseDone := firstLiveEvent(events, "response.done")
-	toolItemDone := -1
-	for index, event := range events {
-		if event["type"] != "response.output_item.done" {
-			continue
-		}
-		item, _ := event["item"].(map[string]any)
-		if item["type"] == "function_call" {
-			toolItemDone = index
-			break
-		}
-	}
+	toolItemDone := slices.IndexFunc(events, liveToolDone)
 	if created < 0 || argumentsDone < 0 || toolItemDone < 0 || responseDone < 0 {
 		t.Errorf("%s: incomplete tool lifecycle: %v", label, liveEventTypes(events))
 		return
@@ -692,6 +687,11 @@ func assertToolPartialOrder(t *testing.T, label string, events []map[string]any)
 	if !(created < argumentsDone && argumentsDone < toolItemDone && toolItemDone < responseDone) {
 		t.Errorf("%s: want response.created < function arguments done < function item done < response.done; types=%v", label, liveEventTypes(events))
 	}
+}
+
+func liveToolDone(event map[string]any) bool {
+	item, _ := event["item"].(map[string]any)
+	return event["type"] == "response.output_item.done" && item["type"] == "function_call"
 }
 
 func assertTranscriptContains(t *testing.T, label string, events []map[string]any, alternatives ...string) {
@@ -848,7 +848,7 @@ func requiredEnv(t *testing.T, name string) string {
 	t.Helper()
 	value := os.Getenv(name)
 	if value == "" {
-		t.Fatalf("%s is required when WINGMAN_REALTIME_LIVE_E2E=1", name)
+		t.Fatalf("%s is required for this live test", name)
 	}
 	return value
 }

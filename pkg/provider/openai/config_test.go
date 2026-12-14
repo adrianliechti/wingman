@@ -9,8 +9,44 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 
-	sdk "github.com/openai/openai-go/v3"
+	sdk "github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
 )
+
+func TestSDKBearerAuthOnConfiguredHTTPUpstream(t *testing.T) {
+	const endpoint = "http://models.internal:8080/v1/"
+	for _, tc := range []struct {
+		endpoint string
+		auth     string
+	}{
+		{endpoint, "Bearer test"},
+		{"http://other.internal:8080/v1/", ""},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			cfg := &Config{url: endpoint, token: "test", client: &http.Client{
+				Transport: responderLifecycleTransport(func(r *http.Request) (*http.Response, error) {
+					if got := r.URL.String(); got != tc.endpoint+"models" {
+						t.Errorf("request URL = %q, want %q", got, tc.endpoint+"models")
+					}
+					if got := r.Header.Get("Authorization"); got != tc.auth {
+						t.Errorf("Authorization = %q, want %q", got, tc.auth)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[]}`)),
+						Request:    r,
+					}, nil
+				}),
+			}}
+			service := sdk.NewModelService(cfg.Options()...)
+			_, err := service.List(t.Context(), option.WithBaseURL(tc.endpoint))
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestSDKRetries(t *testing.T) {
 	for _, endpoint := range []string{"https://api.openai.com/v1", "https://example.openai.azure.com"} {
