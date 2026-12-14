@@ -862,6 +862,8 @@ The suite checks images, structured output, usage, termination and all 30 ordere
 
 Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY` in the environment or the project's `.env`. Bedrock needs `AWS_REGION` and either `AWS_BEARER_TOKEN_BEDROCK` or AWS access key environment variables. Override a model with `WINGMAN_LIVE_<PROVIDER>_MODEL`, for example `WINGMAN_LIVE_BEDROCK_MODEL` for a regional inference profile.
 
+`task test:hard` also makes **paid requests**, against a running Wingman at `WINGMAN_BASE_URL` (default `http://localhost:4242/v1`). Each scenario runs on the client API's reference model and on Wingman with every backend: parallel calls, tool loops, forced tool choice, truncation, streaming reassembly and model switches. The client tool loops execute every text editor, `apply_patch`, shell, bash, computer, custom tool and tool search call against a simulated workspace and screen, so a translation error shows up as a wrong file or answer. A missing `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` skips that client API. Set `TEST_OPENAI_MODELS`, `TEST_ANTHROPIC_MODELS` or `TEST_GEMINI_MODELS` to a comma-separated list of Wingman models to change the backends.
+
 ### Web Access (Search · Scrape · Research)
 
 Web access comes in three flavours. A **searcher** returns result lists, a **scraper** fetches and cleans a single URL, and a **researcher** runs a full multi-step research loop. Each is referenced by name from `tools` (see [Tools & Function Calling](#tools--function-calling)).

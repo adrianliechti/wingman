@@ -5,6 +5,8 @@ import (
 	"iter"
 	"net/http/httptest"
 	"os/exec"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/adrianliechti/wingman/config"
@@ -12,6 +14,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/server/anthropic"
 	"github.com/adrianliechti/wingman/test/harness"
+	"github.com/adrianliechti/wingman/test/harness/cliweb"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -53,4 +56,27 @@ func TestClaudeCodeOfflineTrailingSignature(t *testing.T) {
 		t.Errorf("trailing signature displaced the answer: %q", answer)
 	}
 	checkExchanges(t, exchanges, "claude-sonnet-4-6")
+}
+
+func TestClaudeCodeOfflineWebSearch(t *testing.T) {
+	binary, err := exec.LookPath("claude")
+	if err != nil {
+		t.Skip("Claude Code is not installed")
+	}
+	const model = "claude-sonnet-5-5"
+	for _, tc := range []struct{ name, want, block string }{{"success", "SAPPHIRE", "web_search_result"}, {"error", "AMBER", "web_search_tool_result_error"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := cliweb.New(t, model, tc.name == "error")
+			answer, exchanges, _ := runClaudeWithOptions(t, binary, endpoint, model, "Use WebSearch for orchid and report the receipt.", "WebSearch", "", claudeRunOptions{webTools: true})
+			names := checkExchanges(t, exchanges, model)
+			if answer != tc.want || !slices.Contains(names, "WebSearch") {
+				t.Errorf("got %q with tools %v", answer, names)
+			}
+			if !slices.ContainsFunc(exchanges, func(x exchange) bool {
+				return strings.Contains(x.Request, `"web_search_`) && strings.Contains(x.Response, `"server_tool_use"`) && strings.Contains(x.Response, `"`+tc.block+`"`)
+			}) {
+				t.Error("missing nested hosted search exchange")
+			}
+		})
+	}
 }

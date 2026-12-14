@@ -18,7 +18,7 @@ func TestResponderRejectsInvalidImageDetail(t *testing.T) {
 		provider.ToolResultContent(provider.ToolResult{ID: "c", Kind: provider.ToolKindCustom, Parts: []provider.Part{{File: file}}}),
 	} {
 		input := []provider.Message{{Role: provider.MessageRoleUser, Content: []provider.Content{content}}}
-		if _, err := responder.convertResponsesInput(input, false); err == nil {
+		if _, err := responder.convertResponsesInput(input); err == nil {
 			t.Fatal("accepted invalid image detail")
 		}
 	}

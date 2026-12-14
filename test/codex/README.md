@@ -77,8 +77,9 @@ tool. The actual model name is preserved in API requests. The suite validates
 this explicit fixture configuration.
 
 Runs use ephemeral sessions, no approval prompts, and a workspace sandbox for
-edits (read-only for text). Shell network access, login shell startup, web
-search, apps, hooks, subagents, remote plugins, and telemetry are disabled.
+edits (read-only for text). Shell network access, login shell startup, apps,
+hooks, subagents, remote plugins, and telemetry are disabled. Only search
+scenarios enable web search.
 Pin the CLI version in CI; the suite logs the installed version.
 
 Each run retains `config/config.toml`, `config/models.json`, `stdout.jsonl`,
@@ -92,6 +93,10 @@ the installed CLI against scripted text, read/edit, and project-repair APIs
 when available. These offline tests make no paid provider calls. The project
 test exercises a real failing command, a patch across two files, and a passing
 rerun; negative validator tests reject missing or unsuccessful repair steps.
+
+`TestCodexOfflineWebSearch` runs Codex with `web_search = "live"` against
+Wingman with a scripted model and local searcher. It requires a CLI search
+event, the correct completed or failed Responses item and the final answer.
 
 The suite covers bounded, single-session workflows. Resume, compaction, and
 long-running interactive sessions are not exercised.

@@ -90,7 +90,7 @@ func TestScrubMessages_ToolIDSignatures(t *testing.T) {
 		t.Errorf("expected plain tool call ID unchanged, got %q", got)
 	}
 
-	// A hosted search ID is scoped to its realm; the member decides.
+	// The tool adapter strips legacy signatures when it converts this pair.
 	searchID := "wmts_" + base64.RawURLEncoding.EncodeToString([]byte(`{"ID":"call_3","Call":"a","Result":"b","Realm":"gemini"}`))
 	search := ScrubMessages([]provider.Message{
 		{
@@ -103,7 +103,7 @@ func TestScrubMessages_ToolIDSignatures(t *testing.T) {
 	})
 
 	if call, res := search[0].Content[0].ToolCall, search[0].Content[1].ToolResult; call.ID != searchID || res.ID != searchID {
-		t.Errorf("expected the scoped search ID to survive, got %q and %q", call.ID, res.ID)
+		t.Errorf("expected the legacy ID to survive routing, got %q and %q", call.ID, res.ID)
 	}
 
 	// The originals must not be mutated.

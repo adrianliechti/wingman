@@ -95,10 +95,6 @@ func TestCustomFreeformGrammarToolPassesThroughToProvider(t *testing.T) {
 	}
 }
 
-// TestApplyPatchCustomToolCarriesFormat asserts that apply_patch registered
-// as custom dispatches as text_editor and keeps its Format — the marker that
-// lets providers with a native custom tool pass the freeform declaration
-// through so multi-file envelopes survive verbatim.
 func TestApplyPatchCustomToolCarriesFormat(t *testing.T) {
 	completer := &capturingCompleter{}
 	cfg := &config.Config{Policy: noop.New()}
@@ -121,8 +117,8 @@ func TestApplyPatchCustomToolCarriesFormat(t *testing.T) {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	tool := completer.gotOptions.Tools[0]
-	if tool.Kind != provider.ToolKindTextEditor {
-		t.Fatalf("expected apply_patch custom → ToolKindTextEditor, got %q", tool.Kind)
+	if tool.Kind != provider.ToolKindCustom {
+		t.Fatalf("expected apply_patch custom → ToolKindCustom, got %q", tool.Kind)
 	}
 	if tool.Format == nil || tool.Format.Type != "grammar" {
 		t.Fatalf("expected grammar Format to survive for the freeform apply_patch declaration, got %+v", tool.Format)

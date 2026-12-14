@@ -1,9 +1,11 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"strings"
 
+	"github.com/adrianliechti/wingman/pkg/policy"
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/google"
 	"github.com/adrianliechti/wingman/pkg/provider/openai"
@@ -25,6 +27,22 @@ func (cfg *Config) Decider(id string) (string, provider.Decider, error) {
 		return "", nil, errors.New("no decision model configured")
 	}
 	return "", nil, errors.New("decision model not found: " + id)
+}
+
+// ToolDecider selects the ordinary default decision model only when the
+// request can use it. A caller without access still gets local discovery.
+func (cfg *Config) ToolDecider(ctx context.Context, tools []provider.Tool) provider.Decider {
+	for _, t := range tools {
+		if t.Kind != provider.ToolKindToolSearch || t.Execution == "client" || t.Name == "tool_search_tool_regex" {
+			continue
+		}
+		id, d, err := cfg.Decider("")
+		if err == nil && cfg.Policy.Verify(ctx, policy.ResourceModel, id, policy.ActionAccess) == nil {
+			return d
+		}
+		break
+	}
+	return nil
 }
 
 func createDecider(cfg providerConfig, model modelContext) (provider.Decider, error) {

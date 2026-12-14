@@ -107,12 +107,14 @@ stream_idle_timeout_ms = 60000
 shell_tool = %t
 unified_exec = true
 shell_snapshot = false
-multi_agent = false
 apps = false
 remote_plugin = false
 hooks = false
 enable_request_compression = false
 skill_mcp_dependency_install = false
+
+[agents]
+enabled = false
 
 [shell_environment_policy]
 inherit = "core"

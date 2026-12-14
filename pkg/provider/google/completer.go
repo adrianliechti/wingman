@@ -9,7 +9,6 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/adapter"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
 	"google.golang.org/genai/interactions/models/operations"
 	"google.golang.org/genai/interactions/retry"
@@ -32,9 +31,7 @@ func NewCompleter(model string, options ...Option) (*Completer, error) {
 // Complete uses stateless Interactions requests. Wingman owns the history, so
 // requests disable storage and replay the full sequence of input/output steps.
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	protocol := adapter.Protocol{MediaOutput: true}
-	protocol.Tools.NativeSearch = nativeToolSearch(c.model, messages, options)
-	return protocol.Complete(ctx, messages, options, c.complete)
+	return adapter.Protocol{MediaOutput: true}.Complete(ctx, messages, options, c.complete)
 }
 
 func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
@@ -65,7 +62,7 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 			return
 		}
 
-		state := newInteractionState(c.model, toolsearch.WithDiscovered(messages, options))
+		state := newInteractionState(c.model, options)
 		if response.Interaction != nil {
 			result := response.Interaction
 			state.setIdentity(value(result.ID), string(value(result.Model)))

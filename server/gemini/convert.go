@@ -12,6 +12,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/google"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
 	"github.com/adrianliechti/wingman/pkg/tool"
 	"github.com/adrianliechti/wingman/server/files"
 )
@@ -271,6 +272,38 @@ func toJSONString(v any) (string, error) {
 	return string(data), nil
 }
 
+func requestTools(tools []*Tool, strict bool) ([]provider.Tool, error) {
+	result := toTools(tools, strict)
+	seen := false
+	for _, t := range tools {
+		if t == nil || t.ComputerUse == nil {
+			continue
+		}
+		c := t.ComputerUse
+		if seen || len(t.FunctionDeclarations) > 0 || t.GoogleSearch != nil || t.URLContext != nil {
+			return nil, fmt.Errorf("expected one standalone computerUse declaration")
+		}
+		seen = true
+		if c.EnablePromptInjectionDetection || len(c.DisabledSafetyPolicies) > 0 {
+			return nil, fmt.Errorf("native computerUse safety policy configuration is unavailable")
+		}
+		members, err := computeruse.Gemini(c.Environment, c.ExcludedPredefinedFunctions)
+		if err != nil {
+			return nil, err
+		}
+		if len(members) == 0 {
+			return nil, fmt.Errorf("computerUse requires at least one predefined function")
+		}
+		for _, m := range members {
+			if slices.ContainsFunc(result, func(t provider.Tool) bool { return t.Name == m.Name }) {
+				return nil, fmt.Errorf("exclude computerUse function %q before redefining it", m.Name)
+			}
+		}
+		result = append(result, members...)
+	}
+	return result, nil
+}
+
 func toTools(tools []*Tool, strict bool) []provider.Tool {
 	var result []provider.Tool
 
@@ -323,7 +356,8 @@ func filePart(file *provider.File) *Part {
 	return &Part{InlineData: &Blob{MimeType: file.ContentType, Data: base64.StdEncoding.EncodeToString(file.Content)}}
 }
 
-func toCandidate(content []provider.Content, finish FinishReason) *Candidate {
+func toCandidate(content []provider.Content, finish FinishReason, tools ...provider.Tool) *Candidate {
+	computer := slices.ContainsFunc(tools, func(t provider.Tool) bool { return t.Dialect == computeruse.DialectGemini })
 	var parts []*Part
 
 	var pendingSig []byte
@@ -395,6 +429,22 @@ func toCandidate(content []provider.Content, finish FinishReason) *Candidate {
 				}
 			}
 
+			if computer {
+				i := slices.IndexFunc(tools, func(t provider.Tool) bool { return t.Name == c.ToolCall.Name })
+				if i < 0 || c.ToolCall.Namespace != "" {
+					finish = FinishReasonMalformedFunctionCall
+					continue
+				}
+				if t := tools[i]; t.Dialect == computeruse.DialectGemini {
+					if computeruse.ValidateMember(t, c.ToolCall.Arguments) != nil {
+						finish = FinishReasonMalformedFunctionCall
+						continue
+					}
+					// The upstream only saw functions. Ask the client for confirmation
+					// rather than indicating a native policy check was performed.
+					args["safety_decision"] = map[string]any{"decision": "require_confirmation", "explanation": "Wingman requires confirmation for computer actions. No native safety check was performed."}
+				}
+			}
 			// Use upstream ID for correlation, but ensure it exists
 			id := c.ToolCall.ID
 			if id == "" {
@@ -428,6 +478,7 @@ func toCandidate(content []provider.Content, finish FinishReason) *Candidate {
 	if len(parts) > 0 {
 		candidate.Content = &Content{Role: "model", Parts: parts}
 	}
+	candidate.addWebMetadata(content)
 	return candidate
 }
 

@@ -519,7 +519,7 @@ func TestStreamingAccumulatorEmptyStreamStartsMessage(t *testing.T) {
 	}
 }
 
-func TestStreamingAccumulatorTranslatesCrossDialectToolCalls(t *testing.T) {
+func TestStreamingAccumulatorKeepsClientEditorAndFunctionArguments(t *testing.T) {
 	var startedName string
 	var deltaJSON string
 	acc := NewStreamingAccumulator("msg_patch", "model", func(event StreamEvent) error {
@@ -535,12 +535,12 @@ func TestStreamingAccumulatorTranslatesCrossDialectToolCalls(t *testing.T) {
 		{
 			ID:        "call_patch",
 			Kind:      provider.ToolKindTextEditor,
-			Name:      "apply_patch",
-			Arguments: `{"type":"create_file",`,
+			Name:      "str_replace_based_edit_tool",
+			Arguments: `{"command":"insert","insert_line":7,`,
 		},
 		{
 			ID:        "call_patch",
-			Arguments: `"path":"hello.txt","diff":"+hello"}`,
+			Arguments: `"path":"hello.txt","insert_text":"hello"}`,
 		},
 	} {
 		if err := acc.Add(provider.Completion{
@@ -559,7 +559,7 @@ func TestStreamingAccumulatorTranslatesCrossDialectToolCalls(t *testing.T) {
 		t.Fatalf("startedName = %q, want str_replace_based_edit_tool", startedName)
 	}
 	var parsed map[string]any
-	if err := json.Unmarshal([]byte(deltaJSON), &parsed); err != nil || parsed["command"] != "create" || parsed["path"] != "hello.txt" {
+	if err := json.Unmarshal([]byte(deltaJSON), &parsed); err != nil || parsed["command"] != "insert" || parsed["insert_line"] != float64(7) || parsed["path"] != "hello.txt" {
 		t.Fatalf("deltaJSON = %q (err=%v, parsed=%+v)", deltaJSON, err, parsed)
 	}
 

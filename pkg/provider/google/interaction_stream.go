@@ -4,12 +4,10 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
 
 	"google.golang.org/genai/interactions/models/interactions"
 	"google.golang.org/genproto/googleapis/rpc/code"
@@ -17,8 +15,6 @@ import (
 
 type interactionStep struct {
 	call         *interactions.FunctionCallStep
-	search       *interactions.ToolSearchCallStep
-	searchResult *interactions.ToolSearchResultStep
 	arguments    strings.Builder
 	media        map[string]string
 	closed       bool
@@ -38,9 +34,8 @@ type interactionState struct {
 	terminal   bool
 	completed  bool
 
-	steps    map[int]*interactionStep
-	searches map[string]*interactions.ToolSearchCallStep
-	sawTool  bool
+	steps   map[int]*interactionStep
+	sawTool bool
 }
 
 func newInteractionState(model string, options *provider.CompleteOptions) *interactionState {
@@ -129,12 +124,9 @@ func (s *interactionState) event(event interactions.InteractionSSEEvent) (*provi
 
 func (s *interactionState) checkStoppedTools() error {
 	for index, step := range s.steps {
-		if (step.call != nil || step.search != nil || step.searchResult != nil) && !step.closed {
+		if step.call != nil && !step.closed {
 			return fmt.Errorf("gemini: interaction ended before tool step %d stopped", index)
 		}
-	}
-	for id := range s.searches {
-		return fmt.Errorf("gemini: interaction ended without a result for search %q", id)
 	}
 	return nil
 }
@@ -147,12 +139,6 @@ func (s *interactionState) start(index int, step interactions.Step) (*provider.C
 	s.steps[index] = state
 	delta := s.completion()
 	switch {
-	case step.ToolSearchCallStep != nil:
-		state.search = new(*step.ToolSearchCallStep)
-		state.search.Arguments.FunctionNames = slices.Clone(state.search.Arguments.FunctionNames)
-	case step.ToolSearchResultStep != nil:
-		state.searchResult = new(*step.ToolSearchResultStep)
-		state.searchResult.Result = slices.Clone(state.searchResult.Result)
 	case step.FunctionCallStep != nil:
 		call := *step.FunctionCallStep
 		if call.ID == "" {
@@ -162,7 +148,7 @@ func (s *interactionState) start(index int, step interactions.Step) (*provider.C
 		s.sawTool = true
 		// Function arguments arrive as strings in arguments_delta events.
 		// Emit the identity now to preserve timeline order; each call's complete
-		// arguments (including custom-tool unwrapping) follow at step.stop.
+		// arguments follow at step.stop.
 		delta.Message.Content = []provider.Content{provider.ToolCallContent(s.toolCall(call.ID, call.Name, ""))}
 	case step.ThoughtStep != nil:
 		thought := step.ThoughtStep
@@ -222,26 +208,6 @@ func (s *interactionState) delta(event *interactions.StepDelta) (*provider.Compl
 	data := event.Delta
 	var part provider.Content
 	switch {
-	case data.ToolSearchCallDelta != nil:
-		if step.search == nil {
-			return nil, fmt.Errorf("gemini: search arguments for non-search step %d", event.Index)
-		}
-		change := data.ToolSearchCallDelta
-		if args := change.Arguments; args != nil {
-			step.search.Arguments.FunctionNames = append(step.search.Arguments.FunctionNames, args.FunctionNames...)
-		}
-		if change.Signature != nil {
-			step.search.Signature = change.Signature
-		}
-	case data.ToolSearchResultDelta != nil:
-		if step.searchResult == nil {
-			return nil, fmt.Errorf("gemini: search definitions for non-result step %d", event.Index)
-		}
-		change := data.ToolSearchResultDelta
-		step.searchResult.Result = append(step.searchResult.Result, change.Result...)
-		if change.Signature != nil {
-			step.searchResult.Signature = change.Signature
-		}
 	case data.ArgumentsDelta != nil:
 		if step.call == nil {
 			return nil, fmt.Errorf("gemini: arguments for non-function step %d", event.Index)
@@ -310,19 +276,6 @@ func (s *interactionState) stop(index int) (*provider.Completion, error) {
 		return nil, fmt.Errorf("gemini: stop for inactive step %d", index)
 	}
 	step.closed = true
-	if call := step.search; call != nil {
-		if call.ID == "" || s.searches[call.ID] != nil {
-			return nil, fmt.Errorf("gemini: invalid search call ID %q", call.ID)
-		}
-		if s.searches == nil {
-			s.searches = make(map[string]*interactions.ToolSearchCallStep)
-		}
-		s.searches[call.ID] = call
-		return nil, nil
-	}
-	if step.searchResult != nil {
-		return s.searchOutput(step.searchResult)
-	}
 	if step.call == nil {
 		return nil, nil
 	}
@@ -341,9 +294,6 @@ func (s *interactionState) stop(index int) (*provider.Completion, error) {
 		return nil, fmt.Errorf("gemini: invalid arguments for tool call %q", step.call.ID)
 	}
 	call := s.toolCall(step.call.ID, step.call.Name, arguments)
-	if custom.IsEmulated(s.options.Tools, step.call.Name) {
-		call.Arguments = custom.Unwrap(arguments)
-	}
 	delta := s.completion()
 	delta.Message.Content = []provider.Content{provider.ToolCallContent(call)}
 	return delta, nil
@@ -351,9 +301,6 @@ func (s *interactionState) stop(index int) (*provider.Completion, error) {
 
 func (s *interactionState) toolCall(id, name, arguments string) provider.ToolCall {
 	call := provider.UnflattenToolCall(s.aliases, provider.ToolCall{ID: id, Name: name, Arguments: arguments})
-	if custom.IsEmulated(s.options.Tools, name) {
-		call.Kind = provider.ToolKindCustom
-	}
 	return call
 }
 

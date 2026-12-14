@@ -31,14 +31,17 @@ func decodeRequest(r io.Reader, v any) error {
 
 // repeatedFields are wrapped into an array when given as a single value.
 var repeatedFields = map[string]bool{
-	"contents":             true,
-	"parts":                true,
-	"tools":                true,
-	"functionDeclarations": true,
-	"safetySettings":       true,
-	"stopSequences":        true,
-	"responseModalities":   true,
-	"allowedFunctionNames": true,
+	"contents":                    true,
+	"parts":                       true,
+	"excludeDomains":              true,
+	"tools":                       true,
+	"excludedPredefinedFunctions": true,
+	"disabledSafetyPolicies":      true,
+	"functionDeclarations":        true,
+	"safetySettings":              true,
+	"stopSequences":               true,
+	"responseModalities":          true,
+	"allowedFunctionNames":        true,
 }
 
 // opaqueFields hold caller data (function arguments, schemas) whose keys

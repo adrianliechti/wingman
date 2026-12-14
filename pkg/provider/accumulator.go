@@ -30,9 +30,10 @@ type CompletionAccumulator struct {
 	compactions []Compaction
 	files       []Content
 
-	toolCall    string
-	toolCalls   []ToolCall
-	toolResults []ToolResult
+	toolCall     string
+	toolCalls    []ToolCall
+	toolStatuses map[string]CompletionStatus
+	toolResults  []ToolResult
 
 	contentOrder []accumulatedContentRef
 	output       []Content
@@ -114,6 +115,9 @@ func (a *CompletionAccumulator) Add(c Completion) {
 	}
 
 	a.reasoningSnapshots = a.reasoningSnapshots.Merge(c.ReasoningSnapshots)
+	if c.ToolStatuses != nil {
+		a.toolStatuses = c.ToolStatuses
+	}
 	if c.Output != nil {
 		a.output = c.Output
 	}
@@ -448,6 +452,7 @@ func (a *CompletionAccumulator) Result() *Completion {
 		Tier:      a.tier,
 
 		InputTransformations: a.inputTransformations,
+		ToolStatuses:         a.toolStatuses,
 
 		Status:       a.status,
 		StopReason:   a.stopReason,

@@ -3,6 +3,7 @@ package anthropic
 import (
 	"encoding/json/v2"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
@@ -22,66 +23,69 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-func searchStream(backend string) string {
+// Every backend receives ordinary functions on both sides of a discovery.
+func functionStream(backend, name, id, args string) string {
+	switch backend {
+	case "claude":
+		return strings.ReplaceAll(strings.Replace(claudeFunctionStream(name), `"{\"goal\":\"lookup\"}"`, fmt.Sprintf("%q", args), 1), "toolu_1", id)
+	case "gemini":
+		return strings.ReplaceAll(strings.Replace(geminiFunctionStream(name), `{"goal":"lookup"}`, args, 1), "toolu_1", id)
+	default:
+		return fmt.Sprintf("data: "+`{"type":"response.completed","response":{"id":"resp_%s","model":"gpt-6-astra","status":"completed","output":[{"type":"function_call","id":"fc_%s","call_id":%q,"name":%q,"arguments":%q,"status":"completed"}],"usage":{"input_tokens":20,"output_tokens":30}}}`+"\n\n", id, id, id, name, args)
+	}
+}
+
+func searchStream(backend, api string) string {
+	args := `{"query":"lookup"}`
+	if api == "messages" {
+		args = `{"pattern":"lookup"}`
+	}
+	return functionStream(backend, "search_tools", "search_1", args)
+}
+
+func searchClient(t *testing.T, capture func(map[string]any), wires ...string) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: featureTransport(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		var body map[string]any
+		if err := json.UnmarshalRead(r.Body, &body); err != nil {
+			return nil, err
+		}
+		capture(body)
+		if len(wires) == 0 {
+			t.Fatal("unexpected extra inference round")
+		}
+		wire := wires[0]
+		wires = wires[1:]
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(wire)), Request: r}, nil
+	})}
+}
+
+func checkLocalReplay(t *testing.T, backend string, sent map[string]any) {
+	t.Helper()
+	data, _ := json.Marshal(sent)
+	wire := string(data)
+	if strings.Contains(wire, "tool_search") || strings.Contains(wire, "defer_loading") || strings.Contains(wire, "wmts_") || !strings.Contains(wire, "search_tools") || !strings.Contains(wire, "Loaded functions: lookup") || !strings.Contains(wire, "Done") || !strings.Contains(wire, "call_1") {
+		t.Fatalf("unexpected replay: %s", wire)
+	}
+	tools := sent["tools"].([]any)
+	if len(tools) != 1 || tools[0].(map[string]any)["name"] != "lookup" {
+		t.Fatalf("wrong loaded tools: %v", tools)
+	}
 	if backend == "gemini" {
-		return `data: {"event_type":"interaction.created","interaction":{"id":"int_search","model":"gemini-4-hydrogen","status":"in_progress"}}
-
-data: {"event_type":"step.start","index":0,"step":{"type":"tool_search_call","id":"tsc_g","signature":""}}
-
-data: {"event_type":"step.delta","index":0,"delta":{"type":"tool_search_call","arguments":{"function_names":["lookup"]},"signature":"call-signature"}}
-
-data: {"event_type":"step.stop","index":0}
-
-data: {"event_type":"step.start","index":1,"step":{"type":"tool_search_result","call_id":"tsc_g","signature":""}}
-
-data: {"event_type":"step.delta","index":1,"delta":{"type":"tool_search_result","result":[{"type":"function","name":"default_api:lookup","parameters":{"type":"object","properties":{}}}],"signature":"result-signature"}}
-
-data: {"event_type":"step.stop","index":1}
-
-data: {"event_type":"step.start","index":2,"step":{"type":"function_call","id":"call_1","name":"lookup","arguments":{}}}
-
-data: {"event_type":"step.stop","index":2}
-
-data: {"event_type":"interaction.completed","interaction":{"id":"int_search","status":"requires_action"}}
-
-`
-	}
-	var wire strings.Builder
-	emit := func(kind, data string) { fmt.Fprintf(&wire, "event: %s\ndata: %s\n\n", kind, data) }
-	if backend == "claude" {
-		emit("message_start", `{"type":"message_start","message":{"id":"msg_search","role":"assistant","model":"claude-fable-5-1","content":[],"usage":{"input_tokens":20,"output_tokens":0}}}`)
-		for i, block := range []string{
-			`{"type":"text","text":"Searching."}`,
-			`{"type":"server_tool_use","id":"srv_1","name":"tool_search_tool_regex","input":{}}`,
-			`{"type":"tool_search_tool_result","tool_use_id":"srv_1","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"lookup"}]}}`,
-			`{"type":"text","text":"Found it."}`,
-			`{"type":"tool_use","id":"call_1","name":"lookup","input":{}}`,
-		} {
-			emit("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":%s}`, i, block))
-			if i == 1 {
-				emit("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"pattern\":\"lookup\"}"}}`)
+		input := sent["input"].([]any)
+		if sent["store"] != false || len(input) != 7 {
+			t.Fatalf("unexpected Gemini history: %v", input)
+		}
+		for i, name := range []string{"search_tools", "lookup"} {
+			thought := input[1+3*i].(map[string]any)
+			call := input[2+3*i].(map[string]any)
+			result := input[3+3*i].(map[string]any)
+			if thought["type"] != "thought" || thought["signature"] != "skip_thought_signature_validator" || call["type"] != "function_call" || call["name"] != name || result["type"] != "function_result" || call["id"] != result["call_id"] {
+				t.Fatalf("missing thought or broken pair: %v", input)
 			}
-			emit("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, i))
 		}
-		emit("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}}`)
-		emit("message_stop", `{"type":"message_stop"}`)
-	} else {
-		emit("response.created", `{"type":"response.created","response":{"id":"resp_search","model":"gpt-6-astra","status":"in_progress","output":[]}}`)
-		items := []string{
-			`{"type":"tool_search_call","id":"tsc_1","call_id":null,"execution":"server","status":"completed","arguments":{"paths":["lookup"]}}`,
-			`{"type":"tool_search_output","id":"tso_1","call_id":null,"execution":"server","status":"completed","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}},"defer_loading":true}]}`,
-			`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","namespace":"lookup","arguments":"{}","status":"completed"}`,
-		}
-		for i, item := range items {
-			if i == 2 {
-				emit("response.output_item.added", fmt.Sprintf(`{"type":"response.output_item.added","output_index":%d,"item":%s}`, i, item))
-				emit("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,"delta":"{}"}`)
-			}
-			emit("response.output_item.done", fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, item))
-		}
-		emit("response.completed", fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_search","model":"gpt-6-astra","status":"completed","output":[%s],"usage":{"input_tokens":20,"output_tokens":30}}}`, strings.Join(items, ",")))
 	}
-	return wire.String()
 }
 
 func TestToolSearchAcrossAPIsAndProvidersE2E(t *testing.T) {
@@ -94,7 +98,14 @@ func TestToolSearchAcrossAPIsAndProvidersE2E(t *testing.T) {
 						requests := map[string][]map[string]any{}
 						cfg := &config.Config{Policy: noop.New()}
 						for _, backend := range backends {
-							client := featureClient(t, searchStream(backend), func(_ *http.Request, body map[string]any) { requests[backend] = append(requests[backend], body) })
+							wires := []string{}
+							if backend == source {
+								wires = append(wires, searchStream(backend, api), functionStream(backend, "lookup", "call_1", "{}"))
+							}
+							if backend == target {
+								wires = append(wires, map[string]string{"claude": claudeFeatureStream, "openai": responsesFeatureStream, "gemini": geminiFeatureStream}[backend])
+							}
+							client := searchClient(t, func(body map[string]any) { requests[backend] = append(requests[backend], body) }, wires...)
 							switch backend {
 							case "gemini":
 								p, _ := google.NewCompleter("gemini-4-hydrogen", google.WithToken("test"), google.WithClient(client))
@@ -164,20 +175,20 @@ func TestToolSearchAcrossAPIsAndProvidersE2E(t *testing.T) {
 							types = append(types, raw.(map[string]any)["type"].(string))
 						}
 						data, _ := json.Marshal(output)
-						searchID := "srv_1"
-						if source == "openai" {
-							searchID = "tsc_1"
-						} else if source == "gemini" {
-							searchID = "wmts_"
+						want := []string{"server_tool_use", "tool_search_tool_result", "tool_use"}
+						if api == "responses" {
+							want = []string{"tool_search_call", "tool_search_output", "function_call"}
 						}
-						if !strings.Contains(string(data), "tool_search") || !strings.Contains(string(data), searchID) || !strings.Contains(string(data), "lookup") {
-							t.Fatalf("missing search state: %s", data)
+						if !reflect.DeepEqual(types, want) || !strings.Contains(string(data), "search_1") || !strings.Contains(string(data), "lookup") {
+							t.Fatalf("wrong client discovery: %s", data)
 						}
-						if source == "claude" && !strings.Contains(string(data), `"pattern":"lookup"`) {
-							t.Fatalf("lost streamed server_tool_use input arguments: %s", data)
+						if len(requests[source]) != 2 {
+							t.Fatalf("got %d rounds", len(requests[source]))
 						}
-						if source == "claude" && api == "messages" && !reflect.DeepEqual(types, []string{"text", "server_tool_use", "tool_search_tool_result", "text", "tool_use"}) {
-							t.Fatalf("changed signed block order: %v", types)
+						first, _ := json.Marshal(requests[source][0]["tools"])
+						second, _ := json.Marshal(requests[source][1])
+						if strings.Contains(string(first), "lookup") || !strings.Contains(string(first), "search_tools") || strings.Contains(string(second), "defer_loading") || !strings.Contains(string(second), "Loaded functions: lookup") {
+							t.Fatalf("wrong discovery requests: %s then %s", first, second)
 						}
 						body["model"], body["stream"] = target, false
 						if api == "messages" {
@@ -190,59 +201,7 @@ func TestToolSearchAcrossAPIsAndProvidersE2E(t *testing.T) {
 							t.Fatalf("replay: %d %s", rec.Code, rec.Body)
 						}
 						sent := requests[target][len(requests[target])-1]
-						data, _ = json.Marshal(sent)
-						if strings.Contains(string(data), "wmts_") {
-							t.Fatalf("leaked encoded search ID upstream: %s", data)
-						}
-						if target == "gemini" {
-							if source != "gemini" {
-								if strings.Contains(string(data), "tool_search") || strings.Contains(string(data), "defer_loading") || !strings.Contains(string(data), "lookup") || !strings.Contains(string(data), "Done") {
-									t.Fatalf("expected inline fallback on unsigned history: %s", data)
-								}
-								return
-							}
-							input := sent["input"].([]any)
-							if sent["store"] != false || len(input) != 6 {
-								t.Fatalf("wrong stateless history: %s", data)
-							}
-							// Gemini wants a thought signature on the function call
-							// even after signed search steps.
-							want := []any{
-								map[string]any{"type": "tool_search_call", "id": "tsc_g", "arguments": map[string]any{"function_names": []any{"lookup"}}, "signature": "call-signature"},
-								map[string]any{"type": "tool_search_result", "call_id": "tsc_g", "result": []any{map[string]any{"type": "function", "name": "lookup", "parameters": schema}}, "signature": "result-signature"},
-								map[string]any{"type": "thought", "signature": "skip_thought_signature_validator"},
-								map[string]any{"type": "function_call", "id": "call_1", "name": "lookup", "arguments": map[string]any{}},
-							}
-							if !reflect.DeepEqual(input[1:5], want) || input[5].(map[string]any)["call_id"] != "call_1" {
-								t.Fatalf("changed Gemini search steps: %v", input)
-							}
-						} else if target == "claude" {
-							tool := sent["tools"].([]any)[1].(map[string]any)
-							if tool["defer_loading"] != true || !strings.Contains(string(data), "tool_search_tool_result") || strings.Contains(string(data), "lookup_lookup") {
-								t.Fatalf("lost deferred replay: %s", data)
-							}
-						} else {
-							var sawResult, sawCall bool
-							for _, raw := range sent["input"].([]any) {
-								item := raw.(map[string]any)
-								if item["type"] == "tool_search_output" {
-									tool := item["tools"].([]any)[0].(map[string]any)
-									if tool["parameters"] == nil || tool["defer_loading"] != true || item["call_id"] != nil {
-										t.Fatalf("invalid loaded definition: %v", item)
-									}
-									sawResult = true
-								}
-								if item["type"] == "function_call" {
-									if item["namespace"] != "lookup" {
-										t.Fatalf("lost loaded-tool namespace: %v", item)
-									}
-									sawCall = true
-								}
-							}
-							if !sawResult || !sawCall {
-								t.Fatalf("lost search replay: %s", data)
-							}
-						}
+						checkLocalReplay(t, target, sent)
 					})
 				}
 			}
@@ -250,14 +209,12 @@ func TestToolSearchAcrossAPIsAndProvidersE2E(t *testing.T) {
 	}
 }
 
-// A router leaves realm-scoped search signatures to its members, so the one
-// that ran a hosted search replays its signed steps. Another member gets the
-// plain ID and falls back to the inline catalog.
+// Routing may change the signature realm on replay.
 func TestRoutedGeminiToolSearchReplay(t *testing.T) {
 	for _, member := range []string{"gemini", "other"} {
 		t.Run(member, func(t *testing.T) {
 			var sent map[string]any
-			client := featureClient(t, searchStream("gemini"), func(_ *http.Request, body map[string]any) { sent = body })
+			client := searchClient(t, func(body map[string]any) { sent = body }, searchStream("gemini", "responses"), functionStream("gemini", "lookup", "call_1", "{}"), geminiFeatureStream)
 			gemini, _ := google.NewCompleter("gemini-4-hydrogen", google.WithToken("test"), google.WithClient(client))
 			cfg := &config.Config{Policy: noop.New()}
 			cfg.RegisterCompleter("first", signatures.ScopedTo("gemini", gemini))
@@ -280,11 +237,7 @@ func TestRoutedGeminiToolSearchReplay(t *testing.T) {
 			if rec := featurePost(t, mux, "/responses", body); rec.Code != 200 {
 				t.Fatalf("replay: %d %s", rec.Code, rec.Body)
 			}
-			data, _ := json.Marshal(sent)
-			native := strings.Contains(string(data), `"signature":"call-signature"`) && strings.Contains(string(data), `"signature":"result-signature"`) && strings.Contains(string(data), "defer_loading")
-			if native != (member == "gemini") || strings.Contains(string(data), "wmts_") {
-				t.Fatalf("native replay = %t: %s", native, data)
-			}
+			checkLocalReplay(t, "gemini", sent)
 		})
 	}
 }
@@ -396,7 +349,7 @@ func TestClientToolSearchAcrossProviders(t *testing.T) {
 						map[string]any{"type": "function", "name": "other", "parameters": schema, "defer_loading": true},
 					}}
 				call := post("tool_search", body)
-				if backend == "gemini" && len(sent["tools"].([]any)) != 1 {
+				if len(sent["tools"].([]any)) != 1 {
 					t.Fatalf("client search exposed a deferred definition: %v", sent["tools"])
 				}
 				if call["type"] != "tool_search_call" || call["execution"] != "client" || call["call_id"] != "toolu_1" || call["arguments"].(map[string]any)["goal"] != "lookup" {
@@ -412,29 +365,12 @@ func TestClientToolSearchAcrossProviders(t *testing.T) {
 					t.Fatalf("lost the namespace of a dynamically registered tool: %v", fn)
 				}
 				tools := sent["tools"].([]any)
-				if backend == "gemini" {
-					// Client retrieval returns a function definition inside the
-					// function_result and never uses defer_loading on the wire.
-					search := tools[0].(map[string]any)
-					if len(tools) != 1 || search["type"] != "tool_search" || search["execution"] != "client" || search["name"] != "tool_search" || !reflect.DeepEqual(search["parameters"], schema) {
-						t.Fatalf("unexpected client search declaration: %v", tools)
-					}
-					input := sent["input"].([]any)
-					prev, result := input[len(input)-2].(map[string]any), input[len(input)-1].(map[string]any)
-					want := []any{map[string]any{"type": "function", "name": "crm_lookup", "parameters": schema}}
-					if prev["type"] != "function_call" || prev["id"] != call["call_id"] || result["type"] != "function_result" || result["call_id"] != call["call_id"] || result["name"] != "tool_search" || !reflect.DeepEqual(result["result"], want) {
-						t.Fatalf("client retrieval history: %v", input)
-					}
-					return
+				if len(tools) != 2 || tools[0].(map[string]any)["name"] != "tool_search" || tools[1].(map[string]any)["name"] != "crm_lookup" {
+					t.Fatalf("wrong client search tools: %v", tools)
 				}
-				if len(tools) != 3 || tools[2].(map[string]any)["name"] != "crm_lookup" || tools[2].(map[string]any)["defer_loading"] != true {
-					t.Fatalf("invalid catalog: %v", tools)
-				}
-				msgs := sent["messages"].([]any)
-				result := msgs[2].(map[string]any)["content"].([]any)[0].(map[string]any)
-				ref := result["content"].([]any)[0].(map[string]any)
-				if result["type"] != "tool_result" || result["tool_use_id"] != call["call_id"] || ref["type"] != "tool_reference" || ref["tool_name"] != "crm_lookup" {
-					t.Fatalf("invalid client search replay: %v", result)
+				wire, _ := json.Marshal(sent)
+				if strings.Contains(string(wire), "defer_loading") || strings.Contains(string(wire), "tool_reference") || !strings.Contains(string(wire), "Loaded functions: crm_lookup") {
+					t.Fatalf("wrong client result: %s", wire)
 				}
 			})
 		}
@@ -472,25 +408,8 @@ func TestMessagesCustomToolSearchAcrossProviders(t *testing.T) {
 				if i == 1 && (!strings.Contains(wire, "call_find") || !strings.Contains(wire, "lookup")) {
 					t.Fatalf("lost a custom search result: %s", wire)
 				}
-				switch backend {
-				case "claude":
-					if strings.Count(wire, `"defer_loading":true`) != 2 || strings.Count(wire, `"type":"tool_reference"`) != i {
-						t.Fatalf("expected a stable deferred catalog and native references: %s", wire)
-					}
-				case "responses", "gemini":
-					tools := sent["tools"].([]any)
-					callType := "function_call_output"
-					if backend == "gemini" {
-						callType = "function_result"
-					}
-					if len(tools) != 1+i || strings.Contains(wire, "defer_loading") || strings.Contains(wire, `"name":"other"`) ||
-						i == 1 && (tools[1].(map[string]any)["name"] != "lookup" || !strings.Contains(wire, callType)) {
-						t.Fatalf("only referenced tools should become callable: %s", wire)
-					}
-				default:
-					if strings.Contains(wire, "defer_loading") || strings.Contains(wire, "tool_reference") || !strings.Contains(wire, "other") {
-						t.Fatalf("invalid inline catalog: %s", wire)
-					}
+				if strings.Contains(wire, "defer_loading") || strings.Contains(wire, "tool_reference") || strings.Contains(wire, `"other"`) || strings.Contains(wire, `"lookup"`) != (i == 1) {
+					t.Fatalf("wrong visible functions: %s", wire)
 				}
 			}
 		})
@@ -550,11 +469,7 @@ func TestHostedToolSearchNamesAcrossProviders(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			schema := map[string]any{"type": "object", "properties": map[string]any{}}
-			client := featureClient(t, searchStream("openai"), func(_ *http.Request, b map[string]any) {
-				if b["tools"].([]any)[0].(map[string]any)["type"] != "tool_search" {
-					t.Fatalf("missing hosted search: %v", b)
-				}
-			})
+			client := searchClient(t, func(map[string]any) {}, searchStream("openai", "responses"), functionStream("openai", "lookup", "call_1", "{}"))
 			gpt, err := openai.NewResponder("https://upstream.invalid", "gpt-5.4", openai.WithClient(client))
 			if err != nil {
 				t.Fatal(err)
@@ -568,9 +483,11 @@ func TestHostedToolSearchNamesAcrossProviders(t *testing.T) {
 			if blocks[0].(map[string]any)["name"] != "tool_search_tool_bm25" {
 				t.Fatalf("changed BM25 into a different search tool: %v", blocks)
 			}
+			if caller, _ := blocks[0].(map[string]any)["caller"].(map[string]any); caller["type"] != "direct" {
+				t.Fatalf("server_tool_use requires a caller: %v", blocks[0])
+			}
 
-			wire := strings.ReplaceAll(searchStream("claude"), "lookup", "crm_lookup")
-			client = featureClient(t, wire, func(_ *http.Request, b map[string]any) {})
+			client = searchClient(t, func(map[string]any) {}, searchStream("claude", "responses"), functionStream("claude", "crm_lookup", "call_1", "{}"))
 			claude, err := anthropic.NewCompleter("https://upstream.invalid", "claude-sonnet-4-6", anthropic.WithClient(client))
 			if err != nil {
 				t.Fatal(err)
@@ -583,8 +500,8 @@ func TestHostedToolSearchNamesAcrossProviders(t *testing.T) {
 					}}},
 			})
 			items := progressOutput(t, rec, "responses", stream)
-			loaded := items[2].(map[string]any)["tools"].([]any)[0].(map[string]any)
-			fn := items[4].(map[string]any)
+			loaded := items[1].(map[string]any)["tools"].([]any)[0].(map[string]any)
+			fn := items[2].(map[string]any)
 			if loaded["type"] != "namespace" || loaded["name"] != "crm" || loaded["description"] != "Customers" || fn["namespace"] != "crm" || fn["name"] != "lookup" {
 				t.Fatalf("inconsistent search result and call: %v", items)
 			}
@@ -601,25 +518,15 @@ func TestHostedToolSearchNamesAcrossProviders(t *testing.T) {
 // responses. Neither should ask the application to answer the server call.
 func TestMessagesToolSearchSpec(t *testing.T) {
 	for _, tc := range []struct{ variant, input, result string }{
-		{"regex", `{"pattern":"weather","limit":10}`, `{"type":"tool_search_tool_search_result","tool_references":[]}`},
-		{"bm25", `{"query":"find weather"}`, `{"type":"tool_search_tool_result_error","error_code":"unavailable","error_message":"Search timed out"}`},
-		{"regex", `{"pattern":"("}`, `{"type":"tool_search_tool_result_error","error_code":"invalid_tool_input","error_message":"Invalid pattern"}`},
+		{"regex", `{"pattern":"absent","limit":10}`, `{"type":"tool_search_tool_search_result","tool_references":[]}`},
+		{"bm25", `{"query":"find weather"}`, `{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"weather"}]}`},
+		{"regex", `{"pattern":"("}`, `{"type":"tool_search_tool_result_error","error_code":"invalid_tool_input"}`},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/%s/stream=%t", tc.variant, tc.input, stream), func(t *testing.T) {
 				name := "tool_search_tool_" + tc.variant
-				var wire strings.Builder
-				emit := func(kind, payload string) { fmt.Fprintf(&wire, "event: %s\ndata: %s\n\n", kind, payload) }
-				emit("message_start", `{"type":"message_start","message":{"id":"msg_test","role":"assistant","content":[],"usage":{"input_tokens":10}}}`)
-				emit("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_a","name":%q,"input":{}}}`, name))
-				emit("content_block_delta", fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%q}}`, tc.input))
-				emit("content_block_stop", `{"type":"content_block_stop","index":0}`)
-				emit("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":1,"content_block":{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_a","content":%s}}`, tc.result))
-				emit("content_block_stop", `{"type":"content_block_stop","index":1}`)
-				emit("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}`)
-				emit("message_stop", `{"type":"message_stop"}`)
 				var sent map[string]any
-				client := featureClient(t, wire.String(), func(_ *http.Request, b map[string]any) { sent = b })
+				client := searchClient(t, func(body map[string]any) { sent = body }, functionStream("claude", "search_tools", "srvtoolu_a", tc.input), claudeFeatureStream, claudeFeatureStream)
 				c, err := anthropic.NewCompleter("https://upstream.invalid", "claude-sonnet-4-6", anthropic.WithClient(client))
 				if err != nil {
 					t.Fatal(err)
@@ -640,9 +547,19 @@ func TestMessagesToolSearchSpec(t *testing.T) {
 				if err := json.Unmarshal([]byte(tc.result), &result); err != nil {
 					t.Fatal(err)
 				}
-				want := []any{map[string]any{"type": "server_tool_use", "id": "srvtoolu_a", "name": name, "input": input},
+				want := []any{map[string]any{"type": "server_tool_use", "id": "srvtoolu_a", "name": name, "input": input, "caller": map[string]any{"type": "direct"}},
 					map[string]any{"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_a", "content": result}}
-				if !reflect.DeepEqual(out, want) {
+				if len(out) != 4 || out[3].(map[string]any)["text"] != "done" {
+					t.Fatalf("wrong result: %v", out)
+				}
+				if tc.input == `{"pattern":"("}` {
+					errMsg := out[1].(map[string]any)["content"].(map[string]any)["error_message"]
+					if !strings.Contains(fmt.Sprint(errMsg), "invalid pattern") {
+						t.Fatalf("missing pattern error: %v", out)
+					}
+					result.(map[string]any)["error_message"] = errMsg
+				}
+				if !reflect.DeepEqual(out[:2], want) {
 					t.Fatalf("wrong hosted search: %v, want %v", out, want)
 				}
 				body["messages"] = []any{user, map[string]any{"role": "assistant", "content": out}, user}
@@ -650,11 +567,9 @@ func TestMessagesToolSearchSpec(t *testing.T) {
 				if rec.Code != 200 {
 					t.Fatalf("replay: %s", rec.Body)
 				}
-				if got := sent["messages"].([]any)[1].(map[string]any)["content"]; !reflect.DeepEqual(got, want) {
-					t.Fatalf("changed server history: %v", got)
-				}
-				if decl := sent["tools"].([]any)[0].(map[string]any); decl["name"] != name || decl["type"] != name+"_20251119" {
-					t.Fatalf("wrong declaration: %v", decl)
+				data, _ := json.Marshal(sent)
+				if strings.Contains(string(data), "server_tool_use") || !strings.Contains(string(data), "search_tools") || strings.Contains(string(data), "defer_loading") {
+					t.Fatalf("wrong search replay: %s", data)
 				}
 			})
 		}

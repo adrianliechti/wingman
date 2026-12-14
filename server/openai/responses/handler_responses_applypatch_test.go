@@ -15,6 +15,7 @@ import (
 	"github.com/adrianliechti/wingman/config"
 	"github.com/adrianliechti/wingman/pkg/policy/noop"
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
 )
 
 // wireItem captures an output_item.done payload's item object for assertions.
@@ -203,13 +204,9 @@ func TestCodexCustomApplyPatchHTTPRoundTrip(t *testing.T) {
 	completer := &codexApplyPatchCompleter{
 		t: t,
 		wantPriorCall: provider.ToolCall{
-			ID:   priorCall,
-			Name: "apply_patch",
-			Arguments: `{
-				"type": "update_file",
-				"path": "main.go",
-				"diff": "@@\n-old\n+new\n"
-			}`,
+			ID:        priorCall,
+			Name:      "apply_patch",
+			Arguments: priorPatch,
 		},
 		nextCall: provider.ToolCall{
 			ID:        nextCall,
@@ -337,8 +334,8 @@ func (c *codexApplyPatchCompleter) assertCodexRequest(messages []provider.Messag
 	if len(options.Tools) != 1 {
 		c.t.Fatalf("expected one tool, got %+v", options.Tools)
 	}
-	if options.Tools[0].Name != "apply_patch" || options.Tools[0].Kind != provider.ToolKindTextEditor {
-		c.t.Fatalf("expected Codex custom apply_patch to dispatch as text editor, got %+v", options.Tools[0])
+	if options.Tools[0].Name != "apply_patch" || options.Tools[0].Kind != provider.ToolKindCustom {
+		c.t.Fatalf("expected Codex custom apply_patch to stay freeform, got %+v", options.Tools[0])
 	}
 
 	var sawPriorCall bool
@@ -347,7 +344,7 @@ func (c *codexApplyPatchCompleter) assertCodexRequest(messages []provider.Messag
 		for _, content := range msg.Content {
 			if content.ToolCall != nil && content.ToolCall.ID == c.wantPriorCall.ID {
 				sawPriorCall = true
-				if content.ToolCall.Name != c.wantPriorCall.Name || !sameJSON(c.t, content.ToolCall.Arguments, c.wantPriorCall.Arguments) {
+				if content.ToolCall.Name != c.wantPriorCall.Name || content.ToolCall.Arguments != c.wantPriorCall.Arguments {
 					c.t.Fatalf("prior custom_tool_call converted incorrectly: got %+v want %+v", *content.ToolCall, c.wantPriorCall)
 				}
 			}
@@ -412,44 +409,24 @@ const multiFileEnvelope = "*** Begin Patch\n" +
 	"*** Delete File: b.go\n" +
 	"*** End Patch\n"
 
-// Multi-file envelopes have no single {type, path, diff} form, so replayed
-// custom apply_patch calls keep their raw input; single-op envelopes still
-// normalize to operation arguments for cross-provider replay.
 func TestCustomApplyPatchReplayEnvelopes(t *testing.T) {
-	singleEnvelope := "*** Begin Patch\n*** Delete File: b.go\n*** End Patch\n"
-
-	var input ResponsesInput
-	if err := json.Unmarshal([]byte(`[
-		{"type":"custom_tool_call","call_id":"call_multi","name":"apply_patch","input":`+strconv.Quote(multiFileEnvelope)+`},
-		{"type":"custom_tool_call","call_id":"call_single","name":"apply_patch","input":`+strconv.Quote(singleEnvelope)+`}
-	]`), &input); err != nil {
-		t.Fatalf("unmarshal input: %v", err)
-	}
-
-	messages, err := toMessages(input.Items, "")
-	if err != nil {
-		t.Fatalf("toMessages: %v", err)
-	}
-
-	var calls []provider.ToolCall
-	for _, m := range messages {
-		calls = append(calls, m.ToolCalls()...)
-	}
-
-	if len(calls) != 2 {
-		t.Fatalf("calls = %+v, want 2", calls)
-	}
-
-	if calls[0].Arguments != multiFileEnvelope {
-		t.Errorf("multi-file arguments = %q, want raw envelope", calls[0].Arguments)
-	}
-
-	var op map[string]any
-	if err := json.Unmarshal([]byte(calls[1].Arguments), &op); err != nil {
-		t.Fatalf("single-op arguments not JSON: %q", calls[1].Arguments)
-	}
-	if op["type"] != "delete_file" || op["path"] != "b.go" {
-		t.Errorf("single-op arguments = %+v", op)
+	for _, envelope := range []string{
+		multiFileEnvelope,
+		"*** Begin Patch\n*** Delete File: b.go\n*** End Patch\n",
+		"*** Begin Patch\n*** Update File: a.go\n*** Move to: b.go\n*** End Patch",
+	} {
+		var input ResponsesInput
+		if err := json.Unmarshal([]byte(`[{"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":`+strconv.Quote(envelope)+`}]`), &input); err != nil {
+			t.Fatal(err)
+		}
+		messages, err := toMessages(input.Items, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		call := messages[0].ToolCalls()[0]
+		if call.Arguments != envelope || call.Kind != provider.ToolKindCustom || toolCallToCustomToolCall(call, "completed").Input != envelope {
+			t.Fatalf("changed freeform patch: %q", call.Arguments)
+		}
 	}
 }
 
@@ -464,5 +441,51 @@ func TestCustomToolCallEnvelopePassthrough(t *testing.T) {
 
 	if item.Input != multiFileEnvelope {
 		t.Fatalf("input = %q, want verbatim envelope", item.Input)
+	}
+}
+
+func TestMalformedPatchCannotDispatch(t *testing.T) {
+	for _, tc := range []struct{ name, declaration, args string }{
+		{"missing diff", `{"type":"apply_patch"}`, `{"type":"update_file","path":"a.txt"}`},
+		{"partial edit", `{"type":"apply_patch"}`, multiFileEnvelope},
+		{"rename", `{"type":"apply_patch"}`, "*** Begin Patch\n*** Update File: alpha.txt\n*** Move to: beta.txt\n*** End Patch\n"},
+		{"truncated envelope", `{"type":"custom","name":"apply_patch"}`, custom.Wrap("*** Begin Patch\n*** Delete File: a.txt\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{Policy: noop.New()}
+			cfg.RegisterCompleter(customToolModel, toolCallStreamCompleter{callID: "c1", callName: "apply_patch", argChunks: []string{tc.args}})
+			for _, stream := range []bool{false, true} {
+				body := `{"model":"` + customToolModel + `","input":"patch","tools":[` + tc.declaration + `],"stream":` + strconv.FormatBool(stream) + `}`
+				rec := httptest.NewRecorder()
+				New(cfg).handleResponses(rec, httptest.NewRequest(http.MethodPost, "/responses", strings.NewReader(body)))
+				if !stream && rec.Code != 502 || stream && (!strings.Contains(rec.Body.String(), "event: response.failed") || strings.Contains(rec.Body.String(), "event: response.output_item.done")) {
+					t.Fatalf("invalid patch exposed: %d %s", rec.Code, rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestIncompletePatchInput(t *testing.T) {
+	call := provider.ToolCall{Name: "apply_patch", Arguments: `{"input":"*** Begin Patch\n*** Update File: x.go\n`}
+	if got := toolCallToCustomToolCall(call, "incomplete").Input; got != "*** Begin Patch\n*** Update File: x.go\n" {
+		t.Fatalf("truncated patch input: %q", got)
+	}
+}
+
+func TestApplyPatchToolChoice(t *testing.T) {
+	for _, raw := range []string{`{"type":"apply_patch"}`, `{"type":"custom","name":"apply_patch"}`} {
+		var choice ToolChoice
+		if err := json.Unmarshal([]byte(raw), &choice); err != nil {
+			t.Fatal(err)
+		}
+		opts := toToolOptions(&choice)
+		if opts.Choice != provider.ToolChoiceAny || !reflect.DeepEqual(opts.Allowed, []string{"apply_patch"}) {
+			t.Fatalf("lost forced choice: %+v", opts)
+		}
+		echo, err := json.Marshal(choice)
+		if err != nil || !sameJSON(t, string(echo), raw) {
+			t.Fatalf("changed client choice: %s %v", echo, err)
+		}
 	}
 }

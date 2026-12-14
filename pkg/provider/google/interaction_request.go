@@ -9,9 +9,6 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
 	"google.golang.org/genai/interactions/models/interactions"
 )
@@ -22,24 +19,11 @@ import (
 const unsignedThoughtSignature = "skip_thought_signature_validator"
 
 func convertInteraction(model string, messages []provider.Message, options *provider.CompleteOptions) (*interactions.CreateModelInteraction, error) {
-	messages, err := toolsearch.ResolveResults(messages, options.Tools)
-	if err != nil {
-		return nil, err
-	}
 	steps, err := convertMessages(messages)
 	if err != nil {
 		return nil, err
 	}
 	flatTools := provider.FlattenTools(options.Tools)
-	// Client retrieval only accepts definitions in function_result. Keep
-	// deferred tools in the local catalog for reference resolution above.
-	if slices.ContainsFunc(flatTools, func(t provider.Tool) bool {
-		return t.Kind == provider.ToolKindToolSearch && t.Execution == "client"
-	}) {
-		flatTools = slices.DeleteFunc(slices.Clone(flatTools), func(t provider.Tool) bool {
-			return value(t.Deferred)
-		})
-	}
 	tools, err := convertTools(flatTools)
 	if err != nil {
 		return nil, err
@@ -239,18 +223,7 @@ func convertMessages(messages []provider.Message) ([]interactions.Step, error) {
 			}
 			if call := part.ToolCall; call != nil {
 				flush()
-				if call.Kind == provider.ToolKindToolSearch && call.Execution != "client" {
-					step, err := searchCallStep(call)
-					if err != nil {
-						return nil, err
-					}
-					steps = append(steps, step)
-					continue
-				}
 				arguments := call.Arguments
-				if call.Kind == provider.ToolKindCustom && !custom.IsWrapped(arguments) {
-					arguments = custom.Wrap(arguments)
-				}
 				if arguments == "" {
 					arguments = "{}"
 				}
@@ -277,16 +250,6 @@ func convertMessages(messages []provider.Message) ([]interactions.Step, error) {
 			}
 			if result := part.ToolResult; result != nil {
 				flush()
-				if result.Kind == provider.ToolKindToolSearch {
-					step, err := searchResultStep(result)
-					if err != nil {
-						return nil, err
-					}
-					steps = append(steps, step)
-					// Search signatures do not cover a following function call.
-					hasSignature = false
-					continue
-				}
 				id, name, _ := parseToolID(result.ID)
 				if name == "" {
 					name = names[id]
@@ -419,16 +382,8 @@ func fileContent(file *provider.File) (interactions.Content, error) {
 func convertTools(definitions []provider.Tool) ([]interactions.Tool, error) {
 	var functions []interactions.Tool
 	for _, tool := range definitions {
-		if tool.Kind == provider.ToolKindToolSearch {
-			functions = append(functions, searchTool(tool))
-			continue
-		}
-		tool, err := tools.Function(tool)
-		if err != nil {
-			return nil, err
-		}
 		functions = append(functions, interactions.NewTool(interactions.Function{
-			Name: new(tool.Name), Description: new(tool.Description), Parameters: tool.Parameters, DeferLoading: tool.Deferred,
+			Name: new(tool.Name), Description: new(tool.Description), Parameters: tool.Parameters,
 		}))
 	}
 	return functions, nil

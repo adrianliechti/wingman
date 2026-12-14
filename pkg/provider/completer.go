@@ -112,6 +112,16 @@ func (m Message) ToolCalls() []ToolCall {
 	return calls
 }
 
+// HasCallerToolCalls excludes searches already handled by the gateway.
+func (m Message) HasCallerToolCalls() bool {
+	for _, part := range m.Content {
+		if part.ToolCall != nil && !part.ToolCall.IsHostedSearch() && part.ToolCall.Kind != ToolKindHosted {
+			return true
+		}
+	}
+	return false
+}
+
 func (m Message) ToolResult() (*ToolResult, bool) {
 	for _, c := range m.Content {
 		if c.ToolResult != nil {
@@ -246,6 +256,10 @@ type ToolCall struct {
 	Arguments string
 }
 
+func (c ToolCall) IsHostedSearch() bool {
+	return c.Kind == ToolKindToolSearch && c.Execution != "client"
+}
+
 type ToolChoice string
 
 const (
@@ -303,6 +317,10 @@ const (
 	ReasoningContextAllTurns    ReasoningContext = "all_turns"
 )
 
+// HostedTool is an explicitly registered, request-scoped handler. Only a
+// completed call on a declared top-level function can reach this handler.
+type HostedTool func(context.Context, ToolCall, []Content) (ToolResult, error)
+
 type CompleteOptions struct {
 	Tier             Tier
 	SafetyIdentifier *string
@@ -312,6 +330,8 @@ type CompleteOptions struct {
 
 	Tools       []Tool
 	ToolOptions *ToolOptions
+	HostedTools map[string]HostedTool `json:"-"`
+	ToolDecider Decider               `json:"-"` // Optional default model for ranking search matches.
 
 	ReasoningOptions *ReasoningOptions
 	OutputOptions    *OutputOptions
@@ -358,6 +378,10 @@ type Completion struct {
 
 	// ReasoningSnapshots refreshes previously streamed items by provider ID.
 	ReasoningSnapshots ReasoningSnapshots
+
+	// ToolStatuses records per-call outcomes by call ID at the turn boundary.
+	// A truncated turn can contain both finished and unfinished calls.
+	ToolStatuses map[string]CompletionStatus
 
 	// InputTransformations records reasoning items the provider withheld from the model.
 	// Nil means the provider did not report this metadata.

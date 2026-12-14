@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -206,4 +207,64 @@ func singleNamedOutput(t *testing.T, request map[string]any) map[string]any {
 		t.Fatal("missing named output")
 	}
 	return result
+}
+
+func waitForTasksRequest() map[string]any {
+	function := func(name, field string, typ map[string]any, async bool) map[string]any {
+		return map[string]any{"type": "function", "name": name, "async": async, "parameters": map[string]any{
+			"type": "object", "required": []string{field}, "properties": map[string]any{field: typ}, "additionalProperties": false,
+		}}
+	}
+	return map[string]any{"max_output_tokens": 1024, "tools": []any{
+		function("lookup", "task_handle", map[string]any{"type": "string"}, true),
+		function("wait_for_tasks", "task_handles", map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, false),
+	}, "input": []any{
+		map[string]any{"role": "user", "content": "Lookup is already launched. Call wait_for_tasks exactly once for the pending lookup handle orchid_1. After the lookup result and wait status arrive, output only the lookup receipt word, even on failure. Never retry."},
+		map[string]any{"type": "function_call", "name": "lookup", "call_id": "call_lookup", "arguments": `{"task_handle":"orchid_1"}`, "async": true},
+	}}
+}
+
+func TestResponsesWaitForTasksAcrossProviders(t *testing.T) {
+	for _, b := range asyncBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			cfg := &config.Config{Policy: noop.New()}
+			backend := target(b.name)
+			backend.model = b.model
+			upstream := scripted(t, backend, "text")
+			cfg.RegisterCompleter(b.name, upstream)
+			local := configuredGateway(t, cfg)
+			for _, receipt := range []string{"completed", "failed"} {
+				upstream.request.Store(nil)
+				body := waitForTasksRequest()
+				body["model"] = b.name
+				body["input"] = append(body["input"].([]any),
+					map[string]any{"type": "function_call", "name": "wait_for_tasks", "call_id": "call_wait", "arguments": `{"task_handles":["orchid_1"]}`},
+					map[string]any{"type": "function_call_output", "call_id": "call_lookup", "output": receipt + " receipt"},
+					map[string]any{"type": "function_call_output", "call_id": "call_wait", "output": "orchid_1 resolved"})
+				status, _, raw := post(t, local, "/v1/responses", body)
+				requireStatus(t, status, 200, raw)
+				checkWaitReplay(t, *upstream.request.Load(), "call_wait", receipt+" receipt")
+			}
+		})
+	}
+}
+
+func checkWaitReplay(t *testing.T, raw []byte, waitID, receipt string) {
+	t.Helper()
+	wait := at(object(t, raw), "tools", 1)
+	equal(t, "wait declaration", at(wait, "name"), "wait_for_tasks")
+	if at(wait, "async") == true {
+		t.Fatal("the wait function must be synchronous")
+	}
+	sent := string(raw)
+	const status = "orchid_1 resolved"
+	for _, value := range []string{receipt, status} {
+		equal(t, "occurrences of "+value, strings.Count(sent, value), 1)
+	}
+	for _, id := range []string{"call_lookup", waitID} {
+		equal(t, "call and result IDs for "+id, strings.Count(sent, `"`+id+`"`), 2)
+	}
+	if strings.Index(sent, receipt) > strings.Index(sent, status) {
+		t.Fatal("the task result must precede the wait status")
+	}
 }

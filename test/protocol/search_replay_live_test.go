@@ -12,9 +12,7 @@ import (
 	"time"
 )
 
-// Some clients keep tool items and discard reasoning. Search signatures
-// authenticate only their own steps. A later call needs its own thought.
-// Exercise real HTTP clients, including a switch away from Gemini.
+// Dropping reasoning requires a separate placeholder for each function round.
 func TestLiveSearchWithoutReasoning(t *testing.T) {
 	referenceLive(t)
 	backends := asyncBackends()
@@ -76,16 +74,12 @@ func TestLiveSearchWithoutReasoning(t *testing.T) {
 				t.Run("to="+b.name, func(t *testing.T) {
 					reply, native := asyncStream(t, local, wire, b, body)
 					checkAsyncAnswer(t, wire, reply, "AZURE")
+					if !bytes.Contains(native.requestBody, []byte("search_tools")) || !bytes.Contains(native.requestBody, []byte("Loaded functions: lookup")) || bytes.Contains(native.requestBody, []byte("defer_loading")) || bytes.Contains(native.requestBody, []byte("tool_search")) {
+						t.Fatalf("lost local search history on %s", b.protocol)
+					}
 					if b.protocol != "interactions" {
-						if bytes.Contains(native.requestBody, []byte("wmts_")) || bytes.Contains(native.requestBody, []byte("skip_thought_signature_validator")) {
+						if bytes.Contains(native.requestBody, []byte("skip_thought_signature_validator")) {
 							t.Fatal("Gemini replay state leaked across providers")
-						}
-						resultType := "tool_search_output"
-						if b.protocol == "anthropic" {
-							resultType = "tool_search_tool_result"
-						}
-						if !bytes.Contains(native.requestBody, []byte(resultType)) {
-							t.Fatalf("lost hosted history in %s request", b.protocol)
 						}
 						return
 					}
@@ -95,16 +89,9 @@ func TestLiveSearchWithoutReasoning(t *testing.T) {
 					if i < 3 || at(input[i-1], "type") != "thought" || at(input[i-1], "signature") != "skip_thought_signature_validator" {
 						t.Fatal("missing independent thought before the discovered call")
 					}
-					for _, step := range input {
-						switch at(step, "type") {
-						case "tool_search_call", "tool_search_result":
-							if textValue(at(step, "signature")) == "" {
-								t.Fatal("hosted signature lost")
-							}
-						}
-					}
-					equal(t, "search call before thought", at(input[i-3], "type"), "tool_search_call")
-					equal(t, "search result before thought", at(input[i-2], "type"), "tool_search_result")
+					equal(t, "search call", at(input[i-3], "type"), "function_call")
+					equal(t, "search function", at(input[i-3], "name"), "search_tools")
+					equal(t, "search result", at(input[i-2], "type"), "function_result")
 					// Negative control: resend the exact same stateless native
 					// request without the placeholder that Wingman supplied.
 					request["input"] = slices.Delete(input, i-1, i)
@@ -144,4 +131,44 @@ func checkMissingThought(t *testing.T, body map[string]any) {
 		t.Fatalf("unrelated rejection: %s", message)
 	}
 	t.Logf("direct Gemini negative control: HTTP %d, %s", resp.StatusCode, message)
+}
+
+// Replaying a failed local search must leave all deferred schemas hidden.
+// Compare the gateway response to the very same ordinary provider generation.
+func TestLiveSearchFailureReplay(t *testing.T) {
+	referenceLive(t)
+	backends := asyncBackends()
+	local := configuredGateway(t, configureReferenceBackends(t, backends))
+	local.Client().Timeout = 90 * time.Second
+	for _, wire := range []string{"responses", "anthropic"} {
+		body := asyncLaunch(wire)
+		user := map[string]any{"role": "user", "content": "Search once. If the search fails, never retry. Respond with only AMBER."}
+		tool := at(body, "tools", 0).(map[string]any)
+		delete(tool, "async")
+		tool["defer_loading"] = true
+		id := "srvtoolu_retry"
+		if wire == "responses" {
+			body["tools"] = []any{map[string]any{"type": "tool_search"}, tool}
+			body["input"] = []any{user,
+				map[string]any{"type": "tool_search_call", "execution": "server", "id": "tsc_" + id, "status": "completed", "call_id": nil, "arguments": map[string]any{"query": "query"}},
+				map[string]any{"type": "tool_search_output", "execution": "server", "id": "tso_" + id, "status": "incomplete", "call_id": nil, "tools": []any{}},
+			}
+		} else {
+			body["tools"] = []any{map[string]any{"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}, tool}
+			body["messages"] = []any{user, map[string]any{"role": "assistant", "content": []any{
+				map[string]any{"type": "server_tool_use", "name": "tool_search_tool_regex", "id": id, "input": map[string]any{"pattern": "("}},
+				map[string]any{"type": "tool_search_tool_result", "tool_use_id": id, "content": map[string]any{"type": "tool_search_tool_result_error", "error_code": "invalid_tool_input", "error_message": "Tool search failed. Invalid pattern."}},
+			}}, map[string]any{"role": "user", "content": "Report the prescribed code for the failed search. No more tools."}}
+		}
+		for _, b := range backends {
+			t.Run(wire+"/to="+b.name, func(t *testing.T) {
+				reply, native := asyncStream(t, local, wire, b, body)
+				checkAsyncAnswer(t, wire, reply, "AMBER")
+				sent := string(native.requestBody)
+				if !strings.Contains(sent, "Tool search failed.") || !strings.Contains(sent, "search_tools") || strings.Contains(sent, "lookup") || strings.Contains(sent, "defer_loading") || strings.Contains(sent, "tool_search") {
+					t.Fatal("failed search revealed a hidden schema or lost the error")
+				}
+			})
+		}
+	}
 }

@@ -111,11 +111,13 @@ const (
 	ToolKindShell      ToolKind = "shell"
 	ToolKindToolSearch ToolKind = "tool_search"
 	ToolKindWait       ToolKind = "wait"
+	ToolKindHosted     ToolKind = "hosted"
 )
 
 type Display struct {
-	Width  int
-	Height int
+	EnableZoom bool
+	Width      int
+	Height     int
 
 	// Environment is "browser" / "ubuntu" / "windows" / "mac" for the OpenAI
 	// Responses computer tool. Anthropic's computer tool ignores it.

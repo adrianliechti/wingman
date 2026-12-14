@@ -155,7 +155,6 @@ func TestResponderRefusalSnapshots(t *testing.T) {
 func TestResponderArgumentsDoneWithoutItemDone(t *testing.T) {
 	for _, tc := range []struct{ item, event, field string }{
 		{"function_call", "function_call_arguments", "arguments"},
-		{"custom_tool_call", "custom_tool_call_input", "input"},
 	} {
 		t.Run(tc.item, func(t *testing.T) {
 			stream := fmt.Sprintf("data: "+`{"type":"response.output_item.added","item":{"type":"%s","id":"item","call_id":"call","name":"inspect"}}`+

@@ -1,7 +1,6 @@
 package anthropic
 
 import (
-	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"slices"
@@ -66,6 +65,7 @@ type StreamingAccumulator struct {
 
 	// State tracking
 	started    bool
+	final      *provider.Completion
 	stopReason StopReason
 
 	// Content blocks may interleave; deltas are routed to stable indexes
@@ -83,6 +83,7 @@ type StreamingAccumulator struct {
 	compactionID    string
 	compactionIndex int
 
+	tools          []provider.Tool
 	toolIndexByID  map[string]int
 	toolCallsByID  map[string]*provider.ToolCall
 	lastToolCallID string
@@ -179,20 +180,15 @@ func (s *StreamingAccumulator) stopBlock(index int) error {
 
 	for id, toolIndex := range s.toolIndexByID {
 		if toolIndex == index {
-			if call := s.toolCallsByID[id]; call != nil && call.Arguments != "" {
-				if _, translatedInput, translated := translateToolCall(*call); translated {
-					if data, err := json.Marshal(translatedInput); err == nil {
-						if err := s.emitEvent(StreamEvent{
-							Type:  StreamEventContentBlockDelta,
-							Index: index,
-							Delta: &Delta{
-								Type:        "input_json_delta",
-								PartialJSON: string(data),
-							},
-						}); err != nil {
-							return err
-						}
-					}
+			call := s.toolCallsByID[id]
+			if err := validateToolUse(call, s.tools, s.final); err != nil {
+				return err
+			}
+			if call != nil && call.Namespace != "" {
+				// Client toolsets deliver exactly one complete input delta per member.
+				returnErr := s.emitEvent(StreamEvent{Type: StreamEventContentBlockDelta, Index: index, Delta: &Delta{Type: "input_json_delta", PartialJSON: provider.NormalizeToolCallArguments(*call).Arguments}})
+				if returnErr != nil {
+					return returnErr
 				}
 			}
 			break
@@ -461,7 +457,7 @@ func (s *StreamingAccumulator) addContent(parts []provider.Content) error {
 		}
 
 		if content.ToolCall != nil {
-			hosted := content.ToolCall.Kind == provider.ToolKindToolSearch && content.ToolCall.Execution != "client"
+			hosted := content.ToolCall.IsHostedSearch()
 			if !hosted {
 				s.stopReason = StopReasonToolUse
 			}
@@ -485,6 +481,9 @@ func (s *StreamingAccumulator) addContent(parts []provider.Content) error {
 			if content.ToolCall.Kind != "" {
 				state.Kind = content.ToolCall.Kind
 			}
+			if content.ToolCall.Namespace != "" {
+				state.Namespace = content.ToolCall.Namespace
+			}
 			if content.ToolCall.Name != "" {
 				state.Name = content.ToolCall.Name
 			}
@@ -493,16 +492,15 @@ func (s *StreamingAccumulator) addContent(parts []provider.Content) error {
 			}
 			state.Arguments += content.ToolCall.Arguments
 
-			name, _, translated := translateToolCall(*state)
-
 			if !found {
 				var err error
 				block := &ContentBlock{
-					Type:   "tool_use",
-					ID:     id,
-					Name:   name,
-					Input:  map[string]any{},
-					Caller: &BlockCaller{Type: "direct"},
+					Type:        "tool_use",
+					ID:          id,
+					Name:        state.Name,
+					ToolsetName: state.Namespace,
+					Input:       map[string]any{},
+					Caller:      &BlockCaller{Type: "direct"},
 				}
 				if hosted {
 					block = &toContentBlocks([]provider.Content{content})[0]
@@ -521,7 +519,7 @@ func (s *StreamingAccumulator) addContent(parts []provider.Content) error {
 
 			s.lastToolCallID = id
 
-			if !translated && content.ToolCall.Arguments != "" {
+			if content.ToolCall.Arguments != "" && state.Namespace == "" {
 				if err := s.emitEvent(StreamEvent{
 					Type:  StreamEventContentBlockDelta,
 					Index: index,
@@ -532,6 +530,11 @@ func (s *StreamingAccumulator) addContent(parts []provider.Content) error {
 				}); err != nil {
 					return err
 				}
+			}
+		}
+		if content.ToolResult != nil && content.ToolResult.Kind == provider.ToolKindHosted {
+			if err := s.webResult(content.ToolResult); err != nil {
+				return err
 			}
 		}
 		if content.ToolResult != nil && content.ToolResult.Kind == provider.ToolKindToolSearch && content.ToolResult.Execution != "client" {
@@ -566,6 +569,7 @@ func (s *StreamingAccumulator) Complete() error {
 	if result.Status == provider.CompletionStatusFailed {
 		return completionFailure(result)
 	}
+	s.final = result
 
 	if err := s.addContent(s.replay.Finish()); err != nil {
 		return err
@@ -622,8 +626,9 @@ func (s *StreamingAccumulator) Complete() error {
 		Type:         StreamEventMessageDelta,
 		MessageDelta: messageDelta,
 		DeltaUsage: &DeltaUsage{
-			InputTokens:  inputTokens,
-			OutputTokens: outputTokens,
+			ServerToolUse: webUsage(result.Message),
+			InputTokens:   inputTokens,
+			OutputTokens:  outputTokens,
 
 			OutputTokensDetails: outputTokensDetails,
 

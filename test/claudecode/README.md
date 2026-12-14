@@ -91,6 +91,12 @@ The Bedrock regression runs the CLI through Wingman's real handler and Bedrock
 adapter with a scripted Converse transport, checking trailing system instructions
 and the CLI's keep-all thinking setting.
 
+`TestClaudeCodeOfflineWebSearch` runs Claude Code through Wingman with a
+scripted model and searcher. It checks the outer `WebSearch` call, nested
+server search, matching result IDs and final answers for success and failure.
+Claude Code 2.1.346 hides web tools in `--bare` mode, so this test uses
+`--restricted`, an isolated home, Chrome disabled and only `WebSearch` allowed.
+
 ## Hard scenarios
 
 `TestClaudeCodeHard` covers what the base scenarios avoid, with the same

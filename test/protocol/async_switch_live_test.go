@@ -189,8 +189,7 @@ func checkAsyncReplay(t *testing.T, wire string, b liveBackend, id, status, code
 		t.Fatalf("missing or duplicated %s result", status)
 	}
 	request := object(t, sent.requestBody)
-	// Check both IDs and ordering. Blocking APIs may fold running and
-	// late output into one immediate result, while native Messages keeps both.
+	// Every target gets one paired result for each Messages call.
 	calls, results := map[string]string{}, map[string][]map[string]any{}
 	var items []any
 	if b.protocol == "anthropic" {
@@ -227,25 +226,18 @@ func checkAsyncReplay(t *testing.T, wire string, b liveBackend, id, status, code
 		}
 	}
 	jobID := id
-	count := 1
 	if wire == "anthropic" {
 		jobID = "toolu_lookup"
 		equal(t, "wait ID", calls[id], "wait")
 		equal(t, "wait result count", len(results[id]), 1)
-		if b.protocol == "anthropic" {
-			count = 2
-		}
 	}
 	equal(t, "lookup ID", calls[jobID], "lookup")
-	equal(t, "lookup result count", len(results[jobID]), count)
-	if count == 2 {
-		equal(t, "running status", at(results[jobID][0], "status"), "running")
-	}
+	equal(t, "lookup result count", len(results[jobID]), 1)
 	if wire == "anthropic" && status == "failed" {
 		if b.protocol != "responses" {
-			equal(t, "native failure flag", results[jobID][count-1]["is_error"], true)
+			equal(t, "native failure flag", results[jobID][0]["is_error"], true)
 		}
-		if b.protocol != "anthropic" && !strings.Contains(string(sent.requestBody), "[failed]") {
+		if !strings.Contains(string(sent.requestBody), "[failed]") {
 			t.Fatal("missing failure marker on paired output")
 		}
 	}
@@ -322,5 +314,51 @@ func TestLiveAsyncProviderErrors(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// The Responses guide defines wait_for_tasks as a client-owned synchronous
+// function. The model selects handles. Receipts still use API call IDs.
+func TestLiveResponsesWaitForTasks(t *testing.T) {
+	referenceLive(t)
+	backends := asyncBackends()
+	local := configuredGateway(t, configureReferenceBackends(t, backends))
+	local.Client().Timeout = 90 * time.Second
+	for _, b := range backends {
+		t.Run("from="+b.name, func(t *testing.T) {
+			body := waitForTasksRequest()
+			answer, up := asyncStream(t, local, "responses", b, body)
+			item := singleToolItem(t, answer, "output", "function_call")
+			equal(t, "wait name", item["name"], "wait_for_tasks")
+			if item["async"] == true {
+				t.Fatal("wait call is async")
+			}
+			args := object(t, []byte(textValue(item["arguments"])))
+			equal(t, "selected handle", at(args, "task_handles", 0), "orchid_1")
+			if len(args["task_handles"].([]any)) != 1 {
+				t.Fatal("unexpected handle count")
+			}
+			waitID := textValue(item["call_id"])
+			if waitID == "" || !strings.Contains(string(up.body), waitID) {
+				t.Fatal("lost wait ID")
+			}
+			for _, dest := range backends {
+				for _, receipt := range []string{"SAPPHIRE", "AMBER"} {
+					t.Run("to="+dest.name+"/"+receipt, func(t *testing.T) {
+						next := maps.Clone(body)
+						status := "completed"
+						if receipt == "AMBER" {
+							status = "failed"
+						}
+						next["input"] = append(slices.Clone(body["input"].([]any)), item,
+							map[string]any{"type": "function_call_output", "call_id": "call_lookup", "output": status + " receipt " + receipt},
+							map[string]any{"type": "function_call_output", "call_id": waitID, "output": "orchid_1 resolved"})
+						result, replay := asyncStream(t, local, "responses", dest, next)
+						checkAsyncAnswer(t, "responses", result, receipt)
+						checkWaitReplay(t, replay.requestBody, waitID, receipt)
+					})
+				}
+			}
+		})
 	}
 }

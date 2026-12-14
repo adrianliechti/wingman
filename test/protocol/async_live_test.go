@@ -140,19 +140,16 @@ func checkRunningTool(t *testing.T, b liveBackend, schema map[string]any, run ru
 	request := object(t, native.requestBody)
 	wait := singleToolItem(t, reply, "content", "tool_use")
 	equal(t, "wait call", wait["name"], "wait")
+	equal(t, "wait function", at(request, "tools", 1, "name"), "wait")
+	if !strings.Contains(string(native.requestBody), "still running") || strings.Contains(string(native.requestBody), "wait_20261101") {
+		t.Fatal("running tool and wait were not adapted")
+	}
 	if b.protocol == "anthropic" {
-		equal(t, "wait declaration", at(request, "tools", 1, "type"), "wait_20261101")
-		equal(t, "progress", at(request, "messages", 2, "content", 0, "status"), "running")
+		equal(t, "maximum timeout", number(at(request, "tools", 1, "input_schema", "properties", "timeout_seconds", "maximum")), 5)
 		message, _, _, _ := anthropicFieldMessage(t, native.body)
-		equal(t, "native wait ID", singleToolItem(t, message, "content", "tool_use")["id"], wait["id"])
-	} else {
-		equal(t, "emulated wait", at(request, "tools", 1, "name"), "wait")
-		if !strings.Contains(string(native.requestBody), "still running") || strings.Contains(string(native.requestBody), "wait_20261101") {
-			t.Fatal("running tool and wait were not adapted")
-		}
-		if b.protocol == "responses" {
-			equal(t, "wait call ID", nativeResponsesCall(t, native)["call_id"], wait["id"])
-		}
+		equal(t, "wait ID", singleToolItem(t, message, "content", "tool_use")["id"], wait["id"])
+	} else if b.protocol == "responses" {
+		equal(t, "wait call ID", nativeResponsesCall(t, native)["call_id"], wait["id"])
 	}
 	body["messages"] = append(history, map[string]any{"role": "assistant", "content": reply["content"]},
 		map[string]any{"role": "user", "content": []any{
@@ -161,9 +158,7 @@ func checkRunningTool(t *testing.T, b liveBackend, schema map[string]any, run ru
 		}})
 	final, replay := run(body, "SAPPHIRE")
 	equal(t, "final stop", final["stop_reason"], "end_turn")
-	if b.protocol == "anthropic" {
-		equal(t, "late result ID", at(object(t, replay.requestBody), "messages", 4, "content", 1, "tool_use_id"), "toolu_lookup")
-	} else if strings.Count(string(replay.requestBody), "SAPPHIRE") != 1 {
+	if strings.Count(string(replay.requestBody), "SAPPHIRE") != 1 {
 		t.Fatal("lost or duplicated late result")
 	}
 }

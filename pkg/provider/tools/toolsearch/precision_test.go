@@ -23,22 +23,16 @@ func TestCatalogSchemaNumbers(t *testing.T) {
 			t.Fatalf("schema changed: %s (%v)", data, err)
 		}
 	}
-	// Resolving another reference rewrites the catalog; complete definitions
-	// must retain their original numbers through that rewrite.
-	payload := []byte(`[{"type":"function","name":"lookup","parameters":` + schema + `},{"type":"function","name":"other"}]`)
-	messages := []provider.Message{{Content: []provider.Content{provider.ToolResultContent(provider.ToolResult{Kind: provider.ToolKindToolSearch, Payload: payload})}}}
-	resolved, err := ResolveResults(messages, []provider.Tool{{Name: "other", Parameters: map[string]any{"type": "object"}}})
+	payload := []byte(`[{"type":"function","name":"lookup","parameters":` + schema + `}]`)
+	data, err := Payload(Tools(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var items []struct {
 		Parameters jsontext.Value `json:"parameters"`
 	}
-	if err := json.Unmarshal(resolved[0].Content[0].ToolResult.Payload, &items); err != nil {
-		t.Fatal(err)
-	}
-	if string(items[0].Parameters) != schema || string(items[1].Parameters) != `{"type":"object"}` {
-		t.Fatalf("catalog changed: %+v", items)
+	if err := json.Unmarshal(data, &items); err != nil || string(items[0].Parameters) != schema {
+		t.Fatalf("payload lost schema numbers: %s %v", data, err)
 	}
 	if got := Tools(append(payload, []byte(`[]`)...)); got != nil {
 		t.Fatal("accepted trailing JSON")

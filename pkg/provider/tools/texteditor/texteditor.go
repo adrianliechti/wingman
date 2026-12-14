@@ -1,21 +1,15 @@
-// Package texteditor bridges the two model-native file-editing tool dialects:
-// OpenAI's apply_patch (create/update/delete operations carrying V4A diffs)
-// and Anthropic's text editor (view/create/str_replace/insert commands).
-//
-// A text-editor tool keeps the dialect of the client that registered it
-// (provider.Tool.Name). Backends with a native tool of the same dialect use
-// it directly; all other backends emulate the tool as a plain function tool
-// in the client's dialect (see FunctionTool), so tool calls and results
-// round-trip without lossy diff/str_replace conversion. The Operation/Input
-// converters cover the remaining cross-dialect cases: replaying mixed
-// histories and Codex's freeform patch envelope.
+// Package texteditor describes client-executed edits as ordinary functions.
+// Keep typed patch operations, freeform patches and editor commands distinct
+// so a provider switch never requires translating an edit.
 package texteditor
 
 import (
+	"cmp"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"fmt"
 	"strings"
 
-	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
 )
 
@@ -34,196 +28,36 @@ type Operation struct {
 	Diff string `json:"diff,omitzero"`
 }
 
+// ParseOperation also reads the operation name from an "operation" field,
+// either flat or nested as on apply_patch_call items. GPT models use these
+// shapes even when the function schema names the field "type".
 func ParseOperation(args string) Operation {
-	var op Operation
-	json.Unmarshal([]byte(args), &op)
+	var input struct {
+		Operation
+		Alias jsontext.Value `json:"operation"`
+	}
+	if json.Unmarshal([]byte(args), &input) != nil {
+		return Operation{}
+	}
+	op := input.Operation
+	switch input.Alias.Kind() {
+	case '"':
+		if op.Type == "" && json.Unmarshal(input.Alias, &op.Type) != nil {
+			return Operation{}
+		}
+	case '{':
+		var nested Operation
+		if json.Unmarshal(input.Alias, &nested) != nil {
+			return Operation{}
+		}
+		op.Type, op.Path, op.Diff = cmp.Or(op.Type, nested.Type), cmp.Or(op.Path, nested.Path), cmp.Or(op.Diff, nested.Diff)
+	}
 	return op
 }
 
 func (op Operation) Args() string {
-	data, _ := json.Marshal(map[string]any{
-		"type": op.Type,
-		"path": op.Path,
-		"diff": op.Diff,
-	}, json.Deterministic(true))
+	data, _ := json.Marshal(op)
 	return string(data)
-}
-
-// Input is a text editor command input.
-type Input struct {
-	Command string `json:"command"`
-	Path    string `json:"path"`
-
-	FileText string `json:"file_text,omitzero"`
-
-	OldStr string `json:"old_str,omitzero"`
-	NewStr string `json:"new_str,omitzero"`
-
-	InsertLine *int   `json:"insert_line,omitzero"`
-	InsertText string `json:"insert_text,omitzero"`
-
-	ViewRange []int `json:"view_range,omitempty"`
-}
-
-func ParseInput(args string) Input {
-	var input Input
-	json.Unmarshal([]byte(args), &input)
-	return input
-}
-
-func (in Input) Args() string {
-	data, _ := json.Marshal(in)
-	return string(data)
-}
-
-func (in Input) Map() map[string]any {
-	data, _ := json.Marshal(in)
-
-	result := map[string]any{}
-	jsonutil.Unmarshal(data, &result)
-
-	return result
-}
-
-// Input converts an apply_patch operation to the closest text editor command.
-// delete_file has no text editor equivalent and degrades to a view of the path.
-func (op Operation) Input() Input {
-	switch op.Type {
-	case "create_file":
-		return Input{
-			Command:  "create",
-			Path:     op.Path,
-			FileText: diffAddedLines(op.Diff),
-		}
-
-	case "update_file":
-		oldStr, newStr := splitDiff(op.Diff)
-		return Input{
-			Command: "str_replace",
-			Path:    op.Path,
-			OldStr:  oldStr,
-			NewStr:  newStr,
-		}
-
-	default:
-		return Input{
-			Command: "view",
-			Path:    op.Path,
-		}
-	}
-}
-
-// Operation converts a text editor command to the closest apply_patch
-// operation. view has no apply_patch equivalent and degrades to an empty
-// update_file; insert loses its line anchor (the diff carries added lines only).
-func (in Input) Operation() Operation {
-	switch in.Command {
-	case "create":
-		return Operation{
-			Type: "create_file",
-			Path: in.Path,
-			Diff: addedDiff(in.FileText),
-		}
-
-	case "str_replace":
-		return Operation{
-			Type: "update_file",
-			Path: in.Path,
-			Diff: replaceDiff(in.OldStr, in.NewStr),
-		}
-
-	case "insert":
-		return Operation{
-			Type: "update_file",
-			Path: in.Path,
-			Diff: addedDiff(in.InsertText),
-		}
-
-	default:
-		return Operation{
-			Type: "update_file",
-			Path: in.Path,
-		}
-	}
-}
-
-// diffAddedLines extracts the file contents of a create_file diff (every line
-// prefixed with "+").
-func diffAddedLines(diff string) string {
-	var lines []string
-
-	for line := range strings.Lines(diff) {
-		line = strings.TrimSuffix(line, "\n")
-
-		if rest, ok := strings.CutPrefix(line, "+"); ok {
-			lines = append(lines, rest)
-		}
-	}
-
-	return strings.Join(lines, "\n")
-}
-
-// splitDiff converts a V4A update diff into the old/new pair of a str_replace.
-// Context lines (" "-prefixed or bare) are kept on both sides so the old text
-// matches the file uniquely. Hunks separated by "@@" markers are concatenated —
-// a best-effort approximation, since one str_replace cannot span disjoint
-// regions of a file.
-func splitDiff(diff string) (string, string) {
-	var oldLines, newLines []string
-
-	for line := range strings.Lines(diff) {
-		line = strings.TrimSuffix(line, "\n")
-
-		switch {
-		case strings.HasPrefix(line, "@@"):
-			// hunk marker, optionally with a location anchor — not file content
-
-		case strings.HasPrefix(line, "-"):
-			oldLines = append(oldLines, line[1:])
-
-		case strings.HasPrefix(line, "+"):
-			newLines = append(newLines, line[1:])
-
-		case strings.HasPrefix(line, " "):
-			oldLines = append(oldLines, line[1:])
-			newLines = append(newLines, line[1:])
-
-		default:
-			oldLines = append(oldLines, line)
-			newLines = append(newLines, line)
-		}
-	}
-
-	return strings.Join(oldLines, "\n"), strings.Join(newLines, "\n")
-}
-
-func addedDiff(content string) string {
-	if content == "" {
-		return ""
-	}
-
-	var b strings.Builder
-
-	for line := range strings.SplitSeq(strings.TrimRight(content, "\n"), "\n") {
-		b.WriteString("+" + line + "\n")
-	}
-
-	return b.String()
-}
-
-func replaceDiff(oldText, newText string) string {
-	var b strings.Builder
-	b.WriteString("@@\n")
-
-	for line := range strings.SplitSeq(strings.TrimRight(oldText, "\n"), "\n") {
-		b.WriteString("-" + line + "\n")
-	}
-
-	for line := range strings.SplitSeq(strings.TrimRight(newText, "\n"), "\n") {
-		b.WriteString("+" + line + "\n")
-	}
-
-	return b.String()
 }
 
 // Envelope renders the operation as the raw patch envelope Codex's freeform
@@ -258,14 +92,15 @@ func IsEnvelope(input string) bool {
 	return strings.HasPrefix(strings.TrimLeft(input, " \t\r\n"), "*** Begin Patch")
 }
 
-// ParseEnvelope is the inverse of Envelope: it extracts the operation type,
-// path, and diff body from a raw patch envelope produced by Codex. Multi-file
-// envelopes degrade to their first operation; use ParseEnvelopeOperations to
-// keep all of them.
+// ParseEnvelope is only for legacy single-file calls. Never convert a
+// multi-file patch or a move into a partial edit.
 func ParseEnvelope(input string) Operation {
+	if strings.Contains(input, "\n*** Move to: ") {
+		return Operation{}
+	}
 	ops := ParseEnvelopeOperations(input)
 
-	if len(ops) == 0 {
+	if len(ops) != 1 {
 		return Operation{}
 	}
 
@@ -324,28 +159,29 @@ func ParseEnvelopeOperations(input string) []Operation {
 	return ops
 }
 
-// FunctionTool renders a text-editor tool as a plain function tool in the same
-// dialect, for backends without a native equivalent. Keeping the client's
-// dialect end-to-end means calls and results need no conversion.
+// FreeformDescription keeps a patch in one custom tool input, including
+// multiple file operations and renames.
+const FreeformDescription = "Edit files by passing one complete patch in input. Start with *** Begin Patch and finish with *** End Patch. Include every file operation and any *** Move to: lines."
+
+// FunctionTool uses the same schema on every upstream. Responses otherwise
+// makes optional fields (such as insert_line on a view) required.
 func FunctionTool(t provider.Tool) provider.Tool {
+	fn := provider.Tool{
+		Name: t.Name, Strict: new(false), Async: t.Async,
+		Deferred: t.Deferred, InputScoped: t.InputScoped,
+	}
 	if t.Name == NameApplyPatch {
-		return provider.Tool{
-			Name:        NameApplyPatch,
-			Description: applyPatchDescription,
-			Parameters:  applyPatchSchema(),
-			Async:       t.Async,
-			Deferred:    t.Deferred,
+		fn.Description, fn.Parameters = applyPatchDescription, applyPatchSchema()
+	} else {
+		fn.Name, fn.Description, fn.Parameters = NameTextEditor, textEditorDescription, textEditorSchema()
+		if t.MaxCharacters > 0 {
+			fn.Description += fmt.Sprintf(" View results may be truncated to %d characters.", t.MaxCharacters)
 		}
 	}
-
-	return provider.Tool{
-		Name:        NameTextEditor,
-		Description: textEditorDescription,
-		Parameters:  textEditorSchema(),
-	}
+	return fn
 }
 
-const applyPatchDescription = `Create, update, or delete files in the workspace. ` +
+const applyPatchDescription = `Create, update, or delete one file per call in the workspace. ` +
 	`Updates are expressed as V4A diffs: one or more hunks, each introduced by a line containing "@@" ` +
 	`(optionally followed by the enclosing function or class as a locator), ` +
 	`where removed lines start with "-", added lines with "+", and unchanged context lines with a single space. ` +
@@ -374,7 +210,7 @@ func applyPatchSchema() map[string]any {
 	}
 }
 
-const textEditorDescription = `View and edit text files in the workspace. ` +
+const textEditorDescription = `View and edit text files in the workspace. Supply only the parameters for the chosen command. ` +
 	`Use "view" to read a file (optionally a line range) or list a directory, "create" to write a new file, ` +
 	`"str_replace" to replace text that occurs exactly once in a file, and "insert" to add text after a given line. ` +
 	`For str_replace, old_str must match the file contents exactly (including whitespace) at exactly one location; ` +

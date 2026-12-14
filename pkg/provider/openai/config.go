@@ -67,9 +67,6 @@ func (c *Config) isAzureResource() bool {
 	return c.endpointMatches("openai.azure.com", "cognitiveservices.azure.com", "services.ai.azure.com")
 }
 
-// isOpenAI reports whether the endpoint hosts OpenAI models and thus supports
-// built-in tools like apply_patch. OpenAI-compatible third-party endpoints
-// (xAI, proxies, …) get function-tool emulation instead.
 func (c *Config) isOpenAI() bool {
 	return c.url == "" || c.endpointMatches("api.openai.com", "openai.azure.com", "cognitiveservices.azure.com")
 }

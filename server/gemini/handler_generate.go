@@ -47,7 +47,7 @@ func (h *Handler) handleGenerateContent(w http.ResponseWriter, r *http.Request) 
 		w.Header().Set("X-Gemini-Service-Tier", result.UsageMetadata.Tier)
 	}
 
-	result.Candidates = []*Candidate{toCandidate(completion.Message.Content, toFinishReason(completion))}
+	result.Candidates = []*Candidate{toCandidate(completion.Message.Content, toFinishReason(completion), options.Tools...)}
 
 	writeJson(w, result)
 }
@@ -106,6 +106,7 @@ func (h *Handler) handleStreamGenerateContent(w http.ResponseWriter, r *http.Req
 		return err
 	})
 
+	accumulator.tools = options.Tools
 	for completion, err := range completer.Complete(r.Context(), messages, options) {
 		if err != nil {
 			if !headersSent {
@@ -173,11 +174,18 @@ func (h *Handler) parseGenerateRequest(r *http.Request) (provider.Completer, []p
 	}
 	strict := fcc != nil && fcc.Mode == "VALIDATED"
 
+	tools, err := requestTools(req.Tools, strict)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	options := &provider.CompleteOptions{
-		Tools: toTools(req.Tools, strict),
+		Tools: tools,
 		Tier:  parseTier(req.Tier),
 	}
 
+	if err := h.configureWeb(r.Context(), req.Tools, options, messages); err != nil {
+		return nil, nil, nil, err
+	}
 	if fcc != nil {
 		toolOptions := &provider.ToolOptions{
 			Allowed: fcc.AllowedFunctionNames,

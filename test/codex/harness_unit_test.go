@@ -10,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/adrianliechti/wingman/test/harness"
+	"github.com/adrianliechti/wingman/test/harness/cliweb"
 )
 
 func textStream() string {
@@ -167,6 +169,37 @@ func TestValidateStream(t *testing.T) {
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%t, error=%v", tc.valid, err)
 			}
+		})
+	}
+}
+
+// The live-mode flag alone only proves Codex declares web_search. Require
+// the CLI to consume an actual hosted item and the answer that follows it.
+func TestCodexOfflineWebSearch(t *testing.T) {
+	binary := codexBinary(t, false)
+	const model = "gpt-6.3-astra"
+	for _, tc := range []struct{ status, want string }{{"completed", "SAPPHIRE"}, {"failed", "AMBER"}} {
+		t.Run(tc.status, func(t *testing.T) {
+			endpoint := cliweb.New(t, model, tc.status == "failed")
+			result, exchanges, _, events := runCodexWithOptions(t, binary, endpoint, model, "Search for orchid and report the receipt.", "", codexRunOptions{webSearch: "live"})
+			checkExchanges(t, exchanges, model)
+			if result.Answer != tc.want || !slices.ContainsFunc(events, func(e cliEvent) bool { return e.Type == "item.completed" && e.Item.Type == "web_search" }) {
+				t.Errorf("expected a completed web search and %q, got %q", tc.want, result.Answer)
+			}
+			if len(exchanges) != 1 {
+				t.Fatalf("expected a single Responses stream, got %d", len(exchanges))
+			}
+			frames, err := harness.ParseSSE(strings.NewReader(exchanges[0].Response))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, frame := range frames {
+				item, _ := frame.Data["item"].(map[string]any)
+				if frame.Event == "response.output_item.done" && item["type"] == "web_search_call" && item["status"] == tc.status {
+					return
+				}
+			}
+			t.Errorf("missing web_search_call with status %s", tc.status)
 		})
 	}
 }

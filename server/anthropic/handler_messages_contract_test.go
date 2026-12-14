@@ -266,7 +266,7 @@ func TestMessagesFailedToolsAreNotFinalized(t *testing.T) {
 	for _, call := range []provider.ToolCall{
 		{ID: "call_1", Name: "lookup", Arguments: `{"city":`},
 		{ID: "call_1", Name: "ping"},
-		{ID: "call_1", Name: "apply_patch", Kind: provider.ToolKindTextEditor, Arguments: `{"type":"create_file","path":"hello.txt",`},
+		{ID: "call_1", Name: "computer", Arguments: `{"action":"mouse_move","coordinate":[`},
 	} {
 		t.Run(call.Name, func(t *testing.T) {
 			rec := messagesContractRequest(t, []provider.Completion{
@@ -284,8 +284,8 @@ func TestMessagesFailedToolsAreNotFinalized(t *testing.T) {
 				if event.Event == "content_block_stop" || event.Event == "message_stop" {
 					t.Fatalf("failed tool was finalized: %s", event.Raw)
 				}
-				if call.Kind == provider.ToolKindTextEditor && event.Event == "content_block_delta" {
-					t.Fatalf("failure fabricated translated tool arguments: %s", event.Raw)
+				if event.Event == "content_block_delta" && event.Data["delta"].(map[string]any)["partial_json"] != call.Arguments {
+					t.Fatalf("failure changed tool arguments: %s", event.Raw)
 				}
 			}
 		})

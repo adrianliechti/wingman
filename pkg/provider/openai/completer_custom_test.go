@@ -1,64 +1,13 @@
 package openai
 
 import (
-	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
 )
-
-// Chat Completions has no freeform tool type, so a custom tool is emulated as
-// a function tool with a single string parameter rather than falling through
-// to the generic JSON path with no schema.
-func TestConvertTools_CustomEmulated(t *testing.T) {
-	tools, err := convertTools([]provider.Tool{
-		{Kind: provider.ToolKindCustom, Name: "run_python", Description: "Run a script."},
-	})
-
-	if err != nil {
-		t.Fatalf("a custom tool must be emulated, not rejected: %v", err)
-	}
-
-	if len(tools) != 1 {
-		t.Fatalf("expected 1 tool, got %d", len(tools))
-	}
-
-	data, err := json.Marshal(tools[0])
-
-	if err != nil {
-		t.Fatalf("marshal tool: %v", err)
-	}
-
-	var decoded struct {
-		Type     string `json:"type"`
-		Function struct {
-			Name       string         `json:"name"`
-			Parameters map[string]any `json:"parameters"`
-		} `json:"function"`
-	}
-
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		t.Fatalf("unmarshal tool: %v", err)
-	}
-
-	if decoded.Type != "function" || decoded.Function.Name != "run_python" {
-		t.Fatalf("expected a function tool named run_python, got %s", data)
-	}
-
-	props, _ := decoded.Function.Parameters["properties"].(map[string]any)
-
-	if len(props) != 1 {
-		t.Fatalf("expected exactly one parameter, got %v", props)
-	}
-
-	if _, ok := props[custom.InputParameter]; !ok {
-		t.Fatalf("expected the %q parameter, got %v", custom.InputParameter, props)
-	}
-}
 
 // An upstream that repeats the function name on later fragments must not reset
 // the freeform buffer: re-creating it mid-stream would silently discard every
@@ -164,7 +113,7 @@ func TestCompleterCustomToolFlushDoesNotLeakWrapperOnTruncation(t *testing.T) {
 		t.Fatalf("expected 1 tool call, got %d: %+v", len(calls), calls)
 	}
 
-	if strings.Contains(calls[0].Arguments, `"`+custom.InputParameter+`"`) {
+	if strings.Contains(calls[0].Arguments, `"input"`) {
 		t.Fatalf("the emulated wrapper leaked to the client: %q", calls[0].Arguments)
 	}
 

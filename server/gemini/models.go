@@ -99,7 +99,17 @@ type FunctionResponseFileData struct {
 }
 
 // Tool represents a tool the model can use
+type ComputerUse struct {
+	Environment                    string   `json:"environment"`
+	ExcludedPredefinedFunctions    []string `json:"excludedPredefinedFunctions,omitempty"`
+	EnablePromptInjectionDetection bool     `json:"enablePromptInjectionDetection,omitzero"`
+	DisabledSafetyPolicies         []string `json:"disabledSafetyPolicies,omitempty"`
+}
+
 type Tool struct {
+	GoogleSearch         *GoogleSearch          `json:"googleSearch,omitzero"`
+	URLContext           map[string]any         `json:"urlContext,omitzero"`
+	ComputerUse          *ComputerUse           `json:"computerUse,omitzero"`
 	FunctionDeclarations []*FunctionDeclaration `json:"functionDeclarations,omitempty"`
 }
 
@@ -166,11 +176,13 @@ type GenerateContentResponse struct {
 
 // Candidate is a single response candidate
 type Candidate struct {
-	Content       *Content        `json:"content,omitzero"`
-	FinishReason  string          `json:"finishReason,omitzero"`
-	Index         int             `json:"index,omitzero"`
-	SafetyRatings []*SafetyRating `json:"safetyRatings,omitempty"`
-	TokenCount    int             `json:"tokenCount,omitzero"`
+	GroundingMetadata  *GroundingMetadata  `json:"groundingMetadata,omitzero"`
+	URLContextMetadata *URLContextMetadata `json:"urlContextMetadata,omitzero"`
+	Content            *Content            `json:"content,omitzero"`
+	FinishReason       string              `json:"finishReason,omitzero"`
+	Index              int                 `json:"index,omitzero"`
+	SafetyRatings      []*SafetyRating     `json:"safetyRatings,omitempty"`
+	TokenCount         int                 `json:"tokenCount,omitzero"`
 }
 
 // SafetyRating represents a safety evaluation

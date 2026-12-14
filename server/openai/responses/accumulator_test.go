@@ -960,3 +960,26 @@ func TestStreamingAccumulatorTrailingTextAfterClosedMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamingAccumulatorTruncatedCustomJSONIsIncomplete(t *testing.T) {
+	var incomplete bool
+	acc := NewStreamingAccumulator(func(e StreamEvent) error {
+		switch e.Type {
+		case StreamEventFunctionCallArgumentsDone:
+			t.Error("unfinished custom text marked done")
+		case StreamEventFunctionCallDone:
+			incomplete = e.Incomplete
+		}
+		return nil
+	})
+	call := provider.ToolCall{ID: "call_1", Name: "write", Kind: provider.ToolKindCustom, Arguments: "123"}
+	if err := acc.Add(provider.Completion{Message: &provider.Message{Content: []provider.Content{provider.ToolCallContent(call)}}, Status: provider.CompletionStatusIncomplete}); err != nil {
+		t.Fatal(err)
+	}
+	if err := acc.Complete(); err != nil {
+		t.Fatal(err)
+	}
+	if !incomplete {
+		t.Error("a JSON number does not prove a custom input is complete")
+	}
+}

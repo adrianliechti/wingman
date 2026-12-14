@@ -199,13 +199,15 @@ func toolOutputs(output []any) []any {
 
 // optionalFields are emitted by one side only without being a translation
 // defect, keyed by item or event type ("*" applies to every type): phase is a
-// GPT-5 message field; the live API omits status on reasoning items and name
-// on function_call_arguments.done although both are in the schema;
-// obfuscation is OpenAI's payload padding.
+// GPT-5 message field; the live API omits status on reasoning items, name on
+// function_call_arguments.done and empty pending_safety_checks on computer
+// calls although all are in the schema; obfuscation is OpenAI's payload
+// padding.
 var optionalFields = map[string]map[string]bool{
 	"*":                                     {"obfuscation": true},
 	"message":                               {"phase": true},
 	"reasoning":                             {"status": true},
+	"computer_call":                         {"pending_safety_checks": true},
 	"response.function_call_arguments.done": {"name": true},
 }
 

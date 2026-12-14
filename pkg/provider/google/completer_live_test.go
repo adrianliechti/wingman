@@ -187,9 +187,6 @@ func TestComplete_LiveComparison(t *testing.T) {
 						"type": "object", "properties": map[string]any{"project": map[string]any{"type": "string"}}, "required": []string{"project"},
 					}},
 				}}
-				if !nativeToolSearch(model, nil, options) {
-					t.Skip("no hosted tool search")
-				}
 				messages := []provider.Message{provider.UserMessage("Find lookup_project using tool search, then call it with project ALPHA-7. After its result, reply with only the status value.")}
 				result := liveComplete(t, completer, messages, options)
 				// A client need not replay reasoning.
@@ -210,9 +207,6 @@ func TestComplete_LiveComparison(t *testing.T) {
 					t.Fatalf("expected a search for the declared name and its call, loaded %s", loaded)
 				}
 				messages = append(messages, provider.Message{Role: provider.MessageRoleAssistant, Content: content}, provider.ToolMessage(id, `{"status":"READY-7"}`))
-				if !nativeToolSearch(model, messages, options) {
-					t.Fatal("signed search history should replay natively")
-				}
 				liveWantText(t, liveComplete(t, completer, messages, options).Message.Text(), "READY-7")
 			})
 			t.Run("parallel_tools_and_signed_replay", func(t *testing.T) {

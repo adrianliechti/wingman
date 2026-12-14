@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/adrianliechti/wingman/pkg/scraper"
@@ -50,7 +53,17 @@ func (c *Client) Scrape(ctx context.Context, url string, options *scraper.Scrape
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.5")
 
-	resp, err := c.client.Do(req)
+	client := c.client
+	if options.PublicOnly {
+		if !scraper.PublicURL(url) {
+			return nil, fmt.Errorf("non-public URL")
+		}
+		client, err = publicClient(client)
+		if err != nil {
+			return nil, err
+		}
+	}
+	resp, err := client.Do(req)
 
 	if err != nil {
 		return nil, err
@@ -62,10 +75,14 @@ func (c *Client) Scrape(ctx context.Context, url string, options *scraper.Scrape
 		return nil, fmt.Errorf("unexpected status: %s", resp.Status)
 	}
 
+	var body io.Reader = resp.Body
+	if options.PublicOnly {
+		body = io.LimitReader(body, 4<<20)
+	}
 	contentType := resp.Header.Get("Content-Type")
 
 	if strings.Contains(contentType, "text/plain") {
-		data, err := io.ReadAll(resp.Body)
+		data, err := io.ReadAll(body)
 
 		if err != nil {
 			return nil, err
@@ -76,7 +93,7 @@ func (c *Client) Scrape(ctx context.Context, url string, options *scraper.Scrape
 		}, nil
 	}
 
-	doc, err := html.Parse(resp.Body)
+	doc, err := html.Parse(body)
 
 	if err != nil {
 		return nil, err
@@ -259,4 +276,39 @@ func collapseWhitespace(s string) string {
 	s = reSpaces.ReplaceAllString(s, " ")
 	s = reBlankLines.ReplaceAllString(s, "\n\n")
 	return s
+}
+
+// Check the address actually dialed. Resolving once before an ordinary GET
+// would leave a second DNS lookup between validation and connection.
+func publicClient(base *http.Client) (*http.Client, error) {
+	transport := base.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	tr, ok := transport.(*http.Transport)
+	if !ok {
+		return nil, fmt.Errorf("public fetch requires an HTTP transport")
+	}
+	tr = tr.Clone()
+	dialer := net.Dialer{Timeout: 10 * time.Second, Control: func(_, addr string, _ syscall.RawConn) error {
+		target, err := netip.ParseAddrPort(addr)
+		if err != nil || !scraper.PublicIP(target.Addr()) {
+			return fmt.Errorf("non-public destination")
+		}
+		return nil
+	}}
+	tr.DialContext = dialer.DialContext
+	tr.DialTLSContext = nil
+	tr.DialTLS = nil
+	tr.DisableKeepAlives = true
+	// A proxy resolves the destination itself, beyond the dial guard.
+	if base.Transport != nil && tr.Proxy != nil {
+		return nil, fmt.Errorf("direct public fetch cannot use a proxy")
+	}
+	tr.Proxy = nil
+	c := *base
+	c.Transport = tr
+	c.Jar = nil
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &c, nil
 }

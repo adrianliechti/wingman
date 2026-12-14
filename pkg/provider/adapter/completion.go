@@ -127,7 +127,7 @@ func validateOutput(ctx context.Context, properties map[string]any, stream iter.
 		yield(result, nil)
 		return
 	}
-	if len(result.Message.ToolCalls()) == 0 && result.Message.Refusal() == "" {
+	if !result.Message.HasCallerToolCalls() && result.Message.Refusal() == "" {
 		var value any
 		if err := json.Unmarshal([]byte(result.Text()), &value); err != nil || schema.Validate(value) != nil {
 			// Preserve accounting on failed attempts without exposing the answer.

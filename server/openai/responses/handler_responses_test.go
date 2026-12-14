@@ -3,6 +3,7 @@ package responses
 import (
 	"encoding/json/v2"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
@@ -456,7 +457,7 @@ func TestStreamEventsIncludeCustomToolKind(t *testing.T) {
 	for _, event := range events {
 		switch event.Type {
 		case StreamEventFunctionCallAdded, StreamEventFunctionCallArgumentsDelta, StreamEventFunctionCallArgumentsDone, StreamEventFunctionCallDone:
-			if got := opts.kind(event.ToolCallKind, event.ToolCallName); got != provider.ToolKindCustom {
+			if got := opts.kind(event.ToolCallKind, event.ToolCallName, event.ToolCallNamespace); got != provider.ToolKindCustom {
 				t.Fatalf("%s resolved kind = %q, want %q", event.Type, got, provider.ToolKindCustom)
 			}
 		}
@@ -474,5 +475,44 @@ func TestToolChoiceAllowedToolsDefaultMode(t *testing.T) {
 	opts := toToolOptions(&tc)
 	if opts == nil || opts.Choice != provider.ToolChoiceAuto || len(opts.Allowed) != 1 || opts.Allowed[0] != "get_weather" {
 		t.Fatalf("toToolOptions = %+v", opts)
+	}
+}
+
+// A single tool_choice accepts these client tools, so allowed_tools does too.
+func TestToolChoiceAllowedClientTools(t *testing.T) {
+	var tc ToolChoice
+	if err := json.Unmarshal([]byte(`{"type":"allowed_tools","mode":"required","tools":[{"type":"shell"},{"type":"apply_patch"},{"type":"computer"},{"type":"custom","name":"exec_sql"},{"type":"function","name":"get_weather"}]}`), &tc); err != nil {
+		t.Fatal(err)
+	}
+	opts := toToolOptions(&tc)
+	if opts.Choice != provider.ToolChoiceAny || !slices.Equal(opts.Allowed, []string{"shell", "apply_patch", "computer", "exec_sql", "get_weather"}) {
+		t.Fatalf("toToolOptions = %+v", opts)
+	}
+	for _, invalid := range []string{`{"type":"allowed_tools","tools":[{"type":"custom"}]}`, `{"type":"allowed_tools","tools":[{"type":"file_search"}]}`} {
+		if err := json.Unmarshal([]byte(invalid), &tc); err == nil {
+			t.Fatalf("accepted %s", invalid)
+		}
+	}
+}
+
+func TestClientToolNamesAreScoped(t *testing.T) {
+	opts := responseOutputOptions{Tools: []Tool{
+		{Type: ToolTypeNamespace, Name: "other", Tools: []Tool{{Type: ToolTypeCustom, Name: "shell"}, {Type: ToolTypeFunction, Name: "apply_patch"}}},
+		{Type: ToolTypeShell}, {Type: ToolTypeApplyPatch},
+		{Type: ToolTypeFunction, Name: "local_shell"}, {Type: ToolTypeFunction, Name: "bash"},
+		{Type: ToolTypeFunction, Name: "str_replace_based_edit_tool"},
+	}}
+	for _, tc := range []struct {
+		name, namespace string
+		want            provider.ToolKind
+	}{
+		{"shell", "", provider.ToolKindShell}, {"apply_patch", "", provider.ToolKindTextEditor},
+		{"shell", "other", provider.ToolKindCustom}, {"apply_patch", "other", provider.ToolKindFunction},
+		{"local_shell", "", provider.ToolKindFunction}, {"bash", "", provider.ToolKindFunction},
+		{"str_replace_based_edit_tool", "", provider.ToolKindFunction},
+	} {
+		if got := opts.kind(provider.ToolKindFunction, tc.name, tc.namespace); got != tc.want {
+			t.Errorf("%q/%q got %q want %q", tc.namespace, tc.name, got, tc.want)
+		}
 	}
 }

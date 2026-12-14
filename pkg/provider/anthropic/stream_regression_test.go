@@ -96,7 +96,7 @@ func TestStreamToolInputAtBlockStop(t *testing.T) {
 	}{
 		{name: "empty function", input: `{}`, want: `{}`},
 		{name: "populated function", input: `{"id":9007199254740993,"nested":{"a.b":[null,false]}}`, want: `{"id":9007199254740993,"nested":{"a.b":[null,false]}}`},
-		{name: "empty custom", input: `{}`, custom: true},
+		{name: "empty custom", input: `{"input":""}`, custom: true},
 		{name: "populated custom", input: `{"input":"print(42)"}`, want: "print(42)", custom: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

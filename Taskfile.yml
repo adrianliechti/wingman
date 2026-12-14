@@ -95,8 +95,9 @@ tasks:
       TOOL_SEARCH_LIVE: '1'
       TOOL_SEARCH_LIVE_MODELS: 'claude-sonnet-5-5,gpt-6.3-astra,gemini-4-hydrogen'
     cmds:
-      - go test -v -count=1 -timeout 12m ./test/protocol -run '^TestLive(AsyncProviderSwitch|AsyncProviderErrors|AsyncValidationAcrossProviders|SearchWithoutReasoning)$'
+      - go test -v -count=1 -timeout 12m ./test/protocol -run '^TestLive(AsyncProviderSwitch|AsyncProviderErrors|AsyncValidationAcrossProviders|SearchWithoutReasoning|SearchFailureReplay|SearchDecision)$'
       - go test -v -count=1 -timeout 10m ./test/anthropic/features -run '^TestToolSearchCrossProviderLive$/^(messages|responses-namespaced)$/^stream=true$'
+      - go test -v -count=1 -timeout 10m ./test/anthropic/features -run '^TestToolSearchCrossProviderLive$/^responses$/^stream=false$'
 
   test:matrix:
     desc: Check client protocols and provider switches offline
