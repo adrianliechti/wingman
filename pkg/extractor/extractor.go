@@ -19,6 +19,8 @@ var (
 type File = provider.File
 
 type ExtractOptions struct {
+	// TextOnly lets providers skip optional layout data when only Text is used.
+	TextOnly bool
 }
 
 type Document struct {
@@ -52,4 +54,12 @@ type Block struct {
 
 	Score   float64
 	Polygon [][2]float64 // [[x1, y1], [x2, y2], [x3, y3], ...]
+}
+
+// RectanglePolygon returns the corners clockwise from the top left in page coordinates.
+func RectanglePolygon(left, top, right, bottom float64) [][2]float64 {
+	if right <= left || bottom <= top {
+		return nil
+	}
+	return [][2]float64{{left, top}, {right, top}, {right, bottom}, {left, bottom}}
 }

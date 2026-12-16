@@ -974,7 +974,9 @@ extractors:
 
 #### Docling Extractor
 
-Wingman uses the Docling Serve v1 async file API and requests Markdown in the response body. The format list follows Docling Serve 1.42.0, which ships Docling 2.158.0. It includes Office and OpenDocument files, EPUB, email, calendars, audio, and video. Conversion depends on the backends enabled on your server. JSON input must be a Docling document. [Docling Serve 1.42.0 release](https://github.com/docling-project/docling-serve/releases/tag/v1.42.0)
+Wingman uses the Docling Serve v1 async file API and requests Markdown in the response body. For [JSON extraction](API.md#extract), Wingman also requests the Docling document in the same conversion. When page positions are available, the response includes polygons for text, checkboxes, tables and pictures. Single-page tables use cell boxes when available.
+
+The format list follows Docling Serve 1.42.0, which ships Docling 2.158.0. It includes Office and OpenDocument files, EPUB, email, calendars, audio, and video. Conversion depends on the backends enabled on your server. JSON input must be a Docling document. [Docling Serve 1.42.0 release](https://github.com/docling-project/docling-serve/releases/tag/v1.42.0)
 
 Set `url` to the service base URL. If authentication is enabled, `token` supplies the `X-Api-Key` header on uploads, status checks, and result downloads.
 
@@ -1008,6 +1010,8 @@ extractors:
 #### Mistral Extractor
 
 Supports PDF, DOCX, PPTX, PNG, JPEG, and AVIF. `model` selects the OCR model and defaults to `mistral-ocr-latest`. `url` defaults to `https://api.mistral.ai/v1/`; requests go to `{url}/ocr`.
+
+For [JSON extraction](API.md#extract), Wingman requests [Mistral OCR blocks](https://docs.mistral.ai/studio/document-processing/process-documents#locate-content-with-blocks-and-bounding-boxes) and returns their polygons in reading order. When available, `score` is the average confidence in the block's content. The document text keeps the original Markdown. Pages without usable blocks retain their page-level Markdown block and any image boxes. If an older endpoint rejects a layout option during validation, Wingman retries once without that option.
 
 ```yaml
 extractors:

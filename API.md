@@ -545,6 +545,10 @@ Extract text from files or URLs.
 |-----------|----------------------|-------------------------------------------|
 | `Accept`  | `application/json`   | Structured output with OCR details        |
 
+For file uploads, send `Accept: application/json` and omit `schema` to get the document's `text` plus available `pages` and `blocks`. Match each block to its page by the one-based `page` number. A `polygon` contains `[x, y]` points measured from the top left in the page's `unit`. To draw a highlight, multiply each x by the displayed width divided by the page width, and each y by the displayed height divided by the page height.
+
+Azure Document Intelligence gives word and selection regions. Docling provides item and table cell regions in points. Mistral OCR provides content regions in pixels. A block can lack a polygon when the provider returns only text, or lack text for a picture or selection mark.
+
 ```bash
 # From file (text output)
 curl -X POST -F "file=@document.pdf" http://localhost:8080/v1/extract

@@ -6,6 +6,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +49,7 @@ func TestExtractAsyncProtocol(t *testing.T) {
 			if header.Filename != "report.pdf" || string(data) != "input" {
 				t.Error("invalid file upload")
 			}
-			if req.PostForm.Get("to_formats") != "md" || req.PostForm.Get("target_type") != "inbody" {
+			if !slices.Equal(req.PostForm["to_formats"], []string{"md", "json"}) || req.PostForm.Get("target_type") != "inbody" {
 				t.Errorf("conversion options = %v", req.PostForm)
 			}
 			response = `{"task_id":"job","task_status":"pending"}`
@@ -60,7 +63,8 @@ func TestExtractAsyncProtocol(t *testing.T) {
 			if req.Method != http.MethodGet {
 				t.Errorf("result method = %s", req.Method)
 			}
-			response = `{"status":"success","document":{"md_content":"# extracted text","json_content":{"name":"report"}}}`
+			// An incompatible layout should still leave the Markdown usable.
+			response = `{"status":"success","document":{"md_content":"# extracted text","json_content":{"pages":"unavailable"}}}`
 		default:
 			t.Fatalf("unexpected path %s", req.URL.Path)
 		}
@@ -168,6 +172,63 @@ func TestReadDocumentJSONContent(t *testing.T) {
 		result, err := client.readDocument(context.Background(), "job")
 		if err != nil || result.Text != `{"name":"report"}` {
 			t.Fatalf("result = %+v, error = %v", result, err)
+		}
+	}
+}
+
+func TestReadDocumentLayout(t *testing.T) {
+	const layout = `{
+		"pages": {
+			"10": {"page_no":10,"size":{"width":612,"height":792}},
+			"2": {"size":{"width":595.5,"height":842}}
+		},
+		"texts": [
+			{"text":"Café 東京","prov":[
+				{"page_no":2,"charspan":[0,4],"bbox":{"l":0,"t":42,"r":50.5,"b":22,"coord_origin":"BOTTOMLEFT"}},
+				{"page_no":10,"charspan":[5,7],"bbox":{"l":3,"t":792,"r":43,"b":780,"coord_origin":"BOTTOMLEFT"}}
+			]},
+			{"label":"checkbox_selected","prov":[{"page_no":2,"bbox":{"l":5,"t":0,"r":10,"b":5,"coord_origin":"TOPLEFT"}}]},
+			{"label":"checkbox_unselected","prov":[{"page_no":2,"bbox":{"l":15,"t":0,"r":20,"b":5}}]},
+			{"orig":"original","prov":[{"page_no":10,"charspan":[-1,88],"bbox":{"l":9,"t":20,"r":49,"b":25}}]},
+			{"text":"missing page","prov":[{"page_no":3,"bbox":{"l":1,"t":90,"r":10,"b":70,"coord_origin":"BOTTOMLEFT"}}]},
+			{"text":"missing left edge","prov":[{"page_no":2,"bbox":{"t":1,"r":5,"b":5}}]},
+			{"text":"empty box","prov":[{"page_no":2,"bbox":{"l":1,"t":1,"r":1,"b":5}}]}
+		],
+		"tables": [
+			{"prov":[{"page_no":2,"bbox":{"l":1,"t":10,"r":100,"b":35}}],
+			 "data":{"table_cells":[{"text":"Total","bbox":{"l":2,"t":15,"r":45,"b":25}}]}},
+			{"prov":[{"page_no":10,"bbox":{"l":1,"t":40,"r":200,"b":80}}]}
+		],
+		"pictures":[{"prov":[{"page_no":10,"bbox":{"l":1,"t":90,"r":100,"b":110}}]}]
+	}`
+	want := &extractor.Document{
+		Text: "# Café 東京",
+		Pages: []extractor.Page{
+			{Page: 2, Unit: "point", Width: 595.5, Height: 842},
+			{Page: 10, Unit: "point", Width: 612, Height: 792},
+		},
+		Blocks: []extractor.Block{
+			{Page: 2, Text: "Café", Polygon: [][2]float64{{0, 800}, {50.5, 800}, {50.5, 820}, {0, 820}}},
+			{Page: 2, State: extractor.BlockStateChecked, Polygon: [][2]float64{{5, 0}, {10, 0}, {10, 5}, {5, 5}}},
+			{Page: 2, State: extractor.BlockStateUnchecked, Polygon: [][2]float64{{15, 0}, {20, 0}, {20, 5}, {15, 5}}},
+			{Page: 2, Text: "Total", Polygon: [][2]float64{{2, 15}, {45, 15}, {45, 25}, {2, 25}}},
+			{Page: 10, Text: "東京", Polygon: [][2]float64{{3, 0}, {43, 0}, {43, 12}, {3, 12}}},
+			{Page: 10, Text: "original", Polygon: [][2]float64{{9, 20}, {49, 20}, {49, 25}, {9, 25}}},
+			{Page: 10, Polygon: [][2]float64{{1, 40}, {200, 40}, {200, 80}, {1, 80}}},
+			{Page: 10, Polygon: [][2]float64{{1, 90}, {100, 90}, {100, 110}, {1, 110}}},
+		},
+	}
+	for _, content := range []string{layout, strconv.Quote(layout)} {
+		client, err := New("https://docling.test", WithClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			body := `{"status":"success","document":{"md_content":"# Café 東京","json_content":` + content + `}}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := client.readDocument(t.Context(), "job")
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("layout = %+v, error = %v, want %+v", got, err, want)
 		}
 	}
 }

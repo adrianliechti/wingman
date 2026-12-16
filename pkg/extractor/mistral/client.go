@@ -79,12 +79,55 @@ func (c *Client) Extract(ctx context.Context, file extractor.File, options *extr
 	body := map[string]any{
 		"model": c.model,
 
-		"document": document,
+		"document":       document,
+		"include_blocks": !options.TextOnly,
+	}
+	// Foundry deployments of OCR 4.0 can return boxes without block-level scores.
+	if !options.TextOnly && !isAzure(c.url) {
+		body["confidence_scores_granularity"] = "block"
 	}
 
-	data, _ := json.Marshal(body)
+	resp, err := c.request(ctx, body)
+	if err != nil {
+		return nil, err
+	}
+	// Older deployments may reject a layout option during request validation.
+	// Retry once without the unsupported option, keeping boxes when possible.
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
+		validationErr := convertError(resp)
+		resp.Body.Close()
+		if strings.Contains(validationErr.Error(), "include_blocks") {
+			delete(body, "include_blocks")
+		} else if body["confidence_scores_granularity"] == nil || !strings.Contains(validationErr.Error(), "confidence_scores_granularity") {
+			return nil, validationErr
+		}
+		delete(body, "confidence_scores_granularity")
+		resp, err = c.request(ctx, body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer resp.Body.Close()
 
-	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.url, "/")+"/ocr", bytes.NewReader(data))
+	if resp.StatusCode != http.StatusOK {
+		return nil, convertError(resp)
+	}
+
+	var response Response
+	if err := json.UnmarshalRead(resp.Body, &response); err != nil {
+		return nil, err
+	}
+
+	return convertResult(&response), nil
+}
+
+func (c *Client) request(ctx context.Context, body map[string]any) (*http.Response, error) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.url, "/")+"/ocr", bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
@@ -98,25 +141,7 @@ func (c *Client) Extract(ctx context.Context, file extractor.File, options *extr
 		}
 	}
 
-	resp, err := c.client.Do(req)
-
-	if err != nil {
-		return nil, err
-	}
-
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, convertError(resp)
-	}
-
-	var response Response
-
-	if err := json.UnmarshalRead(resp.Body, &response); err != nil {
-		return nil, err
-	}
-
-	return convertResult(&response), nil
+	return c.client.Do(req)
 }
 
 func convertResult(response *Response) *extractor.Document {
@@ -138,12 +163,30 @@ func convertResult(response *Response) *extractor.Document {
 			page.Height = float64(p.Dimensions.Height)
 		}
 
-		if p.Markdown != "" {
-			result.Blocks = append(result.Blocks, extractor.Block{
-				Page: page.Page,
-				Text: p.Markdown,
-			})
+		start := len(result.Blocks)
+		for _, block := range p.Blocks {
+			if polygon := block.polygon(); polygon != nil {
+				result.Blocks = append(result.Blocks, extractor.Block{
+					Page:    page.Page,
+					Text:    block.Content,
+					Score:   block.ConfidenceScores.AverageContent,
+					Polygon: polygon,
+				})
+			}
+		}
+		// Older models can locate images even when they return no text boxes.
+		if len(result.Blocks) == start {
+			if p.Markdown != "" {
+				result.Blocks = append(result.Blocks, extractor.Block{Page: page.Page, Text: p.Markdown})
+			}
+			for _, image := range p.Images {
+				if polygon := image.polygon(); polygon != nil {
+					result.Blocks = append(result.Blocks, extractor.Block{Page: page.Page, Polygon: polygon})
+				}
+			}
+		}
 
+		if p.Markdown != "" {
 			if builder.Len() > 0 {
 				builder.WriteString("\n\n")
 			}
@@ -157,6 +200,13 @@ func convertResult(response *Response) *extractor.Document {
 	result.Text = strings.TrimSpace(builder.String())
 
 	return result
+}
+
+func (b Block) polygon() [][2]float64 {
+	if b.TopLeftX == nil || b.TopLeftY == nil || b.BottomRightX == nil || b.BottomRightY == nil {
+		return nil
+	}
+	return extractor.RectanglePolygon(*b.TopLeftX, *b.TopLeftY, *b.BottomRightX, *b.BottomRightY)
 }
 
 func (c *Client) ExtractCapabilities() extractor.Capabilities {
