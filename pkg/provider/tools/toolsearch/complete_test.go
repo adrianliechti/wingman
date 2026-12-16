@@ -200,8 +200,37 @@ func TestReplayAndCollisions(t *testing.T) {
 	}
 }
 
+func TestDefaultNamespaceCollisions(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		opts := catalog()
+		opts.Tools[2] = provider.Tool{Name: "functions", Deferred: new(whole), Tools: []provider.Tool{
+			{Name: "ready", Deferred: new(true)},
+			{Name: "search_tools", Deferred: new(true)},
+			{Name: "tool_search", Deferred: new(true)},
+		}}
+		s := newSession(nil, opts)
+		s.request(true)
+		if s.hosted == "search_tools" || s.client == "tool_search" {
+			t.Fatal("helper shadows a member of the default namespace")
+		}
+		if err := s.restore(&provider.ToolCall{Name: "ready"}); err != nil {
+			t.Fatalf("hidden member blocked an available top-level function: %v", err)
+		}
+		for _, call := range []provider.ToolCall{
+			{Name: "ready", Namespace: "functions"},
+			{Name: "functions_ready"},
+			{Name: "search_tools"},
+			{Name: "tool_search"},
+		} {
+			if s.restore(&call) == nil {
+				t.Fatalf("missed undiscovered member: %+v", call)
+			}
+		}
+	}
+}
+
 func TestUndiscoveredCallIsNeverDispatched(t *testing.T) {
-	for _, mode := range []string{"hosted", "client", "custom"} {
+	for _, mode := range []string{"hosted", "client", "custom", "implicit namespace"} {
 		t.Run(mode, func(t *testing.T) {
 			opts := catalog()
 			switch mode {
@@ -209,12 +238,16 @@ func TestUndiscoveredCallIsNeverDispatched(t *testing.T) {
 				opts.Tools[0].Execution = "client"
 			case "custom":
 				opts.Tools[0] = provider.Tool{Name: "find"}
+			case "implicit namespace":
+				opts.Tools[2].Name = "functions"
 			}
 			for _, snapshot := range []bool{false, true} {
 				next := func([]provider.Message, *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
 					return func(yield func(*provider.Completion, error) bool) {
 						c := callChunk("c", "read", "{}")
-						c.Message.Content[0].ToolCall.Namespace = "crm"
+						if mode != "implicit namespace" {
+							c.Message.Content[0].ToolCall.Namespace = "crm"
+						}
 						if snapshot {
 							c.Output, c.Message = c.Message.Content, nil
 						}

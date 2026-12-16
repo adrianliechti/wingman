@@ -79,7 +79,36 @@ func (s *session) register(tools []provider.Tool, client bool) {
 		}
 		s.declared[e.name] = e
 		s.catalog = append(s.catalog, e)
+		// Hidden tools are absent from the provider's declarations. Check
+		// both flattened names and Responses' implicit functions namespace.
+		if e.group != nil && e.group.Name == "functions" {
+			s.aliases[e.tool.Name] = e.name
+		}
+		for _, member := range e.tool.Tools {
+			flat := provider.FlattenToolName(provider.ToolCall{Namespace: e.name, Name: member.Name})
+			s.aliases[flat] = e.name
+			if e.name == "functions" {
+				s.aliases[member.Name] = e.name
+			}
+		}
 	}
+}
+
+func (s *session) lookup(call provider.ToolCall) (entry, bool) {
+	if call.Namespace != "" {
+		if group, ok := s.declared[call.Namespace]; ok && len(group.tool.Tools) > 0 {
+			return group, true
+		}
+		e, ok := s.declared[provider.FlattenToolName(call)]
+		return e, ok
+	}
+	if e, ok := s.declared[call.Name]; ok {
+		return e, true
+	}
+	if name, ok := s.aliases[call.Name]; ok {
+		return s.declared[name], true
+	}
+	return entry{}, false
 }
 
 func (s *session) payload(names []string) ([]byte, error) {

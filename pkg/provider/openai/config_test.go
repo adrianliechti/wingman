@@ -9,7 +9,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 
-	sdk "github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4"
 	"github.com/openai/openai-go/v4/option"
 )
 
@@ -39,7 +39,7 @@ func TestSDKBearerAuthOnConfiguredHTTPUpstream(t *testing.T) {
 					}, nil
 				}),
 			}}
-			service := sdk.NewModelService(cfg.Options()...)
+			service := openai.NewModelService(cfg.Options()...)
 			_, err := service.List(t.Context(), option.WithBaseURL(tc.endpoint))
 			if err != nil {
 				t.Fatal(err)
@@ -68,7 +68,7 @@ func TestSDKRetries(t *testing.T) {
 						if azureOptions {
 							opts = cfg.AzureOptions()
 						}
-						service := sdk.NewModelService(opts...)
+						service := openai.NewModelService(opts...)
 						_, err := service.List(t.Context())
 						wantCalls := 1
 						if retries != nil {

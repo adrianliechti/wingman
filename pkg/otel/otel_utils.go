@@ -17,7 +17,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	// Core semconv v1.42 removed GenAI conventions; v1.41 is the last Go package
 	// providing these attributes and metric helpers. Keep it separate from core semconv.
-	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
+	"go.opentelemetry.io/otel/semconv/v1.41.0"
 	"go.opentelemetry.io/otel/semconv/v1.41.0/genaiconv"
 	coresemconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"

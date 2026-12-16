@@ -1,13 +1,73 @@
 package openai
 
 import (
+	"encoding/json/v2"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/stretchr/testify/require"
 )
+
+func TestCompleterCustomToolSchema(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint, model string
+		strict          bool
+	}{
+		{"https://api.openai.com/v1", "gpt-4o", true},
+		{"https://example.openai.azure.com/openai/v1", "deployment", true},
+		{"https://proxy.test/v1", "gpt-5.6", true},
+		{"https://proxy.test/v1", "gpt-6.3-astra", true},
+		{"https://proxy.test/v1", "gpt-oss-20b", false},
+		{"https://proxy.test/v1", "other", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			client := &http.Client{Transport: responderLifecycleTransport(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				var body struct {
+					Tools []struct {
+						Type     string         `json:"type"`
+						Function map[string]any `json:"function"`
+					} `json:"tools"`
+				}
+				require.NoError(t, json.UnmarshalRead(r.Body, &body))
+				require.Len(t, body.Tools, 2)
+				require.Equal(t, "function", body.Tools[0].Type)
+				fn := body.Tools[0].Function
+				require.Equal(t, "functions_exec", fn["name"])
+				require.Equal(t, tc.strict, fn["strict"])
+				params := fn["parameters"].(map[string]any)
+				require.Equal(t, []any{"input"}, params["required"])
+				if tc.strict {
+					require.Equal(t, false, params["additionalProperties"])
+				}
+				require.Equal(t, false, body.Tools[1].Function["strict"])
+				const chunk = `{"id":"r","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"functions_exec","arguments":"{\"input\":\"\"}"}}]},"finish_reason":"tool_calls"}]}`
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader("data: " + chunk + "\n\ndata: [DONE]\n\n")), Request: r}, nil
+			})}
+			c, err := NewCompleter(tc.endpoint, tc.model, WithToken("test"), WithClient(client))
+			require.NoError(t, err)
+			opts := &provider.CompleteOptions{Tools: []provider.Tool{
+				{Name: "functions", Tools: []provider.Tool{{Name: "exec", Kind: provider.ToolKindCustom}}},
+				{Name: "apply_patch", Kind: provider.ToolKindTextEditor},
+			}}
+			var acc provider.CompletionAccumulator
+			for chunk, err := range c.Complete(t.Context(), []provider.Message{provider.UserMessage("test")}, opts) {
+				require.NoError(t, err)
+				acc.Add(*chunk)
+			}
+			calls := acc.Result().Message.ToolCalls()
+			require.Len(t, calls, 1)
+			require.Equal(t, provider.ToolKindCustom, calls[0].Kind)
+			require.Equal(t, "functions", calls[0].Namespace)
+			require.Empty(t, calls[0].Arguments)
+		})
+	}
+}
 
 // An upstream that repeats the function name on later fragments must not reset
 // the freeform buffer: re-creating it mid-stream would silently discard every

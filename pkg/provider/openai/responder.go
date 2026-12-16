@@ -47,15 +47,15 @@ func NewResponder(url, model string, options ...Option) (*Responder, error) {
 }
 
 func (r *Responder) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	protocol := adapter.Protocol{Tools: responseTools(r.model), Compaction: adapter.EncryptedCompaction}
+	protocol := adapter.Protocol{Tools: r.responseTools(), Compaction: adapter.EncryptedCompaction}
 	return protocol.Complete(ctx, messages, options, r.complete)
 }
 
 // Responses-compatible endpoints and opaque deployment names default to
 // ordinary functions. A proxy may also expose a known OpenAI model ID.
-func responseTools(model string) tools.Adapter {
-	adapter := tools.Adapter{NativeAllowed: true, FunctionErrorsAsText: true}
-	model, ok := strings.CutPrefix(strings.ToLower(model), "gpt-")
+func (r *Responder) responseTools() tools.Adapter {
+	adapter := tools.Adapter{NativeAllowed: true, FunctionErrorsAsText: true, StrictCustom: r.strictCustomTools()}
+	model, ok := strings.CutPrefix(strings.ToLower(r.model), "gpt-")
 	if !ok {
 		return adapter
 	}
@@ -131,7 +131,7 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 		var reasoningContext provider.ReasoningContext
 		var inputTransformations *[]provider.InputTransformation
 		var tier provider.Tier
-		var completed completedResponseOutput
+		completed := completedResponseOutput{defaultTools: defaultNamespaceTools(options.Tools)}
 		var activeReasoning string
 		var snapshots provider.ReasoningSnapshots
 		closedReasoningSignatures := make(map[string]string)
@@ -343,11 +343,8 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 				}
 			case responses.ResponseCompactionItem:
 				return yieldCompaction(item)
-			default:
-				content := decodeResponseTool(item)
-				if call := content.ToolCall; call != nil {
-					return reconcileToolCall(*call, responseHasArguments(output))
-				}
+			case responses.ResponseFunctionToolCall:
+				return reconcileToolCall(completed.toolCall(item), responseHasArguments(output))
 			}
 			return true
 		}
@@ -392,7 +389,7 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 			}
 			var output []provider.Content
 			if response.JSON.Output.Valid() || completed.refreshed {
-				output = finalResponseContent(items, status, closedReasoningSignatures, emittedToolCalls)
+				output = completed.content(items, status, closedReasoningSignatures, emittedToolCalls)
 			}
 			var reason provider.StopReason
 			if status == provider.CompletionStatusIncomplete && response.IncompleteDetails.Reason == "content_filter" {
@@ -467,7 +464,9 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 
 				case responses.ResponseFunctionToolCall:
 					itemToCallID[item.ID] = item.CallID
-					if !emit(provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Async: item.Async, Name: item.Name, Namespace: item.Namespace}), "") {
+					call := completed.toolCall(item)
+					call.Arguments = "" // Argument deltas and the final snapshot supply the input.
+					if !emit(provider.ToolCallContent(call), "") {
 						return
 					}
 
@@ -1078,9 +1077,8 @@ func (r *Responder) convertResponsesInput(messages []provider.Message) (response
 
 				if c.ToolCall != nil {
 					flushMessage()
-					fc := responseFunctionCallParam(*c.ToolCall, c.ToolCall.Name, c.ToolCall.Arguments)
 					result = append(result, responses.ResponseInputItemUnionParam{
-						OfFunctionCall: fc,
+						OfFunctionCall: responseFunctionCallParam(c.ToolCall),
 					})
 				}
 			}
@@ -1120,11 +1118,11 @@ func responseAudioParam(file *provider.File, cache *provider.CacheControl) (*res
 	return part, nil
 }
 
-func responseFunctionCallParam(call provider.ToolCall, name, arguments string) *responses.ResponseFunctionToolCallParam {
+func responseFunctionCallParam(call *provider.ToolCall) *responses.ResponseFunctionToolCallParam {
 	item := &responses.ResponseFunctionToolCallParam{
 		CallID:    call.ID,
-		Name:      name,
-		Arguments: arguments,
+		Name:      call.Name,
+		Arguments: call.Arguments,
 	}
 	if call.Namespace != "" {
 		item.Namespace = openai.String(call.Namespace)

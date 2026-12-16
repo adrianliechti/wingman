@@ -39,7 +39,7 @@ func NewCompleter(url, model string, options ...Option) (*Completer, error) {
 }
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	return adapter.Protocol{Tools: tools.Adapter{FunctionErrorsAsText: true}}.Complete(ctx, messages, options, c.complete)
+	return adapter.Protocol{Tools: tools.Adapter{FunctionErrorsAsText: true, StrictCustom: c.strictCustomTools()}}.Complete(ctx, messages, options, c.complete)
 }
 
 func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {

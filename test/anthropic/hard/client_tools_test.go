@@ -248,7 +248,7 @@ func TestClientToolsBash(t *testing.T) {
 		answer := runMessagesLoop(t, h, tg, nil, clientToolRequest(hardtest.InvestigationPrompt, bashTool), loop)
 		hardtest.RequireInvestigation(t, tg.label, answer)
 		if loop.failures == 0 {
-			t.Logf("[%s] the model never ran the failing command; error replay not exercised", tg.label)
+			t.Errorf("[%s] the model never ran the failing command; error replay not exercised", tg.label)
 		}
 		t.Logf("[%s] calls %v, error results %d, answer %q", tg.label, loop.calls, loop.failures, answer)
 		return loop

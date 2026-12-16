@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"iter"
+	"slices"
 	"strings"
 	"testing"
 
@@ -237,6 +238,31 @@ func TestClientFunctionsOnEveryAttempt(t *testing.T) {
 		}
 		if snapshot() != before {
 			t.Fatal("adapter mutated the next attempt's input")
+		}
+	}
+}
+
+func TestOrdinaryFunctionErrorReplay(t *testing.T) {
+	// The same text can describe success or failure. No error marker should
+	// leak into the original history when a retry uses a different provider.
+	result := func(id string, status provider.ToolResultStatus) provider.Content {
+		return provider.ToolResultContent(provider.ToolResult{ID: id, Kind: provider.ToolKindFunction, Status: status, Parts: []provider.Part{{Text: "42"}}})
+	}
+	in := []provider.Message{{Role: provider.MessageRoleUser, Content: []provider.Content{
+		result("failed", provider.ToolResultFailed), result("ok", provider.ToolResultCompleted),
+	}}}
+	for _, asText := range []bool{true, false, true} {
+		out := (Adapter{FunctionErrorsAsText: asText}).FunctionHistory(in)
+		failed, ok := out[0].Content[0].ToolResult, out[0].Content[1].ToolResult
+		want := []provider.Part{{Text: "42"}}
+		if asText {
+			want = append([]provider.Part{{Text: "Tool execution failed.\n"}}, want...)
+		}
+		if failed.ID != "failed" || failed.Status != provider.ToolResultFailed || !slices.Equal(failed.Parts, want) {
+			t.Fatalf("failure replay (asText=%t): %+v", asText, failed)
+		}
+		if len(ok.Parts) != 1 || ok.Parts[0].Text != "42" || len(in[0].Content[0].ToolResult.Parts) != 1 {
+			t.Fatal("modified successful result or original history")
 		}
 	}
 }

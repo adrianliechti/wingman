@@ -20,18 +20,7 @@ func TestClaudeCode(t *testing.T) {
 		t.Skip("set CLAUDE_CODE_LIVE=1 to run paid Claude Code comparison tests")
 	}
 	h := anthropic.New(t)
-	binary := os.Getenv("CLAUDE_CODE_BIN")
-	if binary == "" {
-		binary = "claude"
-	}
-	binary, err := exec.LookPath(binary)
-	if err != nil {
-		t.Fatalf("Claude Code is required: %v", err)
-	}
-	binary, err = filepath.Abs(binary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	binary := claudeBinary(t, true)
 	version, err := exec.Command(binary, "--version").Output()
 	if err != nil {
 		t.Fatal(err)

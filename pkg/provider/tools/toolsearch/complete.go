@@ -215,11 +215,7 @@ func (s *session) restore(call *provider.ToolCall) error {
 	if call.Name == "" {
 		return nil
 	}
-	name := provider.FlattenToolName(*call)
-	if group, ok := s.declared[call.Namespace]; ok && len(group.tool.Tools) > 0 {
-		name = group.name
-	}
-	if e, ok := s.declared[name]; ok && searchable(*e.tool) && !s.loaded[name] {
+	if e, ok := s.lookup(*call); ok && searchable(*e.tool) && !s.loaded[e.name] {
 		return provider.InvalidResponse("upstream called a deferred tool before discovery")
 	}
 	if call.Kind != provider.ToolKindFunction || call.Namespace != "" {

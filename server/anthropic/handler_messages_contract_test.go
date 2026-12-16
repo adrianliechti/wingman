@@ -18,7 +18,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/test/harness"
 
-	claude "github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
 // These fixtures exercise the Messages wire contract without depending on the
@@ -104,12 +104,12 @@ func TestMessagesStreamContract(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var message claude.Message
+			var message anthropic.Message
 			open := map[int64]string{}
 			var kinds []string
 			starts, deltas, stops := 0, 0, 0
 			for i, raw := range events {
-				var event claude.MessageStreamEventUnion
+				var event anthropic.MessageStreamEventUnion
 				if err := json.Unmarshal([]byte(raw.Raw), &event); err != nil {
 					t.Fatal(err)
 				}
@@ -163,7 +163,7 @@ func TestMessagesStreamContract(t *testing.T) {
 			if complete.Code != http.StatusOK {
 				t.Fatalf("JSON response: %d %s", complete.Code, complete.Body)
 			}
-			var expected claude.Message
+			var expected anthropic.Message
 			if err := json.Unmarshal(complete.Body.Bytes(), &expected); err != nil {
 				t.Fatal(err)
 			}

@@ -94,16 +94,24 @@ func (u *ResponsesStream) Message(id, phase string, chunks ...string) {
 }
 
 func (u *ResponsesStream) Call(id, callID, name string, chunks ...string) {
+	u.toolCall("function_call", "arguments", id, callID, name, chunks)
+}
+
+func (u *ResponsesStream) CustomCall(id, callID, name string, chunks ...string) {
+	u.toolCall("custom_tool_call", "input", id, callID, name, chunks)
+}
+
+func (u *ResponsesStream) toolCall(kind, field, id, callID, name string, chunks []string) {
 	index := u.index
 	u.index++
-	item := map[string]any{"type": "function_call", "id": id, "call_id": callID, "name": name, "arguments": "", "status": "in_progress"}
+	item := map[string]any{"type": kind, "id": id, "call_id": callID, "name": name, field: "", "status": "in_progress"}
 	u.emit("response.output_item.added", map[string]any{"output_index": index, "item": clone(item)})
+	event := "response." + kind + "_" + field
 	for _, chunk := range chunks {
-		u.emit("response.function_call_arguments.delta", map[string]any{"output_index": index, "item_id": id, "delta": chunk})
+		u.emit(event+".delta", map[string]any{"output_index": index, "item_id": id, "delta": chunk})
 	}
-	arguments := strings.Join(chunks, "")
-	u.emit("response.function_call_arguments.done", map[string]any{"output_index": index, "item_id": id, "arguments": arguments})
-	item["status"], item["arguments"] = "completed", arguments
+	item["status"], item[field] = "completed", strings.Join(chunks, "")
+	u.emit(event+".done", map[string]any{"output_index": index, "item_id": id, field: item[field]})
 	u.itemDone(index, item)
 }
 

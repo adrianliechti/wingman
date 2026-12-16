@@ -1,31 +1,28 @@
 package claudecode
 
 import (
+	"crypto/rand"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/adrianliechti/wingman/config"
-	"github.com/adrianliechti/wingman/pkg/policy/noop"
 	"github.com/adrianliechti/wingman/pkg/provider/adapter/signatures"
 	claude "github.com/adrianliechti/wingman/pkg/provider/anthropic"
-	server "github.com/adrianliechti/wingman/server/anthropic"
 	"github.com/adrianliechti/wingman/test/anthropic"
 	"github.com/adrianliechti/wingman/test/hardtest"
 	"github.com/adrianliechti/wingman/test/harness"
-
-	"github.com/go-chi/chi/v5"
+	"github.com/adrianliechti/wingman/test/harness/clitools"
 )
 
-func claudeBinary(t *testing.T) string {
+func claudeBinary(t *testing.T, required bool) string {
 	t.Helper()
 	binary := os.Getenv("CLAUDE_CODE_BIN")
 	if binary == "" {
@@ -33,6 +30,9 @@ func claudeBinary(t *testing.T) string {
 	}
 	path, err := exec.LookPath(binary)
 	if err != nil {
+		if !required && os.Getenv("CLAUDE_CODE_BIN") == "" {
+			t.Skip("Claude Code is not installed")
+		}
 		t.Fatalf("Claude Code is required: %v", err)
 	}
 	path, err = filepath.Abs(path)
@@ -40,6 +40,18 @@ func claudeBinary(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func defaultToolsScenario() claudeScenario {
+	marker := rand.Text()
+	return claudeScenario{
+		name:   "default_tools",
+		prompt: "Use Read on receipt.txt in the working directory and reply with its exact contents and nothing else.",
+		want:   marker,
+		options: claudeRunOptions{defaultTools: true, allowedTools: "Read", maxTurns: 3, setup: func(t *testing.T, dir string) {
+			writeArtifact(t, filepath.Join(dir, "receipt.txt"), []byte(marker+"\n"))
+		}},
+	}
 }
 
 // TestClaudeCodeHard covers what the base scenarios avoid: the CLI's default
@@ -50,7 +62,7 @@ func TestClaudeCodeHard(t *testing.T) {
 		t.Skip("set CLAUDE_CODE_LIVE=1 to run paid Claude Code comparison tests")
 	}
 	h := anthropic.New(t)
-	binary := claudeBinary(t)
+	binary := claudeBinary(t, true)
 
 	repair := projectScenario(t)
 	repair.name = "thinking_repair"
@@ -64,12 +76,7 @@ func TestClaudeCodeHard(t *testing.T) {
 	}
 
 	for _, scenario := range []claudeScenario{
-		{
-			name:    "default_tools",
-			prompt:  "Reply with exactly WINGMAN_E2E_OK and nothing else. Do not use tools.",
-			want:    "WINGMAN_E2E_OK",
-			options: claudeRunOptions{defaultTools: true},
-		},
+		defaultToolsScenario(),
 		{
 			name:   "image_read",
 			prompt: "Use Read on red.png in the current working directory, then reply with the dominant color of the image as one lowercase English word and nothing else.",
@@ -90,7 +97,13 @@ func TestClaudeCodeHard(t *testing.T) {
 					scenario.verify(t, exchanges, fixture)
 				}
 				switch scenario.name {
-				case "image_read":
+				case "default_tools", "image_read":
+					if !slices.Contains(tools, "Read") {
+						t.Error("missing successful Read")
+					}
+					if scenario.name == "default_tools" {
+						break
+					}
 					answer = strings.ToLower(strings.Trim(answer, " .\n\""))
 				case "thinking_repair":
 					// At high effort the model narrates before the marker.
@@ -178,6 +191,28 @@ func requireSignedThinkingReplay(t *testing.T, exchanges []exchange) {
 	}
 }
 
+// Keep a small bounded live check independent of the deployed gateway and
+// the provider comparison matrix.
+func TestClaudeCodeLiveDefaultTools(t *testing.T) {
+	if os.Getenv("CLAUDE_CODE_LIVE") != "1" {
+		t.Skip("set CLAUDE_CODE_LIVE=1 to run the paid default tool test")
+	}
+	h := anthropic.New(t)
+	model := h.ReferenceModel
+	upstream := harness.NewRecorder(t, strings.TrimSuffix(h.Anthropic.BaseURL, "/v1"), http.Header{"X-Api-Key": {h.Anthropic.APIKey}}, 3)
+	c, err := claude.NewCompleter(upstream.URL, model, claude.WithToken("recorded"), claude.WithMaxRetries(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scenario := defaultToolsScenario()
+	endpoint := clitools.Gateway(t, model, signatures.ScopedTo(model, c))
+	answer, exchanges, _ := runClaudeWithOptions(t, claudeBinary(t, true), endpoint, model, scenario.prompt, "", "", scenario.options)
+	tools := checkExchanges(t, exchanges, model)
+	if !slices.Contains(tools, "Read") || answer != scenario.want {
+		t.Errorf("missing receipt from Read, got %q with tools %v", answer, tools)
+	}
+}
+
 // TestClaudeCodeUpstream places Wingman between Claude Code and Anthropic
 // with both hops recorded. It checks that the upstream request prefix stays
 // stable from turn to turn, so Anthropic's prompt cache keeps hitting, and
@@ -187,7 +222,7 @@ func TestClaudeCodeUpstream(t *testing.T) {
 		t.Skip("set CLAUDE_CODE_LIVE=1 to run paid Claude Code comparison tests")
 	}
 	h := anthropic.New(t)
-	binary := claudeBinary(t)
+	binary := claudeBinary(t, true)
 	model := h.ReferenceModel
 
 	upstream := harness.NewRecorder(t, strings.TrimSuffix(h.Anthropic.BaseURL, "/v1"), http.Header{"X-Api-Key": {h.Anthropic.APIKey}}, 0)
@@ -195,13 +230,7 @@ func TestClaudeCodeUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{Policy: noop.New()}
-	cfg.RegisterCompleter(model, signatures.ScopedTo(model, completer))
-	router := chi.NewRouter()
-	router.Route("/v1", func(r chi.Router) { server.New(cfg).Attach(r) })
-	local := httptest.NewServer(router)
-	defer local.Close()
-	endpoint := harness.Endpoint{Name: "wingman", BaseURL: local.URL + "/v1", APIKey: "test-key"}
+	endpoint := clitools.Gateway(t, model, signatures.ScopedTo(model, completer))
 
 	scenario := projectScenario(t)
 	answer, exchanges, fixture := runClaudeWithOptions(t, binary, endpoint, model, scenario.prompt, scenario.tools, scenario.input, scenario.options)

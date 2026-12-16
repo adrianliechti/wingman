@@ -206,6 +206,9 @@ func validateStream(raw string) (map[string]string, error) {
 			if delta || d["stop_reason"] == "" || d["stop_reason"] == nil || !hasUsage(data["usage"], "output_tokens") {
 				return nil, fmt.Errorf("invalid message_delta or missing usage")
 			}
+			if len(tools) > 0 && d["stop_reason"] != "tool_use" {
+				return nil, fmt.Errorf("client tool calls ended with stop_reason %v", d["stop_reason"])
+			}
 			for _, b := range blocks {
 				if !b.closed {
 					return nil, fmt.Errorf("message_delta before content_block_stop")

@@ -86,6 +86,8 @@ Neither isolated CLI advertised native computer or browser declarations. Chrome 
 
 Run `go test -count=1 ./test/claudecode ./test/codex -run 'OfflineWebSearch'` to repeat the success and failure exchanges with both installed CLIs, local Wingman handlers, a scripted model and a local searcher.
 
+On 17 December, the [Codex code mode check](../test/codex/code_mode_test.go) used the installed CLI's model catalog and an in-process Wingman gateway with `gpt-6.3-astra` at `xhigh`. In two Responses requests and one `functions.exec` call, Codex read a temporary README and included its random project ID in the answer. This live check covered a single read. The separate [project repair test](../test/codex/project_test.go) used a scripted backend for the two-file patch.
+
 ## Computer, custom and Responses wait functions
 
 The [computer and custom checks](../test/protocol/client_tools_live_test.go) and [Responses wait checks](../test/protocol/async_switch_live_test.go) covered 84 additional generations. Each source issued one call per tool. We replayed each call with a success and a failure to all three destinations, including the source itself. The reference is the raw response from the same ordinary function request, before Wingman converted it for the client. These checks do not measure model quality against an independent native tool generation.

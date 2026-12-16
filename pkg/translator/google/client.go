@@ -13,7 +13,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/translator"
 
 	"cloud.google.com/go/auth"
-	translate "cloud.google.com/go/translate/apiv3"
+	"cloud.google.com/go/translate/apiv3"
 	"cloud.google.com/go/translate/apiv3/translatepb"
 )
 

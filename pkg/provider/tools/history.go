@@ -44,7 +44,7 @@ func (a Adapter) functionHistory(messages []provider.Message, adaptAsync bool) [
 		for j, part := range message.Content {
 			switch {
 			case part.AdditionalTools != nil:
-				tools := declarations(part.AdditionalTools.Tools, adaptAsync)
+				tools := a.declarations(part.AdditionalTools.Tools, adaptAsync)
 				if tools == nil {
 					continue
 				}
@@ -62,9 +62,14 @@ func (a Adapter) functionHistory(messages []provider.Message, adaptAsync bool) [
 				}
 				part.ToolCall.Kind = provider.ToolKindFunction
 			case part.ToolResult != nil:
-				failedMedia := a.TextOnlyErrors && part.ToolResult.Status == provider.ToolResultFailed &&
+				failed := part.ToolResult.Status == provider.ToolResultFailed
+				failedMedia := a.TextOnlyErrors && failed &&
 					slices.ContainsFunc(part.ToolResult.Parts, func(p provider.Part) bool { return p.File != nil })
-				if !failedMedia && clientFunction(part.ToolResult.Kind) == nil {
+				// Ordinary functions need no schema conversion, but an is_error
+				// flag would disappear on OpenAI. Search already renders its
+				// failure in the result and retains its execution mode.
+				markFailure := a.FunctionErrorsAsText && failed && part.ToolResult.Execution == ""
+				if !failedMedia && !markFailure && clientFunction(part.ToolResult.Kind) == nil {
 					continue
 				}
 				result := new(*part.ToolResult)
@@ -73,7 +78,7 @@ func (a Adapter) functionHistory(messages []provider.Message, adaptAsync bool) [
 					result.Payload = nil
 				}
 				result.Kind = provider.ToolKindFunction
-				if failedMedia || a.FunctionErrorsAsText && result.Status == provider.ToolResultFailed {
+				if failedMedia || markFailure {
 					result.Parts = append([]provider.Part{{Text: "Tool execution failed.\n"}}, result.Parts...)
 				}
 				if failedMedia {

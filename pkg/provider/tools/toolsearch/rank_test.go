@@ -102,3 +102,23 @@ func TestDecisionShortlistAndFallback(t *testing.T) {
 		t.Fatalf("ignored policy: %v", err)
 	}
 }
+
+func TestQualifiedToolNameSkipsDecision(t *testing.T) {
+	idx := buildIndex([]provider.Tool{
+		{Name: "files", Tools: []provider.Tool{
+			{Name: "list", Description: "Edit files", Deferred: new(true)},
+			{Name: "edit", Kind: provider.ToolKindCustom, Deferred: new(true)},
+		}},
+		{Name: "other", Tools: []provider.Tool{{Name: "edit", Deferred: new(true)}}},
+	})
+	decider := decideFunc(func(context.Context, *provider.DecisionInput) (*provider.Decision, error) {
+		t.Fatal("exact tool name incurred a model request")
+		return nil, nil
+	})
+	for _, name := range []string{"files_edit", "files.edit", "Files.Edit"} {
+		got, err := idx.search(t.Context(), fmt.Sprintf(`{"query":%q,"limit":1}`, name), false, decider)
+		if err != nil || !slices.Equal(got, []string{"files_edit"}) {
+			t.Fatalf("%s: %v, %v", name, got, err)
+		}
+	}
+}

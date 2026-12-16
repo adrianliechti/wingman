@@ -19,10 +19,10 @@ import (
 const defaultLimit = 5
 
 type document struct {
-	name, description string
-	fields            []string
-	frequency         map[string]int
-	length            int
+	name, qualified, description string
+	fields                       []string
+	frequency                    map[string]int
+	length                       int
 }
 
 // The index lives for one completion. Namespace members are ranked individually.
@@ -68,6 +68,7 @@ func buildIndex(catalog []provider.Tool) *index {
 			d.fields = append(d.fields, m.Name, m.Description)
 		}
 		if e.group != nil {
+			d.qualified = e.group.Name + "." + t.Name
 			d.fields = append(d.fields, e.group.Description)
 		}
 		properties, _ := t.Parameters["properties"].(map[string]any)
@@ -126,7 +127,7 @@ func (idx *index) rank(query string) []match {
 			score += idf * tf * 2.2 / (tf + 1.2*(0.25+0.75*float64(d.length)/idx.average))
 		}
 		switch {
-		case strings.EqualFold(d.name, query):
+		case strings.EqualFold(d.name, query) || strings.EqualFold(d.qualified, query):
 			score = math.Inf(1)
 		case strings.HasPrefix(strings.ToLower(d.name), name):
 			score += 3

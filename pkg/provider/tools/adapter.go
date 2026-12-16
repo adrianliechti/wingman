@@ -20,6 +20,7 @@ import (
 // The zero value works with ordinary JSON function tools.
 type Adapter struct {
 	NativeAllowed        bool
+	StrictCustom         bool // Enforce the single string argument used for freeform inputs.
 	FunctionErrorsAsText bool // The target has no error field for function results.
 	TextOnlyErrors       bool // A failure flag cannot accompany images or files.
 	Async                provider.AsyncToolSupport
@@ -52,7 +53,11 @@ func (a Adapter) complete(ctx context.Context, messages []provider.Message, opti
 		}
 		stream := toolsetStream(ctx, input, opts, next)
 		if options != nil {
-			stream = normalizeCalls(options.Tools, custom.Restore(options.Tools, stream))
+			restore := custom.Restore
+			if a.StrictCustom {
+				restore = custom.RestoreStrict
+			}
+			stream = normalizeCalls(options.Tools, restore(options.Tools, stream))
 		}
 		if len(async) == 0 && !restricted {
 			stream(yield)
@@ -170,7 +175,7 @@ func (a Adapter) prepare(messages []provider.Message, options *provider.Complete
 		messages = input
 	}
 
-	if tools := declarations(computeruse.WithScreen(options.Tools, messages), adaptAsync); tools != nil {
+	if tools := a.declarations(computeruse.WithScreen(options.Tools, messages), adaptAsync); tools != nil {
 		options = new(*options)
 		options.Tools = tools
 	}
@@ -180,12 +185,17 @@ func (a Adapter) prepare(messages []provider.Message, options *provider.Complete
 // Client-executed tools always use the client's argument
 // schema. Lower them after discovery and validation on every attempt,
 // including when the target supports the source async protocol natively.
-func declarations(tools []provider.Tool, adaptAsync bool) []provider.Tool {
+func (a Adapter) declarations(tools []provider.Tool, adaptAsync bool) []provider.Tool {
 	var result []provider.Tool
 	for i, tool := range tools {
-		children := declarations(tool.Tools, adaptAsync)
+		children := a.declarations(tool.Tools, adaptAsync)
 		if fn := clientFunction(tool.Kind); fn != nil {
+			strict := a.StrictCustom && tool.Kind == provider.ToolKindCustom
 			tool = fn(tool)
+			if strict {
+				tool.Strict = new(true)
+				tool.Parameters["additionalProperties"] = false
+			}
 		} else if children == nil && (!adaptAsync || tool.Async == nil) {
 			continue
 		}

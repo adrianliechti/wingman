@@ -14,7 +14,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/agent/react"
 	"github.com/adrianliechti/wingman/pkg/provider"
-	claude "github.com/adrianliechti/wingman/pkg/provider/anthropic"
+	"github.com/adrianliechti/wingman/pkg/provider/anthropic"
 	"github.com/adrianliechti/wingman/pkg/provider/bedrock"
 	"github.com/adrianliechti/wingman/pkg/provider/google"
 	"github.com/adrianliechti/wingman/pkg/provider/openai"
@@ -63,7 +63,7 @@ func TestNativeThinkingStreamsBeforeItemCompletion(t *testing.T) {
 				var p provider.Completer
 				var err error
 				if backend == "anthropic" {
-					p, err = claude.NewCompleter("https://upstream.invalid", "claude-sonnet-4-6", claude.WithClient(client))
+					p, err = anthropic.NewCompleter("https://upstream.invalid", "claude-sonnet-4-6", anthropic.WithClient(client))
 				} else {
 					p, err = bedrock.NewCompleter("eu.anthropic.claude-sonnet-4-6", bedrock.WithClient(client))
 				}

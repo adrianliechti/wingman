@@ -19,6 +19,7 @@ type session struct {
 	searched                bool // the history holds a server search
 	loaded                  map[string]bool
 	declared                map[string]entry
+	aliases                 map[string]string
 	catalog                 []entry
 	index                   *index
 }
@@ -30,7 +31,12 @@ func searchable(t provider.Tool) bool {
 }
 
 func newSession(messages []provider.Message, options *provider.CompleteOptions) *session {
-	s := &session{options: options, loaded: map[string]bool{}, declared: map[string]entry{}}
+	s := &session{
+		options:  options,
+		loaded:   map[string]bool{},
+		declared: map[string]entry{},
+		aliases:  map[string]string{},
+	}
 	s.register(options.Tools, false)
 	for _, m := range messages {
 		for _, p := range m.Content {
@@ -41,7 +47,7 @@ func newSession(messages []provider.Message, options *provider.CompleteOptions) 
 	}
 	unique := func(name string) string {
 		for {
-			if _, ok := s.declared[name]; !ok {
+			if _, ok := s.lookup(provider.ToolCall{Name: name}); !ok {
 				return name
 			}
 			name = "_" + name
@@ -216,7 +222,9 @@ func (s *session) functionResult(result provider.ToolResult) *provider.ToolResul
 			text = "Loaded functions: " + strings.Join(names, ", ")
 		}
 	}
-	return &provider.ToolResult{ID: legacyID(result.ID), Status: result.Status, Parts: []provider.Part{{Text: text}}}
+	// Keep the execution mode so the adapter can distinguish a rendered
+	// search result from an ordinary client function result.
+	return &provider.ToolResult{ID: legacyID(result.ID), Status: result.Status, Execution: result.Execution, Parts: []provider.Part{{Text: text}}}
 }
 
 func failed(id, code, message string) provider.ToolResult {

@@ -7,11 +7,28 @@ import (
 	"github.com/openai/openai-go/v4/responses"
 )
 
-func decodeResponseTool(item any) provider.Content {
-	if item, ok := item.(responses.ResponseFunctionToolCall); ok {
-		return provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Name: item.Name, Namespace: item.Namespace, Async: item.Async, Arguments: item.Arguments})
+// Responses can omit the default "functions" namespace on output. Restore
+// it before decoding custom inputs, but never shadow a top-level function.
+func defaultNamespaceTools(tools []provider.Tool) map[string]bool {
+	var names map[string]bool
+	for _, tool := range tools {
+		if tool.Name == "functions" && len(tool.Tools) > 0 {
+			if names == nil {
+				names = make(map[string]bool)
+			}
+			for _, child := range tool.Tools {
+				names[child.Name] = true
+			}
+		}
 	}
-	return provider.Content{}
+	if names != nil {
+		for _, tool := range tools {
+			if len(tool.Tools) == 0 {
+				delete(names, tool.Name)
+			}
+		}
+	}
+	return names
 }
 
 // Completed items retain their stream positions when a lifecycle snapshot
@@ -27,11 +44,20 @@ func itemKey(item responses.ResponseOutputItemUnion) responseItemKey {
 }
 
 type completedResponseOutput struct {
-	open map[responseItemKey]bool
+	defaultTools map[string]bool
+	open         map[responseItemKey]bool
 
 	items     map[int64]responses.ResponseOutputItemUnion
 	positions map[responseItemKey]int64
 	refreshed bool
+}
+
+// Use the same identity on item.added, item.done and terminal snapshots.
+func (o *completedResponseOutput) toolCall(item responses.ResponseFunctionToolCall) provider.ToolCall {
+	if item.Namespace == "" && o.defaultTools[item.Name] {
+		item.Namespace = "functions"
+	}
+	return provider.ToolCall{ID: item.CallID, Name: item.Name, Namespace: item.Namespace, Async: item.Async, Arguments: item.Arguments}
 }
 
 // A terminal snapshot can update an item without changing its arguments.
@@ -138,7 +164,7 @@ func (o *completedResponseOutput) refresh(items []responses.ResponseOutputItemUn
 
 // Decode a full snapshot in its own order, independently of deltas which have
 // already gone to clients. An empty output array is an authoritative empty turn.
-func finalResponseContent(items []responses.ResponseOutputItemUnion, status provider.CompletionStatus, signatures map[string]string, calls map[string]provider.ToolCall) []provider.Content {
+func (o *completedResponseOutput) content(items []responses.ResponseOutputItemUnion, status provider.CompletionStatus, signatures map[string]string, calls map[string]provider.ToolCall) []provider.Content {
 	if len(items) == 0 {
 		return []provider.Content{}
 	}
@@ -169,16 +195,12 @@ func finalResponseContent(items []responses.ResponseOutputItemUnion, status prov
 			if item.EncryptedContent != "" {
 				parts = append(parts, provider.CompactionContent(provider.Compaction{ID: item.ID, Signature: item.EncryptedContent}))
 			}
-		default:
-			c := decodeResponseTool(item)
-			if c.ToolCall != nil {
-				if !responseHasArguments(output) {
-					c.ToolCall.Arguments = calls[c.ToolCall.ID].Arguments
-				}
-			} else {
-				continue
+		case responses.ResponseFunctionToolCall:
+			call := o.toolCall(item)
+			if !responseHasArguments(output) {
+				call.Arguments = calls[call.ID].Arguments
 			}
-			parts = append(parts, c)
+			parts = append(parts, provider.ToolCallContent(call))
 		}
 	}
 	acc.Add(provider.Completion{Status: status, Message: &provider.Message{Content: parts}})

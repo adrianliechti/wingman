@@ -11,7 +11,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/test/harness"
 
-	claude "github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
 func TestResponseEncodingFailure(t *testing.T) {
@@ -41,7 +41,7 @@ func TestResponseEncodingFailure(t *testing.T) {
 }
 
 func TestMessagesPreserveErrorDetails(t *testing.T) {
-	apierr := &claude.Error{RequestID: "req_upstream_trace"}
+	apierr := &anthropic.Error{RequestID: "req_upstream_trace"}
 	if err := apierr.UnmarshalJSON([]byte(`{"type":"error","error":{"type":"conflict_error","message":"Request conflicts","details":{"error_code":"future_conflict","resource_ids":["one","two"]}}}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestMessagesPreserveErrorDetails(t *testing.T) {
 				} else if rec.Code != http.StatusConflict {
 					t.Fatalf("HTTP %d: %s", rec.Code, body)
 				}
-				var decoded claude.Error
+				var decoded anthropic.Error
 				if err := json.Unmarshal(body, &decoded); err != nil {
 					t.Fatal(err)
 				}

@@ -15,10 +15,9 @@ import (
 const InputParameter = "input"
 
 func FunctionTool(t provider.Tool) provider.Tool {
-	description := t.Description
-
-	if description == "" {
-		description = "Call this tool with a single freeform text input."
+	description := `Call this function with one JSON argument object {"input":"<complete tool input>"}.`
+	if t.Description != "" {
+		description += " The following instructions describe the contents of the input string.\n\n" + t.Description
 	}
 
 	return provider.Tool{

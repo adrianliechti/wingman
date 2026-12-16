@@ -12,6 +12,16 @@ import (
 // Only the original declaration identifies a custom tool. An ordinary
 // function can have exactly the same {"input": ...} shape.
 func Restore(tools []provider.Tool, stream iter.Seq2[*provider.Completion, error]) iter.Seq2[*provider.Completion, error] {
+	return restore(tools, stream, declaredInput)
+}
+
+// RestoreStrict requires an explicit input string. An empty object from a
+// strict function is a malformed call, even when empty text would be valid.
+func RestoreStrict(tools []provider.Tool, stream iter.Seq2[*provider.Completion, error]) iter.Seq2[*provider.Completion, error] {
+	return restore(tools, stream, unwrap)
+}
+
+func restore(tools []provider.Tool, stream iter.Seq2[*provider.Completion, error], decode func(string) (string, bool)) iter.Seq2[*provider.Completion, error] {
 	// Keep the namespace as part of the identity. A top-level files_edit
 	// and an edit tool inside files can coexist on a namespace-aware API.
 	type key struct{ namespace, name string }
@@ -57,7 +67,7 @@ func Restore(tools []provider.Tool, stream iter.Seq2[*provider.Completion, error
 			state.WriteString(c.Arguments)
 			c.Arguments = ""
 			if raw := strings.TrimSpace(state.String()); strings.HasSuffix(raw, "}") {
-				if input, ok := declaredInput(raw); ok {
+				if input, ok := decode(raw); ok {
 					c.Arguments, state.done = input, true
 					state.Reset()
 				}
@@ -92,7 +102,7 @@ func Restore(tools []provider.Tool, stream iter.Seq2[*provider.Completion, error
 				return nil
 			}
 			c.Kind = provider.ToolKindCustom
-			input, ok := declaredInput(c.Arguments)
+			input, ok := decode(c.Arguments)
 			if !ok {
 				if !truncated(c.ID) {
 					return invalidInput()

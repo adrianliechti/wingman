@@ -9,7 +9,7 @@ import (
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/httptransport"
-	translate "cloud.google.com/go/translate/apiv3"
+	"cloud.google.com/go/translate/apiv3"
 	"google.golang.org/api/option"
 )
 

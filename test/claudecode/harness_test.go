@@ -145,7 +145,10 @@ func runClaudeWithOptions(t *testing.T, binary string, endpoint harness.Endpoint
 		args = append(args, "--bare")
 	}
 	if !options.defaultTools {
-		args = append(args, "--tools", tools, "--allowedTools", options.allowedTools)
+		args = append(args, "--tools", tools)
+	}
+	if options.allowedTools != "" {
+		args = append(args, "--allowedTools", options.allowedTools)
 	}
 	args = append(args,
 		"--model", model, "--effort", effort, "--max-turns", strconv.Itoa(options.maxTurns), "--max-budget-usd", "1",

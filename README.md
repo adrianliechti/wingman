@@ -850,6 +850,17 @@ WINGMAN_ROUTER_LIVE=1 go test -v -count=1 -run '^TestAutoRouterLiveCrossProvider
 
 #### Cross-provider compatibility
 
+`task test:tools` checks tool declarations, streaming, replay, and provider
+adapters without paid requests. Both `task test` and `task test:hard` run it
+before their live suites. It includes `task test:cli`, which requires
+[Codex](test/codex), [Claude Code](test/claudecode) and Python 3 on the test
+host. Set `CODEX_BIN` or `CLAUDE_CODE_BIN` to override the CLI paths.
+
+The CLI checks use temporary projects, local Wingman handlers and scripted
+provider responses. They verify that a tool actually runs and that its
+result reaches the next model request with the correct call ID. Run
+`task test:cli` on its own when changing the tool catalog or upgrading a CLI.
+
 `task test:matrix` runs the offline [protocol tests](test/protocol). The same client keeps its model name when the upstream changes. Tests run through Wingman's HTTP server, router and SDK adapters with synthetic responses at the provider boundary.
 
 | Client APIs | Upstream adapters | Response modes |
