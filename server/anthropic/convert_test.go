@@ -355,31 +355,31 @@ func TestToMessage_ServerToolUseRoundTripsAsText(t *testing.T) {
 	}
 }
 
-func TestToTools_RejectsWebSearch(t *testing.T) {
+func TestToTools_RejectsUnknownWebSearch(t *testing.T) {
 	in := []ToolParam{
 		{Type: "custom", Name: "get_weather", InputSchema: map[string]any{"type": "object"}},
-		{Type: "web_search_20250305", Name: "web_search"},
+		{Type: "web_search_20990101", Name: "web_search"},
 	}
 
 	_, err := toTools(in)
 	if err == nil {
-		t.Fatal("expected error for web_search_20250305")
+		t.Fatal("expected error for web_search_20990101")
 	}
-	if msg := err.Error(); !strings.Contains(msg, "tools.1") || !strings.Contains(msg, "web_search_20250305") {
+	if msg := err.Error(); !strings.Contains(msg, "tools.1") || !strings.Contains(msg, "web_search_20990101") {
 		t.Errorf("error = %q", msg)
 	}
 }
 
-func TestToTools_RejectsWebFetch(t *testing.T) {
+func TestToTools_RejectsUnknownWebFetch(t *testing.T) {
 	in := []ToolParam{
-		{Type: "web_fetch_20250910", Name: "web_fetch"},
+		{Type: "web_fetch_20990101", Name: "web_fetch"},
 	}
 
 	_, err := toTools(in)
 	if err == nil {
-		t.Fatal("expected error for web_fetch_20250910")
+		t.Fatal("expected error for web_fetch_20990101")
 	}
-	if msg := err.Error(); !strings.Contains(msg, "tools.0") || !strings.Contains(msg, "web_fetch_20250910") {
+	if msg := err.Error(); !strings.Contains(msg, "tools.0") || !strings.Contains(msg, "web_fetch_20990101") {
 		t.Errorf("error = %q", msg)
 	}
 }
@@ -472,8 +472,8 @@ func TestToMessageRejectsUnsupportedSource(t *testing.T) {
 
 // Toolsets share the family prefix of the legacy tools; they must be
 // rejected instead of being downgraded.
-func TestToToolsRejectsToolsets(t *testing.T) {
-	for _, typ := range []string{"computer_toolset_20260801", "browser_toolset_20260801"} {
+func TestToToolsRejectsUnknownToolsets(t *testing.T) {
+	for _, typ := range []string{"computer_toolset_20990101", "browser_toolset_20990101"} {
 		_, err := toTools([]ToolParam{{Type: typ}})
 
 		if err == nil || !strings.HasPrefix(err.Error(), "tools.0: Tool type '"+typ+"' is not supported") {

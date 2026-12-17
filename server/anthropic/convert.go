@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
@@ -13,6 +15,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 	"github.com/adrianliechti/wingman/pkg/tool"
 	"github.com/adrianliechti/wingman/server/files"
 )
@@ -48,27 +51,107 @@ func systemCacheControl(system any) *provider.CacheControl {
 	return control
 }
 
-func toMessages(system string, messages []MessageParam) ([]provider.Message, error) {
+func toMessages(system string, messages []MessageParam, tools ...ToolParam) ([]provider.Message, error) {
 	var result []provider.Message
+	var declared map[string]bool
+	callKinds := make(map[string]provider.ToolKind)
+	hasComputer := slices.ContainsFunc(tools, func(t ToolParam) bool {
+		return strings.HasPrefix(t.Type, "computer_") && computeruse.ToolsetName(t.Type) == ""
+	})
+	hasBash := slices.ContainsFunc(tools, func(t ToolParam) bool { return strings.HasPrefix(t.Type, "bash") })
+	hasEditor := slices.ContainsFunc(tools, func(t ToolParam) bool { return strings.HasPrefix(t.Type, "text_editor") })
+	validateReference := func(i int, name string) error {
+		if declared == nil {
+			declared = make(map[string]bool, len(tools))
+			for _, tool := range tools {
+				declared[tool.Name] = true
+				if name := computeruse.ToolsetName(tool.Type); name != "" {
+					declared[name] = true
+				}
+			}
+		}
+		if !declared[name] {
+			return fmt.Errorf("messages.%d: tool reference %q not found in tools", i, name)
+		}
+		return nil
+	}
 
 	if system != "" {
 		result = append(result, provider.SystemMessage(system))
 	}
 
+	members := make(map[string]provider.ToolCall)
 	for i, m := range messages {
-		message, err := toMessage(i, m)
+		if len(members) > 0 && m.Role != MessageRoleUser {
+			return nil, fmt.Errorf("messages.%d: missing toolset results", i)
+		}
+		message, err := convertMessage(i, m, members)
 
 		if err != nil {
 			return nil, err
 		}
 
+		for _, content := range message.Content {
+			if call := content.ToolCall; call != nil {
+				if call.Namespace != "" {
+					continue
+				}
+				if hasComputer && call.Name == computeruse.Name {
+					call.Kind = provider.ToolKindComputer
+				}
+				if hasEditor && call.Name == texteditor.NameTextEditor {
+					call.Kind = provider.ToolKindTextEditor
+				}
+				if hasBash && call.Name == shell.NameBash {
+					call.Kind = provider.ToolKindShell
+				}
+				if call.Kind != provider.ToolKindFunction {
+					callKinds[call.ID] = call.Kind
+				}
+			}
+			output := content.ToolResult
+			if output == nil {
+				continue
+			}
+			if output.Kind == provider.ToolKindToolSearch {
+				for _, t := range toolsearch.Tools(output.Payload) {
+					if err := validateReference(i, t.Name); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+			switch callKinds[output.ID] {
+			case provider.ToolKindToolSearch:
+				return nil, fmt.Errorf("messages.%d: cannot return a tool_result for server_tool_use %q", i, output.ID)
+			case provider.ToolKindTextEditor, provider.ToolKindShell, provider.ToolKindComputer:
+				output.Kind = callKinds[output.ID]
+			}
+			for _, part := range output.Parts {
+				if part.ToolReference != "" {
+					if err := validateReference(i, part.ToolReference); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+		if m.Role == MessageRoleUser && len(members) > 0 {
+			return nil, fmt.Errorf("messages.%d: missing toolset results", i)
+		}
 		result = append(result, *message)
 	}
 
+	if len(members) > 0 {
+		return nil, fmt.Errorf("messages: missing toolset results")
+	}
 	return result, nil
 }
 
 func toMessage(index int, m MessageParam) (*provider.Message, error) {
+	return convertMessage(index, m, make(map[string]provider.ToolCall))
+}
+
+func convertMessage(index int, m MessageParam, members map[string]provider.ToolCall) (*provider.Message, error) {
 	if m.ClearAt != "" && (m.Role != MessageRoleSystem || (m.ClearAt != "never" && m.ClearAt != "next_user_message")) {
 		return nil, fmt.Errorf("messages.%d.clear_at: requires a system message and either never or next_user_message", index)
 	}
@@ -117,6 +200,9 @@ func toMessage(index int, m MessageParam) (*provider.Message, error) {
 			return nil, fmt.Errorf("%s.caller: only direct tool calls are supported", path)
 		}
 
+		if block.ToolsetName != "" && block.Type != "tool_use" && block.Type != "tool_result" {
+			return nil, fmt.Errorf("%s.toolset_name: expected a tool call or result", path)
+		}
 		switch block.Type {
 		case "search_result":
 			parts, err := searchResultParts(path, block)
@@ -213,13 +299,32 @@ func toMessage(index int, m MessageParam) (*provider.Message, error) {
 				return nil, err
 			}
 
-			content = append(content, provider.ToolCallContent(provider.ToolCall{
-				ID:        block.ID,
-				Name:      block.Name,
-				Arguments: args,
-			}))
+			call := provider.ToolCall{ID: block.ID, Name: block.Name, Namespace: block.ToolsetName, Arguments: args}
+			if call.Namespace != "" {
+				if m.Role != MessageRoleAssistant || call.Namespace != "browser" && call.Namespace != "computer" || call.ID == "" || call.Name == "" || members[call.ID].ID != "" {
+					return nil, fmt.Errorf("%s: invalid or duplicate toolset call", path)
+				}
+				if _, ok := block.Input.(map[string]any); !ok {
+					return nil, fmt.Errorf("%s.input: expected object", path)
+				}
+				members[call.ID] = call
+			}
+			content = append(content, provider.ToolCallContent(call))
 
 		case "tool_result":
+			member := members[block.ToolUseID]
+			if block.ToolsetName != member.Namespace {
+				return nil, fmt.Errorf("%s.toolset_name: result must match the call", path)
+			}
+			if member.Namespace != "" {
+				if m.Role != MessageRoleUser {
+					return nil, fmt.Errorf("%s: expected user tool result", path)
+				}
+				if err := convertMemberResult(&block, member); err != nil {
+					return nil, fmt.Errorf("%s: %w", path, err)
+				}
+				delete(members, block.ToolUseID)
+			}
 			output, err := toToolResult(path, block)
 			if err != nil {
 				return nil, err
@@ -261,7 +366,7 @@ func toMessage(index int, m MessageParam) (*provider.Message, error) {
 			if err != nil {
 				return nil, err
 			}
-			result, err := anthropic.ParseToolSearchResult(block.ToolUseID, data, nil)
+			result, err := parseToolSearchResult(block.ToolUseID, data)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", path, err)
 			}
@@ -364,7 +469,7 @@ func toToolResult(path string, block ContentBlockParam) (provider.ToolResult, er
 			return result, fmt.Errorf("%s.content: a failed result requires error text", path)
 		}
 		for _, part := range parts {
-			if part.File != nil || part.Text == "" {
+			if part.File != nil || part.ToolReference != "" || part.Text == "" {
 				return result, fmt.Errorf("%s.content: a failed result requires error text", path)
 			}
 		}
@@ -386,6 +491,7 @@ func toToolResultParts(path string, content any) ([]provider.Part, error) {
 
 	case []any:
 		var parts []provider.Part
+		references := 0
 
 		for j, item := range v {
 			data, err := json.Marshal(item)
@@ -401,6 +507,17 @@ func toToolResultParts(path string, content any) ([]provider.Part, error) {
 			}
 
 			switch block.Type {
+			case "tool_reference":
+				if block.ToolName == "" {
+					return nil, fmt.Errorf("%s.%d.tool_name: required for tool_reference", path, j)
+				}
+				// Backends without references join the names as text.
+				text := block.ToolName
+				if references > 0 {
+					text = "\n" + text
+				}
+				references++
+				parts = append(parts, provider.Part{ToolReference: block.ToolName, Text: text})
 			case "search_result":
 				result, err := searchResultParts(fmt.Sprintf("%s.%d", path, j), block)
 				if err != nil {
@@ -441,10 +558,13 @@ func toToolResultParts(path string, content any) ([]provider.Part, error) {
 
 			default:
 				return nil, fmt.Errorf(
-					"%s.%d: Input tag '%s' found using 'type' does not match any of the expected tags: 'document', 'image', 'text'",
+					"%s.%d: Input tag '%s' found using 'type' does not match any of the expected tags: 'document', 'image', 'search_result', 'text', 'tool_reference'",
 					path, j, block.Type,
 				)
 			}
+		}
+		if references > 0 && references != len(v) {
+			return nil, fmt.Errorf("%s: tool_reference cannot be mixed with other content", path)
 		}
 		return parts, nil
 
@@ -466,6 +586,11 @@ func searchResultParts(path string, block ContentBlockParam) ([]provider.Part, e
 	parts, err := toToolResultParts(path+".content", block.Content)
 	if err != nil {
 		return nil, err
+	}
+	for _, part := range parts {
+		if part.ToolReference != "" {
+			return nil, fmt.Errorf("%s.content: tool_reference must be directly inside a tool_result", path)
+		}
 	}
 	return append([]provider.Part{{Text: block.Title + "\n" + block.SearchSource}}, parts...), nil
 }
@@ -491,9 +616,25 @@ func toJSONString(v any) (string, error) {
 
 func toTools(tools []ToolParam) ([]provider.Tool, error) {
 	var result []provider.Tool
+	deferred := 0
 
 	for i, t := range tools {
+		if t.DeferLoading {
+			if t.CacheControl != nil {
+				return nil, fmt.Errorf("tools.%d: cache_control is incompatible with defer_loading", i)
+			}
+			deferred++
+			if deferred > 10000 {
+				return nil, fmt.Errorf("tools: at most 10000 tools can be deferred")
+			}
+		}
 		switch {
+		case webName(t) != "":
+			if t.Name != webName(t) || t.DeferLoading {
+				return nil, fmt.Errorf("tools.%d: invalid %s declaration", i, t.Type)
+			}
+			// The handler attaches configured functions once it has the history.
+			continue
 		case t.Type == "wait_20261101":
 			if t.Name != "wait" {
 				return nil, fmt.Errorf("tools.%d.name: wait_20261101 requires name wait", i)
@@ -502,6 +643,12 @@ func toTools(tools []ToolParam) ([]provider.Tool, error) {
 				Name: t.Name, Kind: provider.ToolKindWait, MaxWaitSeconds: t.MaxWaitSeconds,
 			})
 
+		case computeruse.ToolsetName(t.Type) != "":
+			group, err := toToolset(t, tools)
+			if err != nil {
+				return nil, fmt.Errorf("tools.%d: %w", i, err)
+			}
+			result = append(result, group)
 		case strings.Contains(t.Type, "_toolset_"):
 			// Tool collections require shared member identities and result types.
 			// Other backends cannot emulate this protocol as a legacy tool.
@@ -518,13 +665,17 @@ func toTools(tools []ToolParam) ([]provider.Tool, error) {
 			})
 
 		case strings.HasPrefix(t.Type, "computer"):
+			if t.EnableZoom && t.Type != "computer_20251124" {
+				return nil, fmt.Errorf("tools.%d: enable_zoom requires computer_20251124", i)
+			}
 			result = append(result, provider.Tool{
 				Name:    computeruse.Name,
 				Kind:    provider.ToolKindComputer,
 				Dialect: computeruse.DialectAnthropic,
 				Display: &provider.Display{
-					Width:  t.DisplayWidthPx,
-					Height: t.DisplayHeightPx,
+					EnableZoom: t.EnableZoom,
+					Width:      t.DisplayWidthPx,
+					Height:     t.DisplayHeightPx,
 				},
 			})
 
@@ -550,8 +701,7 @@ func toTools(tools []ToolParam) ([]provider.Tool, error) {
 			}
 
 			if t.DeferLoading {
-				deferred := true
-				converted.Deferred = &deferred
+				converted.Deferred = new(true)
 			}
 
 			result = append(result, converted)
@@ -564,6 +714,12 @@ func toTools(tools []ToolParam) ([]provider.Tool, error) {
 		}
 	}
 
+	if err := checkToolsets(result); err != nil {
+		return nil, err
+	}
+	if deferred > 0 && deferred == len(tools) {
+		return nil, fmt.Errorf("tools: at least one tool must be non-deferred")
+	}
 	return result, nil
 }
 
@@ -620,7 +776,7 @@ func toContentBlocks(content []provider.Content) []ContentBlock {
 		}
 
 		if c.ToolCall != nil {
-			if c.ToolCall.Kind == provider.ToolKindToolSearch && c.ToolCall.Execution != "client" {
+			if c.ToolCall.IsHostedSearch() {
 				// server-executed search — informational, no client response expected
 				var input any
 				if c.ToolCall.Arguments != "" {
@@ -637,16 +793,18 @@ func toContentBlocks(content []provider.Content) []ContentBlock {
 					name = "tool_search_tool_regex"
 				}
 				result = append(result, ContentBlock{
-					Type:  "server_tool_use",
-					ID:    c.ToolCall.ID,
-					Name:  name,
-					Input: input,
+					Type:   "server_tool_use",
+					ID:     c.ToolCall.ID,
+					Name:   name,
+					Input:  input,
+					Caller: &BlockCaller{Type: "direct"},
 				})
 				continue
 			}
 
-			name, input, ok := translateToolCall(*c.ToolCall)
-			if !ok && c.ToolCall.Arguments != "" {
+			name := c.ToolCall.Name
+			var input any
+			if c.ToolCall.Arguments != "" {
 				if err := decodeRequest(strings.NewReader(c.ToolCall.Arguments), &input); err != nil {
 					input = nil
 				}
@@ -659,38 +817,73 @@ func toContentBlocks(content []provider.Content) []ContentBlock {
 			result = append(result, ContentBlock{
 				Type: "tool_use",
 
-				ID:    c.ToolCall.ID,
-				Name:  name,
-				Input: input,
+				ID:          c.ToolCall.ID,
+				ToolsetName: c.ToolCall.Namespace,
+				Name:        name,
+				Input:       input,
 
 				Caller: &BlockCaller{Type: "direct"},
 			})
 		}
+		if c.ToolResult != nil && c.ToolResult.Kind == provider.ToolKindHosted {
+			result = append(result, webBlocks(c.ToolResult)...)
+		}
 		if c.ToolResult != nil && c.ToolResult.Kind == provider.ToolKindToolSearch && c.ToolResult.Execution != "client" {
-			result = append(result, ContentBlock{Type: "tool_search_tool_result", ToolUseID: c.ToolResult.ID, Content: anthropic.ToolSearchResultContent(*c.ToolResult)})
+			result = append(result, ContentBlock{Type: "tool_search_tool_result", ToolUseID: c.ToolResult.ID, Content: toolSearchResultContent(*c.ToolResult)})
 		}
 	}
 
 	return result
 }
 
-func translateToolCall(call provider.ToolCall) (string, any, bool) {
-	switch {
-	case call.Name == texteditor.NameApplyPatch && call.Kind == provider.ToolKindTextEditor:
-		// Cross-dialect fallback (e.g. mixed histories): convert
-		// apply_patch args to text_editor input
-		return texteditor.NameTextEditor, texteditor.ParseOperation(call.Arguments).Input().Map(), true
-	case call.Name == computeruse.Name && call.Kind == provider.ToolKindComputer:
-		// Cross-dialect fallback: degrade OpenAI batched actions to a
-		// single Anthropic action
-		return computeruse.Name, computeruse.AnthropicInput(call.Arguments), true
-	case (call.Name == shell.NameShell || call.Name == shell.NameLocalShell) && call.Kind == provider.ToolKindShell:
-		// Cross-dialect fallback: render OpenAI shell actions as a
-		// bash command
-		return shell.NameBash, shell.BashInput(call.Arguments), true
-	default:
-		return call.Name, nil, false
+// A regular function can have the same name as a built-in tool.
+// A call cut off by max_tokens keeps its partial input, as on Anthropic. The
+// stop reason tells the client not to run it.
+func validateToolUse(call *provider.ToolCall, tools []provider.Tool, final *provider.Completion) error {
+	if call == nil {
+		return nil
 	}
+	if final != nil && toStopReason(final) == StopReasonMaxTokens {
+		status := final.ToolStatuses[call.ID]
+		if status == provider.CompletionStatusIncomplete || status == "" && !jsontext.Value(call.Arguments).IsValid() {
+			return nil
+		}
+	}
+	if call.Namespace != "" {
+		for _, group := range tools {
+			if group.Name != call.Namespace {
+				continue
+			}
+			for _, m := range group.Tools {
+				if m.Name == call.Name {
+					return computeruse.ValidateMember(m, call.Arguments)
+				}
+			}
+		}
+		return provider.InvalidResponse("unknown or disabled toolset member %s.%s", call.Namespace, call.Name)
+	}
+	hasToolset := false
+	for _, t := range tools {
+		if len(t.Tools) > 0 {
+			hasToolset = true
+			continue
+		}
+		if t.Name != call.Name {
+			continue
+		}
+		switch t.Kind {
+		case provider.ToolKindComputer:
+			return computeruse.ValidateTool(t, call.Arguments)
+		case provider.ToolKindShell:
+			_, err := shell.Action(t.Name, call.Arguments)
+			return err
+		}
+		return nil
+	}
+	if hasToolset && call.Kind == provider.ToolKindFunction {
+		return provider.InvalidResponse("undeclared function or missing toolset for %s", call.Name)
+	}
+	return nil
 }
 
 func toStopReason(completion *provider.Completion) StopReason {
@@ -720,12 +913,8 @@ func toStopReason(completion *provider.Completion) StopReason {
 		return StopReasonRefusal
 	}
 
-	if completion.Message != nil {
-		for _, c := range completion.Message.Content {
-			if c.ToolCall != nil && !(c.ToolCall.Kind == provider.ToolKindToolSearch && c.ToolCall.Execution != "client") {
-				return StopReasonToolUse
-			}
-		}
+	if completion.Message != nil && completion.Message.HasCallerToolCalls() {
+		return StopReasonToolUse
 	}
 
 	if completion.StopSequence != "" {

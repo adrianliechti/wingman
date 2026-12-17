@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/tools"
 
 	"github.com/openai/openai-go/v4"
 	"github.com/openai/openai-go/v4/packages/param"
@@ -120,7 +121,8 @@ func convertDecisionInput(req *openai.DecisionNewParams, input *provider.Decisio
 		return nil
 	}
 	var items []any
-	for _, m := range input.EvidenceMessages() {
+	adapter := tools.Adapter{FunctionErrorsAsText: true}
+	for _, m := range adapter.FunctionHistory(input.EvidenceMessages()) {
 		var parts []any
 		flush := func() {
 			if len(parts) == 0 {
@@ -137,13 +139,9 @@ func convertDecisionInput(req *openai.DecisionNewParams, input *provider.Decisio
 			if c.ToolCall != nil {
 				flush()
 				call := c.ToolCall
-				item := map[string]any{"call_id": call.ID, "name": call.Name}
-				if call.Kind == provider.ToolKindCustom {
-					item["type"] = "custom_tool_call"
-					item["input"] = call.Arguments
-				} else {
-					item["type"] = "function_call"
-					item["arguments"] = call.Arguments
+				item := map[string]any{"type": "function_call", "call_id": call.ID, "name": call.Name, "arguments": call.Arguments}
+				if call.Namespace != "" {
+					item["namespace"] = call.Namespace
 				}
 				items = append(items, item)
 				continue
@@ -158,11 +156,7 @@ func convertDecisionInput(req *openai.DecisionNewParams, input *provider.Decisio
 						output = append(output, map[string]any{"type": "input_text", "text": p.Text})
 					}
 				}
-				typ := "function_call_output"
-				if c.ToolResult.Kind == provider.ToolKindCustom {
-					typ = "custom_tool_call_output"
-				}
-				items = append(items, map[string]any{"type": typ, "call_id": c.ToolResult.ID, "output": output})
+				items = append(items, map[string]any{"type": "function_call_output", "call_id": c.ToolResult.ID, "output": output})
 				continue
 			}
 			part := decisionContentPart(c)

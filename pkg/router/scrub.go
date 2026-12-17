@@ -6,10 +6,10 @@ import (
 )
 
 // ScrubMessages removes history a routed request cannot carry across
-// members. Reasoning and compaction signatures stay: every member is scoped
-// to its own realm, so a signature replays when the router lands on the
-// member that produced it and is dropped by any other member. Gemini tool-id
-// signatures are not realm-tagged and are removed.
+// members. Reasoning and compaction signatures stay. Every
+// member is scoped to its own realm, so a signature replays when the router
+// lands on the member that produced it and is dropped by any other member.
+// Legacy Gemini tool-id signatures are not realm-tagged and are removed.
 func ScrubMessages(messages []provider.Message) []provider.Message {
 	return signatures.StripToolSignatures(messages)
 }

@@ -16,10 +16,6 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/adapter"
 	"github.com/adrianliechti/wingman/pkg/provider/tools"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
 	"github.com/openai/openai-go/v4"
 	"github.com/openai/openai-go/v4/packages/param"
@@ -51,24 +47,21 @@ func NewResponder(url, model string, options ...Option) (*Responder, error) {
 }
 
 func (r *Responder) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	protocol := adapter.Protocol{Tools: responseTools(r.model), Compaction: adapter.EncryptedCompaction}
+	protocol := adapter.Protocol{Tools: r.responseTools(), Compaction: adapter.EncryptedCompaction}
 	return protocol.Complete(ctx, messages, options, r.complete)
 }
 
 // Responses-compatible endpoints and opaque deployment names default to
 // ordinary functions. A proxy may also expose a known OpenAI model ID.
-func responseTools(model string) tools.Adapter {
-	adapter := tools.Adapter{NativeAllowed: true}
-	model, ok := strings.CutPrefix(strings.ToLower(model), "gpt-")
+func (r *Responder) responseTools() tools.Adapter {
+	adapter := tools.Adapter{NativeAllowed: true, FunctionErrorsAsText: true, StrictCustom: r.strictCustomTools()}
+	model, ok := strings.CutPrefix(strings.ToLower(r.model), "gpt-")
 	if !ok {
 		return adapter
 	}
 	version, variant, _ := strings.Cut(model, "-")
 	switch version {
-	case "5.4", "5.5", "5.6":
-		adapter.NativeSearch = true
 	case "6", "6.1", "6.2", "6.3":
-		adapter.NativeSearch = true
 		if variant == "astra" || strings.HasPrefix(variant, "astra-") {
 			adapter.Async = provider.AsyncByDeclaration
 		}
@@ -138,9 +131,7 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 		var reasoningContext provider.ReasoningContext
 		var inputTransformations *[]provider.InputTransformation
 		var tier provider.Tier
-		var toolDecoder responseToolDecoder
-		var completed completedResponseOutput
-		seenSearchOutputs := make(map[int64]bool)
+		completed := completedResponseOutput{defaultTools: defaultNamespaceTools(options.Tools)}
 		var activeReasoning string
 		var snapshots provider.ReasoningSnapshots
 		closedReasoningSignatures := make(map[string]string)
@@ -323,7 +314,7 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 			}), "")
 		}
 
-		reconcileItem := func(output responses.ResponseOutputItemUnion, index int64) bool {
+		reconcileItem := func(output responses.ResponseOutputItemUnion) bool {
 			switch item := output.AsAny().(type) {
 			case responses.ResponseOutputMessage:
 				if !emitMessageStart(item) {
@@ -352,19 +343,8 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 				}
 			case responses.ResponseCompactionItem:
 				return yieldCompaction(item)
-			default:
-				content, err := toolDecoder.decode(item, responseID, index)
-				if err != nil {
-					yield(nil, err)
-					return false
-				}
-				if call := content.ToolCall; call != nil {
-					return reconcileToolCall(*call, responseHasArguments(output))
-				}
-				if content.ToolResult != nil && !seenSearchOutputs[index] {
-					seenSearchOutputs[index] = true
-					return emit(content, "")
-				}
+			case responses.ResponseFunctionToolCall:
+				return reconcileToolCall(completed.toolCall(item), responseHasArguments(output))
 			}
 			return true
 		}
@@ -385,7 +365,7 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 					return
 				}
 			}
-			for i, item := range items {
+			for _, item := range items {
 				_, known, err := completed.position(item)
 				if err != nil {
 					yield(nil, err)
@@ -403,18 +383,13 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 					}
 					// The open item can still deliver any missing suffix or signature.
 				}
-				if !known && !reconcileItem(item, int64(i)) {
+				if !known && !reconcileItem(item) {
 					return
 				}
 			}
 			var output []provider.Content
 			if response.JSON.Output.Valid() || completed.refreshed {
-				var err error
-				output, err = finalResponseContent(items, responseID, status, closedReasoningSignatures, emittedToolCalls)
-				if err != nil {
-					yield(nil, err)
-					return
-				}
+				output = completed.content(items, status, closedReasoningSignatures, emittedToolCalls)
 			}
 			var reason provider.StopReason
 			if status == provider.CompletionStatusIncomplete && response.IncompleteDetails.Reason == "content_filter" {
@@ -431,6 +406,7 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 				Tier:                 tier,
 				InputTransformations: inputTransformations,
 				ReasoningSnapshots:   snapshots,
+				ToolStatuses:         completed.toolStatuses(items, status),
 				Output:               output,
 			}, nil)
 		}
@@ -488,35 +464,12 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 
 				case responses.ResponseFunctionToolCall:
 					itemToCallID[item.ID] = item.CallID
-					if !emit(provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Async: item.Async, Name: item.Name, Namespace: item.Namespace}), "") {
+					call := completed.toolCall(item)
+					call.Arguments = "" // Argument deltas and the final snapshot supply the input.
+					if !emit(provider.ToolCallContent(call), "") {
 						return
 					}
 
-				case responses.ResponseCustomToolCall:
-					itemToCallID[item.ID] = item.CallID
-					if !emit(provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Async: item.Async, Kind: provider.ToolKindCustom, Name: item.Name, Namespace: item.Namespace}), "") {
-						return
-					}
-
-				case responses.ResponseApplyPatchToolCall:
-					if !emit(provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Kind: provider.ToolKindTextEditor, Name: "apply_patch"}), "") {
-						return
-					}
-
-				case responses.ResponseComputerToolCall:
-					if !emit(provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Kind: provider.ToolKindComputer, Name: "computer"}), "") {
-						return
-					}
-
-				case responses.ResponseFunctionShellToolCall:
-					if !emit(provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Kind: provider.ToolKindShell, Name: shell.NameShell}), "") {
-						return
-					}
-
-				case responses.ResponseOutputItemLocalShellCall:
-					if !emit(provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Kind: provider.ToolKindShell, Name: shell.NameLocalShell}), "") {
-						return
-					}
 				}
 
 			case responses.ResponseContentPartAddedEvent:
@@ -573,18 +526,8 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 					return
 				}
 
-			case responses.ResponseCustomToolCallInputDeltaEvent:
-				callID := callIDForItem(event.ItemID)
-				if !emit(provider.ToolCallContent(provider.ToolCall{ID: callID, Arguments: event.Delta}), "") {
-					return
-				}
-
 			case responses.ResponseFunctionCallArgumentsDoneEvent:
 				if !reconcileToolCall(provider.ToolCall{ID: callIDForItem(event.ItemID), Arguments: event.Arguments}, event.JSON.Arguments.Valid()) {
-					return
-				}
-			case responses.ResponseCustomToolCallInputDoneEvent:
-				if !reconcileToolCall(provider.ToolCall{ID: callIDForItem(event.ItemID), Arguments: event.Input}, event.JSON.Input.Valid()) {
 					return
 				}
 			case responses.ResponseContentPartDoneEvent:
@@ -596,7 +539,7 @@ func (r *Responder) complete(ctx context.Context, messages []provider.Message, o
 					yield(nil, err)
 					return
 				}
-				if !reconcileItem(event.Item, event.OutputIndex) {
+				if !reconcileItem(event.Item) {
 					return
 				}
 
@@ -683,11 +626,6 @@ func responseEndTurn(response responses.Response) *bool {
 func (r *Responder) convertResponsesRequest(messages []provider.Message, options *provider.CompleteOptions) (*responses.ResponseNewParams, error) {
 	messages = provider.ResolveInstructions(messages)
 	var err error
-	messages, err = toolsearch.ResolveResults(messages, options.Tools)
-	if err != nil {
-		return nil, err
-	}
-
 	hasConfigurationUpdate := containsConfigurationUpdate(messages)
 	if hasConfigurationUpdate && options.CompactionOptions != nil && options.CompactionOptions.Threshold > 0 {
 		return nil, &provider.ProviderError{
@@ -697,7 +635,7 @@ func (r *Responder) convertResponsesRequest(messages []provider.Message, options
 		}
 	}
 
-	input, err := r.convertResponsesInput(messages, r.isOpenAI() && freeformPatchTool(options.Tools))
+	input, err := r.convertResponsesInput(messages)
 
 	if err != nil {
 		return nil, err
@@ -842,19 +780,6 @@ func (r *Responder) convertResponsesRequest(messages []provider.Message, options
 	return req, nil
 }
 
-// freeformPatchTool reports whether apply_patch was declared in its freeform
-// (grammar) form. Calls and results then replay as custom_tool_call items so
-// multi-file envelopes survive verbatim.
-func freeformPatchTool(tools []provider.Tool) bool {
-	for _, t := range tools {
-		if t.Kind == provider.ToolKindTextEditor && t.Name != texteditor.NameTextEditor && t.Format != nil {
-			return true
-		}
-	}
-
-	return false
-}
-
 func containsConfigurationUpdate(messages []provider.Message) bool {
 	for _, message := range messages {
 		for _, content := range message.Content {
@@ -883,17 +808,14 @@ func (r *Responder) supportsAdditionalTools() bool {
 	return r.isOpenAI() && (isGPT62(r.model) || isGPT63Astra(r.model))
 }
 
-func (r *Responder) convertResponsesInput(messages []provider.Message, freeformPatch bool) (responses.ResponseNewParamsInputUnion, error) {
+func (r *Responder) convertResponsesInput(messages []provider.Message) (responses.ResponseNewParamsInputUnion, error) {
 	var separated []provider.Message
 	for _, message := range sanitizeToolIDs(messages) {
-		for _, part := range message.SplitMessages() {
-			separated = append(separated, toolsearch.SplitResults(part)...)
-		}
+		separated = append(separated, message.SplitMessages()...)
 	}
 	messages = separated
 
 	var result []responses.ResponseInputItemUnionParam
-	loadedTools := map[string]provider.Tool{}
 
 	for _, m := range messages {
 		var controlItems []responses.ResponseInputItemUnionParam
@@ -1035,132 +957,17 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 				}
 
 				if c.ToolResult != nil {
-					switch c.ToolResult.Kind {
-					case provider.ToolKindTextEditor:
-						if !r.isOpenAI() {
-							// emulated function tool — replay as function_call_output
-							result = append(result, responses.ResponseInputItemUnionParam{
-								OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
-									CallID: openai.String(c.ToolResult.ID),
-									Output: toolResultOutputUnion(c.ToolResult),
-								},
-							})
-							continue
-						}
-
-						if freeformPatch {
-							// pairs with the custom_tool_call replay above
-							result = append(result, responses.ResponseInputItemUnionParam{
-								OfCustomToolCallOutput: &responses.ResponseCustomToolCallOutputParam{
-									CallID: c.ToolResult.ID,
-									Output: customToolResultOutputUnion(c.ToolResult),
-								},
-							})
-							continue
-						}
-
-						output := &responses.ResponseInputItemApplyPatchCallOutputParam{
-							CallID: c.ToolResult.ID,
-							Status: "completed",
-						}
-						if c.ToolResult.Status == provider.ToolResultFailed {
-							output.Status = "failed"
-						}
-
-						var texts []string
-						for _, p := range c.ToolResult.Parts {
-							if p.Text != "" {
-								texts = append(texts, p.Text)
-							}
-						}
-
-						if len(texts) > 0 {
-							output.Output = openai.String(strings.Join(texts, "\n"))
-						}
-
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfApplyPatchCallOutput: output,
-						})
-
-					case provider.ToolKindComputer:
-						if !r.isOpenAI() {
-							// emulated function tool — replay as function_call_output
-							result = append(result, responses.ResponseInputItemUnionParam{
-								OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
-									CallID: openai.String(c.ToolResult.ID),
-									Output: toolResultOutputUnion(c.ToolResult),
-								},
-							})
-							continue
-						}
-
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfComputerCallOutput: computerCallOutputParam(c.ToolResult),
-						})
-
-					case provider.ToolKindShell:
-						if item, ok := shellCallOutputParam(c.ToolResult, r.isOpenAI()); ok {
-							result = append(result, item)
-						} else {
-							// emulated function tool — replay as function_call_output
-							result = append(result, responses.ResponseInputItemUnionParam{
-								OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
-									CallID: openai.String(c.ToolResult.ID),
-									Output: toolResultOutputUnion(c.ToolResult),
-								},
-							})
-						}
-
-					case provider.ToolKindCustom:
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfCustomToolCallOutput: &responses.ResponseCustomToolCallOutputParam{
-								CallID: c.ToolResult.ID,
-								Output: customToolResultOutputUnion(c.ToolResult),
-							},
-						})
-
-					case provider.ToolKindToolSearch:
-						status, payload := toolsearch.Output(*c.ToolResult)
-						loaded := toolsearch.Tools(payload)
-						maps.Copy(loadedTools, provider.ToolAliases(loaded))
-						for _, tool := range loaded {
-							if len(tool.Tools) == 0 {
-								// Responses loads a top-level deferred function into
-								// an implicit namespace with that function's name.
-								loadedTools[tool.Name] = provider.Tool{Name: tool.Name, Namespace: tool.Name}
-							}
-						}
-						tso := &responses.ResponseToolSearchOutputItemParam{
-							Status: responses.ResponseToolSearchOutputItemParamStatus(status),
-							Tools:  []responses.ResponseToolSearchOutputItemParamToolUnion{},
-						}
-						if c.ToolResult.Execution == "client" && c.ToolResult.ID != "" {
-							tso.CallID = openai.String(c.ToolResult.ID)
-						} else {
-							tso.CallID = param.Null[string]()
-						}
-						if c.ToolResult.Execution != "" {
-							tso.Execution = responses.ResponseToolSearchOutputItemParamExecution(c.ToolResult.Execution)
-						}
-						var raw []jsontext.Value
-						if err := json.Unmarshal(payload, &raw); err != nil {
-							return responses.ResponseNewParamsInputUnion{}, err
-						}
-						for _, tool := range raw {
-							tso.Tools = append(tso.Tools, param.Override[responses.ResponseToolSearchOutputItemParamToolUnion](tool))
-						}
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfToolSearchOutput: tso,
-						})
-
-					default:
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
-								CallID: openai.String(c.ToolResult.ID),
-								Output: toolResultOutputUnion(c.ToolResult),
-							},
-						})
+					output := &responses.ResponseInputItemFunctionCallOutputParam{Output: toolResultOutputUnion(c.ToolResult)}
+					if c.ToolResult.ID != "" {
+						output.CallID = openai.String(c.ToolResult.ID)
 					}
+					if c.ToolResult.Name != "" {
+						output.Name = openai.String(c.ToolResult.Name)
+					}
+					if c.ToolResult.Namespace != "" {
+						output.Namespace = openai.String(c.ToolResult.Namespace)
+					}
+					result = append(result, responses.ResponseInputItemUnionParam{OfFunctionCallOutput: output})
 				}
 			}
 
@@ -1270,118 +1077,9 @@ func (r *Responder) convertResponsesInput(messages []provider.Message, freeformP
 
 				if c.ToolCall != nil {
 					flushMessage()
-					if c.ToolCall.Namespace == "" {
-						call := provider.UnflattenToolCall(loadedTools, *c.ToolCall)
-						c.ToolCall = &call
-					}
-
-					switch c.ToolCall.Kind {
-					case provider.ToolKindTextEditor:
-						if c.ToolCall.Name == texteditor.NameTextEditor || !r.isOpenAI() {
-							args := c.ToolCall.Arguments
-
-							// the emulated function dialect is single-op;
-							// envelopes degrade to their first operation
-							if texteditor.IsEnvelope(args) {
-								args = texteditor.ParseEnvelope(args).Args()
-							}
-
-							// emulated function tool — replay as function_call
-							result = append(result, responses.ResponseInputItemUnionParam{
-								OfFunctionCall: responseFunctionCallParam(*c.ToolCall, c.ToolCall.Name, args),
-							})
-							continue
-						}
-
-						if freeformPatch {
-							input := c.ToolCall.Arguments
-
-							if !texteditor.IsEnvelope(input) {
-								input = texteditor.ParseOperation(input).Envelope()
-							}
-
-							result = append(result, responses.ResponseInputItemUnionParam{
-								OfCustomToolCall: responseCustomToolCallParam(*c.ToolCall, texteditor.NameApplyPatch, input),
-							})
-							continue
-						}
-
-						operation := texteditor.ParseOperation(c.ToolCall.Arguments)
-
-						// the typed item cannot express multiple files —
-						// envelopes degrade to their first operation
-						if texteditor.IsEnvelope(c.ToolCall.Arguments) {
-							operation = texteditor.ParseEnvelope(c.ToolCall.Arguments)
-						}
-
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfApplyPatchCall: &responses.ResponseInputItemApplyPatchCallParam{
-								CallID:    c.ToolCall.ID,
-								Status:    "completed",
-								Operation: applyPatchOperationUnion(operation),
-							},
-						})
-
-					case provider.ToolKindComputer:
-						if !r.isOpenAI() {
-							// emulated function tool — replay as function_call
-							result = append(result, responses.ResponseInputItemUnionParam{
-								OfFunctionCall: responseFunctionCallParam(*c.ToolCall, c.ToolCall.Name, c.ToolCall.Arguments),
-							})
-							continue
-						}
-
-						item := computerCallParam(*c.ToolCall)
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfComputerCall: &item,
-						})
-
-					case provider.ToolKindShell:
-						if item, ok := shellCallParam(*c.ToolCall, r.isOpenAI()); ok {
-							result = append(result, item)
-						} else {
-							// emulated function tool — replay as function_call
-							result = append(result, responses.ResponseInputItemUnionParam{
-								OfFunctionCall: responseFunctionCallParam(*c.ToolCall, c.ToolCall.Name, c.ToolCall.Arguments),
-							})
-						}
-
-					case provider.ToolKindCustom:
-						custom := responseCustomToolCallParam(*c.ToolCall, c.ToolCall.Name, c.ToolCall.Arguments)
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfCustomToolCall: custom,
-						})
-
-					case provider.ToolKindToolSearch:
-						ts := &responses.ResponseInputItemToolSearchCallParam{
-							Status: "completed",
-						}
-						if c.ToolCall.Execution == "client" && c.ToolCall.ID != "" {
-							ts.CallID = openai.String(c.ToolCall.ID)
-						} else {
-							ts.CallID = param.Null[string]()
-						}
-						if c.ToolCall.Execution != "" {
-							ts.Execution = c.ToolCall.Execution
-						}
-						if c.ToolCall.Arguments != "" {
-							args := jsontext.Value(c.ToolCall.Arguments)
-							if args.IsValid() {
-								ts.Arguments = args
-							} else {
-								ts.Arguments = c.ToolCall.Arguments
-							}
-						}
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfToolSearchCall: ts,
-						})
-
-					default:
-						fc := responseFunctionCallParam(*c.ToolCall, c.ToolCall.Name, c.ToolCall.Arguments)
-						result = append(result, responses.ResponseInputItemUnionParam{
-							OfFunctionCall: fc,
-						})
-					}
+					result = append(result, responses.ResponseInputItemUnionParam{
+						OfFunctionCall: responseFunctionCallParam(c.ToolCall),
+					})
 				}
 			}
 
@@ -1420,26 +1118,11 @@ func responseAudioParam(file *provider.File, cache *provider.CacheControl) (*res
 	return part, nil
 }
 
-func responseFunctionCallParam(call provider.ToolCall, name, arguments string) *responses.ResponseFunctionToolCallParam {
+func responseFunctionCallParam(call *provider.ToolCall) *responses.ResponseFunctionToolCallParam {
 	item := &responses.ResponseFunctionToolCallParam{
 		CallID:    call.ID,
-		Name:      name,
-		Arguments: arguments,
-	}
-	if call.Namespace != "" {
-		item.Namespace = openai.String(call.Namespace)
-	}
-	if call.Async {
-		item.Async = openai.Bool(true)
-	}
-	return item
-}
-
-func responseCustomToolCallParam(call provider.ToolCall, name, input string) *responses.ResponseCustomToolCallParam {
-	item := &responses.ResponseCustomToolCallParam{
-		CallID: call.ID,
-		Name:   name,
-		Input:  input,
+		Name:      call.Name,
+		Arguments: call.Arguments,
 	}
 	if call.Namespace != "" {
 		item.Namespace = openai.String(call.Namespace)
@@ -1463,21 +1146,22 @@ func isImage(contentType string) bool {
 // function_call_output union: a plain string when there is only a single text
 // part, or an array of input_text / input_image / input_file otherwise.
 func toolResultOutputUnion(r *provider.ToolResult) responses.ResponseInputItemFunctionCallOutputOutputUnionParam {
-	if len(r.Parts) == 0 {
+	parts := r.Parts
+	if len(parts) == 0 {
 		return responses.ResponseInputItemFunctionCallOutputOutputUnionParam{
 			OfString: openai.String(""),
 		}
 	}
 
-	if len(r.Parts) == 1 && r.Parts[0].File == nil {
+	if len(parts) == 1 && parts[0].File == nil {
 		return responses.ResponseInputItemFunctionCallOutputOutputUnionParam{
-			OfString: openai.String(r.Parts[0].Text),
+			OfString: openai.String(parts[0].Text),
 		}
 	}
 
-	items := make(responses.ResponseFunctionCallOutputItemListParam, 0, len(r.Parts))
+	items := make(responses.ResponseFunctionCallOutputItemListParam, 0, len(parts))
 
-	for _, p := range r.Parts {
+	for _, p := range parts {
 		if p.Text != "" {
 			items = append(items, responses.ResponseFunctionCallOutputItemUnionParam{
 				OfInputText: &responses.ResponseInputTextContentParam{
@@ -1519,145 +1203,11 @@ func toolResultOutputUnion(r *provider.ToolResult) responses.ResponseInputItemFu
 	}
 }
 
-func customToolResultOutputUnion(r *provider.ToolResult) responses.ResponseCustomToolCallOutputOutputUnionParam {
-	if len(r.Parts) == 0 {
-		return responses.ResponseCustomToolCallOutputOutputUnionParam{
-			OfString: openai.String(""),
-		}
-	}
-
-	if len(r.Parts) == 1 && r.Parts[0].File == nil {
-		return responses.ResponseCustomToolCallOutputOutputUnionParam{
-			OfString: openai.String(r.Parts[0].Text),
-		}
-	}
-
-	items := make([]responses.ResponseCustomToolCallOutputOutputOutputContentListItemUnionParam, 0, len(r.Parts))
-
-	for _, p := range r.Parts {
-		if p.Text != "" {
-			items = append(items, responses.ResponseCustomToolCallOutputOutputOutputContentListItemUnionParam{
-				OfInputText: &responses.ResponseInputTextParam{
-					Text: p.Text,
-				},
-			})
-		}
-
-		if p.File != nil {
-			url := dataURL(p.File.ContentType, p.File.Content)
-
-			switch {
-			case isImage(p.File.ContentType):
-				items = append(items, responses.ResponseCustomToolCallOutputOutputOutputContentListItemUnionParam{
-					OfInputImage: &responses.ResponseInputImageParam{
-						ImageURL: openai.String(url),
-						Detail:   responses.ResponseInputImageDetail(p.File.ImageDetail),
-					},
-				})
-
-			default:
-				name := p.File.Name
-				if name == "" {
-					name = "file"
-				}
-
-				items = append(items, responses.ResponseCustomToolCallOutputOutputOutputContentListItemUnionParam{
-					OfInputFile: &responses.ResponseInputFileParam{
-						Filename: openai.String(name),
-						FileData: openai.String(url),
-					},
-				})
-			}
-		}
-	}
-
-	return responses.ResponseCustomToolCallOutputOutputUnionParam{
-		OfOutputContentList: items,
-	}
-}
-
 func (r *Responder) convertResponsesTools(tools []provider.Tool) ([]responses.ToolUnionParam, error) {
 	var result []responses.ToolUnionParam
 
 	for _, t := range tools {
 		if t.InputScoped && r.supportsAdditionalTools() {
-			continue
-		}
-
-		if t.Kind == provider.ToolKindTextEditor {
-			if t.Name != texteditor.NameTextEditor && r.isOpenAI() {
-				// freeform (Codex) declaration — pass the grammar tool through
-				// verbatim so multi-file envelopes survive end-to-end
-				if t.Format != nil {
-					result = append(result, responses.ToolUnionParam{
-						OfCustom: customToolParam(t),
-					})
-					continue
-				}
-
-				result = append(result, responses.ToolUnionParam{
-					OfApplyPatch: &responses.ApplyPatchToolParam{},
-				})
-				continue
-			}
-
-			// Anthropic dialect, or a host without the native apply_patch tool —
-			// emulate as a function tool so calls and results stay in the
-			// client's dialect end-to-end
-			t = texteditor.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindComputer {
-			if t.Dialect != computeruse.DialectAnthropic && r.isOpenAI() {
-				result = append(result, responses.ToolUnionParam{
-					OfComputer: &responses.ComputerToolParam{},
-				})
-				continue
-			}
-
-			// Anthropic dialect, or a host without the native computer tool —
-			// emulate as a function tool in the client's dialect
-			t = computeruse.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindShell {
-			if r.isOpenAI() && t.Name == shell.NameShell {
-				result = append(result, responses.ToolUnionParam{
-					OfShell: &responses.FunctionShellToolParam{},
-				})
-				continue
-			}
-
-			if r.isOpenAI() && t.Name == shell.NameLocalShell {
-				result = append(result, responses.ToolUnionParam{
-					OfLocalShell: &responses.ToolLocalShellParam{},
-				})
-				continue
-			}
-
-			// bash dialect, or a host without the native shell tools — emulate
-			// as a function tool in the client's dialect
-			t = shell.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindToolSearch {
-			search := &responses.ToolSearchToolParam{}
-			if t.Description != "" {
-				search.Description = openai.String(t.Description)
-			}
-			if t.Execution != "" {
-				search.Execution = responses.ToolSearchToolExecution(t.Execution)
-			}
-			if len(t.Parameters) > 0 {
-				parameters, err := schemaFields(t.Parameters)
-				if err != nil {
-					return nil, err
-				}
-				search.Parameters = parameters
-			}
-			result = append(result, responses.ToolUnionParam{
-				OfToolSearch: search,
-			})
 			continue
 		}
 
@@ -1676,12 +1226,6 @@ func (r *Responder) convertResponsesTools(tools []provider.Tool) ([]responses.To
 				if inner.Name == "" {
 					continue
 				}
-				if inner.Kind == provider.ToolKindCustom {
-					ns.Tools = append(ns.Tools, responses.NamespaceToolToolUnionParam{
-						OfCustom: customToolParam(inner),
-					})
-					continue
-				}
 				fn, err := functionToolParam(inner)
 				if err != nil {
 					return nil, err
@@ -1689,7 +1233,7 @@ func (r *Responder) convertResponsesTools(tools []provider.Tool) ([]responses.To
 				ns.Tools = append(ns.Tools, responses.NamespaceToolToolUnionParam{
 					OfFunction: &responses.NamespaceToolToolFunctionParam{
 						Name: fn.Name, Description: fn.Description, Parameters: fn.Parameters,
-						Strict: fn.Strict, DeferLoading: fn.DeferLoading, Async: fn.Async,
+						Strict: fn.Strict, Async: fn.Async,
 					},
 				})
 			}
@@ -1702,13 +1246,6 @@ func (r *Responder) convertResponsesTools(tools []provider.Tool) ([]responses.To
 		}
 
 		if t.Name == "" {
-			continue
-		}
-
-		if t.Kind == provider.ToolKindCustom {
-			result = append(result, responses.ToolUnionParam{
-				OfCustom: customToolParam(t),
-			})
 			continue
 		}
 
@@ -1738,297 +1275,10 @@ func functionToolParam(t provider.Tool) (*responses.FunctionToolParam, error) {
 	if t.Strict != nil {
 		fn.Strict = openai.Bool(*t.Strict)
 	}
-	if t.Deferred != nil && *t.Deferred {
-		fn.DeferLoading = openai.Bool(true)
-	}
 	if t.Async != nil {
 		fn.Async = openai.Bool(*t.Async)
 	}
 	return fn, nil
-}
-
-func customToolParam(t provider.Tool) *responses.CustomToolParam {
-	custom := &responses.CustomToolParam{
-		Name: t.Name,
-	}
-
-	if t.Description != "" {
-		custom.Description = openai.String(t.Description)
-	}
-
-	if t.Format != nil && t.Format.Type == "grammar" && t.Format.Definition != "" {
-		custom.Format = shared.CustomToolInputFormatParamOfGrammar(t.Format.Definition, t.Format.Syntax)
-	}
-
-	if t.Deferred != nil && *t.Deferred {
-		custom.DeferLoading = openai.Bool(true)
-	}
-	if t.Async != nil {
-		custom.Async = openai.Bool(*t.Async)
-	}
-
-	return custom
-}
-
-func applyPatchOperationUnion(op texteditor.Operation) responses.ResponseInputItemApplyPatchCallOperationUnionParam {
-	switch op.Type {
-	case "create_file":
-		return responses.ResponseInputItemApplyPatchCallOperationUnionParam{
-			OfCreateFile: &responses.ResponseInputItemApplyPatchCallOperationCreateFileParam{
-				Path: op.Path,
-				Diff: op.Diff,
-			},
-		}
-
-	case "delete_file":
-		return responses.ResponseInputItemApplyPatchCallOperationUnionParam{
-			OfDeleteFile: &responses.ResponseInputItemApplyPatchCallOperationDeleteFileParam{
-				Path: op.Path,
-			},
-		}
-
-	default:
-		return responses.ResponseInputItemApplyPatchCallOperationUnionParam{
-			OfUpdateFile: &responses.ResponseInputItemApplyPatchCallOperationUpdateFileParam{
-				Path: op.Path,
-				Diff: op.Diff,
-			},
-		}
-	}
-}
-
-// computerCallParam rebuilds a computer_call input item from the canonical
-// {call_id, actions, pending_safety_checks} arguments. The SDK only offers
-// typed per-action unions, so the item is injected as raw JSON.
-func computerCallParam(call provider.ToolCall) responses.ResponseComputerToolCallParam {
-	c := computeruse.ParseCall(call.Arguments)
-
-	actions := c.Actions
-	if actions == nil {
-		actions = []map[string]any{}
-	}
-
-	checks := c.PendingSafetyChecks
-	if checks == nil {
-		checks = []computeruse.SafetyCheck{}
-	}
-
-	data, _ := json.Marshal(map[string]any{
-		"type":    "computer_call",
-		"call_id": call.ID,
-		"status":  "completed",
-		"actions": actions,
-
-		"pending_safety_checks": checks,
-	})
-
-	return param.Override[responses.ResponseComputerToolCallParam](jsontext.Value(data))
-}
-
-func computerCallOutputParam(r *provider.ToolResult) *responses.ResponseInputItemComputerCallOutputParam {
-	output := &responses.ResponseInputItemComputerCallOutputParam{
-		CallID: r.ID,
-	}
-
-	for _, p := range r.Parts {
-		if p.File != nil {
-			url := dataURL(p.File.ContentType, p.File.Content)
-			output.Output.ImageURL = openai.String(url)
-			break
-		}
-
-		// file_id screenshots round-trip as their JSON payload (see
-		// computerOutputParts in the responses server)
-		var screenshot struct {
-			Type     string `json:"type"`
-			ImageURL string `json:"image_url"`
-			FileID   string `json:"file_id"`
-		}
-
-		if err := json.Unmarshal([]byte(p.Text), &screenshot); err == nil && screenshot.Type == "computer_screenshot" {
-			if screenshot.ImageURL != "" {
-				output.Output.ImageURL = openai.String(screenshot.ImageURL)
-			}
-			if screenshot.FileID != "" {
-				output.Output.FileID = openai.String(screenshot.FileID)
-			}
-			break
-		}
-	}
-
-	if len(r.Payload) > 0 {
-		var checks []computeruse.SafetyCheck
-
-		if err := json.Unmarshal(r.Payload, &checks); err == nil {
-			for _, c := range checks {
-				ack := responses.ResponseInputItemComputerCallOutputAcknowledgedSafetyCheckParam{
-					ID: c.ID,
-				}
-
-				if c.Code != "" {
-					ack.Code = openai.String(c.Code)
-				}
-
-				if c.Message != "" {
-					ack.Message = openai.String(c.Message)
-				}
-
-				output.AcknowledgedSafetyChecks = append(output.AcknowledgedSafetyChecks, ack)
-			}
-		}
-	}
-
-	return output
-}
-
-// shellCallParam builds the native replay item for a shell call. ok is false
-// when the tool runs emulated (bash dialect or non-OpenAI host) and the call
-// must replay as a function_call instead.
-func shellCallParam(call provider.ToolCall, native bool) (responses.ResponseInputItemUnionParam, bool) {
-	if !native {
-		return responses.ResponseInputItemUnionParam{}, false
-	}
-
-	switch call.Name {
-	case shell.NameShell:
-		data, _ := json.Marshal(map[string]any{
-			"type":    "shell_call",
-			"call_id": call.ID,
-			"status":  "completed",
-			"action":  shell.ShellAction(call.Arguments),
-		})
-
-		item := param.Override[responses.ResponseInputItemShellCallParam](jsontext.Value(data))
-		return responses.ResponseInputItemUnionParam{OfShellCall: &item}, true
-
-	case shell.NameLocalShell:
-		action := shell.LocalShellAction(call.Arguments)
-
-		if _, ok := action["env"]; !ok {
-			action["env"] = map[string]string{}
-		}
-
-		data, _ := json.Marshal(map[string]any{
-			"type":    "local_shell_call",
-			"id":      "lsc_" + call.ID,
-			"call_id": call.ID,
-			"status":  "completed",
-			"action":  action,
-		})
-
-		item := param.Override[responses.ResponseInputItemLocalShellCallParam](jsontext.Value(data))
-		return responses.ResponseInputItemUnionParam{OfLocalShellCall: &item}, true
-	}
-
-	return responses.ResponseInputItemUnionParam{}, false
-}
-
-// shellCallOutputParam rebuilds the native output item from the replay
-// envelope the responses server stores in ToolResult.Payload.
-func shellCallOutputParam(r *provider.ToolResult, native bool) (responses.ResponseInputItemUnionParam, bool) {
-	if !native {
-		return responses.ResponseInputItemUnionParam{}, false
-	}
-
-	var envelope struct {
-		Type   string         `json:"type"`
-		Output jsontext.Value `json:"output"`
-	}
-
-	json.Unmarshal(r.Payload, &envelope)
-
-	if envelope.Type == "local_shell_call_output" {
-		var output string
-		json.Unmarshal(envelope.Output, &output)
-
-		return responses.ResponseInputItemUnionParam{
-			OfLocalShellCallOutput: &responses.ResponseInputItemLocalShellCallOutputParam{
-				ID:     r.ID,
-				Output: output,
-			},
-		}, true
-	}
-
-	output := envelope.Output
-
-	if len(output) == 0 {
-		var text strings.Builder
-		for _, p := range r.Parts {
-			text.WriteString(p.Text)
-		}
-
-		output, _ = json.Marshal([]map[string]any{
-			{
-				"stdout":  text.String(),
-				"outcome": map[string]any{"type": "exit", "exit_code": 0},
-			},
-		})
-	}
-
-	data, _ := json.Marshal(map[string]any{
-		"type":    "shell_call_output",
-		"call_id": r.ID,
-		"output":  output,
-	})
-
-	item := param.Override[responses.ResponseInputItemShellCallOutputParam](jsontext.Value(data))
-	return responses.ResponseInputItemUnionParam{OfShellCallOutput: &item}, true
-}
-
-func computerCallToArgs(item responses.ResponseComputerToolCall) map[string]any {
-	result := map[string]any{
-		"call_id": item.CallID,
-	}
-
-	if len(item.PendingSafetyChecks) > 0 {
-		var checks []map[string]any
-		for _, c := range item.PendingSafetyChecks {
-			checks = append(checks, map[string]any{"id": c.ID, "code": c.Code, "message": c.Message})
-		}
-		result["pending_safety_checks"] = checks
-	}
-
-	if len(item.Actions) > 0 {
-		var actions []map[string]any
-		for _, a := range item.Actions {
-			action := map[string]any{"type": a.Type}
-
-			switch v := a.AsAny().(type) {
-			case responses.ComputerActionClick:
-				action["x"] = v.X
-				action["y"] = v.Y
-				action["button"] = v.Button
-			case responses.ComputerActionDoubleClick:
-				action["x"] = v.X
-				action["y"] = v.Y
-			case responses.ComputerActionMove:
-				action["x"] = v.X
-				action["y"] = v.Y
-			case responses.ComputerActionType:
-				action["text"] = v.Text
-			case responses.ComputerActionKeypress:
-				action["keys"] = v.Keys
-			case responses.ComputerActionScroll:
-				action["x"] = v.X
-				action["y"] = v.Y
-				action["scroll_x"] = v.ScrollX
-				action["scroll_y"] = v.ScrollY
-			case responses.ComputerActionDrag:
-				if len(v.Path) > 0 {
-					var path []map[string]any
-					for _, p := range v.Path {
-						path = append(path, map[string]any{"x": p.X, "y": p.Y})
-					}
-					action["path"] = path
-				}
-			}
-
-			actions = append(actions, action)
-		}
-		result["actions"] = actions
-	}
-
-	return result
 }
 
 func toResponseUsage(usage responses.ResponseUsage) *provider.Usage {

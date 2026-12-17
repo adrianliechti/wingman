@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
 
 	"google.golang.org/genai/interactions/models/interactions"
 	"google.golang.org/genproto/googleapis/rpc/code"
@@ -149,7 +148,7 @@ func (s *interactionState) start(index int, step interactions.Step) (*provider.C
 		s.sawTool = true
 		// Function arguments arrive as strings in arguments_delta events.
 		// Emit the identity now to preserve timeline order; each call's complete
-		// arguments (including custom-tool unwrapping) follow at step.stop.
+		// arguments follow at step.stop.
 		delta.Message.Content = []provider.Content{provider.ToolCallContent(s.toolCall(call.ID, call.Name, ""))}
 	case step.ThoughtStep != nil:
 		thought := step.ThoughtStep
@@ -295,9 +294,6 @@ func (s *interactionState) stop(index int) (*provider.Completion, error) {
 		return nil, fmt.Errorf("gemini: invalid arguments for tool call %q", step.call.ID)
 	}
 	call := s.toolCall(step.call.ID, step.call.Name, arguments)
-	if custom.IsEmulated(s.options.Tools, step.call.Name) {
-		call.Arguments = custom.Unwrap(arguments)
-	}
 	delta := s.completion()
 	delta.Message.Content = []provider.Content{provider.ToolCallContent(call)}
 	return delta, nil
@@ -305,9 +301,6 @@ func (s *interactionState) stop(index int) (*provider.Completion, error) {
 
 func (s *interactionState) toolCall(id, name, arguments string) provider.ToolCall {
 	call := provider.UnflattenToolCall(s.aliases, provider.ToolCall{ID: id, Name: name, Arguments: arguments})
-	if custom.IsEmulated(s.options.Tools, name) {
-		call.Kind = provider.ToolKindCustom
-	}
 	return call
 }
 

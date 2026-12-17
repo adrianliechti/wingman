@@ -9,7 +9,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider/google"
 
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/gorilla/websocket"
 )
 
@@ -42,7 +42,7 @@ func TestLiveAsyncRealtime(t *testing.T) {
 	t.Run("nova", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		cfg, err := awsconfig.LoadDefaultConfig(ctx)
+		cfg, err := config.LoadDefaultConfig(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}

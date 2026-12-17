@@ -78,6 +78,8 @@ type claudeRunOptions struct {
 	// the explicit --tools list, so requests carry everything the CLI
 	// declares by default.
 	defaultTools bool
+	// Bare mode removes WebSearch and WebFetch, even when explicitly listed.
+	webTools bool
 	// effort overrides the low default; high effort makes thinking blocks
 	// appear on every turn.
 	effort string
@@ -133,12 +135,20 @@ func runClaudeWithOptions(t *testing.T, binary string, endpoint harness.Endpoint
 		effort = "low"
 	}
 	args := []string{
-		"--bare", "--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+		"--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
 		"--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 		"--disable-slash-commands", "--permission-mode", "dontAsk",
 	}
+	if options.webTools {
+		args = append(args, "--restricted", "--no-chrome")
+	} else {
+		args = append(args, "--bare")
+	}
 	if !options.defaultTools {
-		args = append(args, "--tools", tools, "--allowedTools", options.allowedTools)
+		args = append(args, "--tools", tools)
+	}
+	if options.allowedTools != "" {
+		args = append(args, "--allowedTools", options.allowedTools)
 	}
 	args = append(args,
 		"--model", model, "--effort", effort, "--max-turns", strconv.Itoa(options.maxTurns), "--max-budget-usd", "1",
@@ -146,6 +156,9 @@ func runClaudeWithOptions(t *testing.T, binary string, endpoint harness.Endpoint
 	)
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir, cmd.Env, cmd.WaitDelay = fixture, claudeEnv(configDir, r.URL, model), 5*time.Second
+	if options.webTools {
+		cmd.Env = append(cmd.Env, "HOME="+configDir)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()

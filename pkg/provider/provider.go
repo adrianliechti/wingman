@@ -111,11 +111,13 @@ const (
 	ToolKindShell      ToolKind = "shell"
 	ToolKindToolSearch ToolKind = "tool_search"
 	ToolKindWait       ToolKind = "wait"
+	ToolKindHosted     ToolKind = "hosted"
 )
 
 type Display struct {
-	Width  int
-	Height int
+	EnableZoom bool
+	Width      int
+	Height     int
 
 	// Environment is "browser" / "ubuntu" / "windows" / "mac" for the OpenAI
 	// Responses computer tool. Anthropic's computer tool ignores it.
@@ -136,6 +138,11 @@ type ToolResult struct {
 	ID     string
 	Kind   ToolKind
 	Status ToolResultStatus
+
+	// Some APIs also accept a named function output without a call ID.
+	// A name alone cannot identify a pending asynchronous call.
+	Name      string
+	Namespace string
 
 	// Execution is set on tool_search_output results to indicate "server"
 	// (hosted) or "client" (BYOT) execution.
@@ -159,6 +166,10 @@ type Part struct {
 
 	Text string
 	File *File
+
+	// ToolReference names a discovered tool in a client result. Text holds
+	// the equivalent for backends that only accept ordinary tool results.
+	ToolReference string
 }
 
 // Schema requests structured output. Nil Properties selects JSON object

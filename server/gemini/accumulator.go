@@ -9,6 +9,7 @@ import (
 
 // StreamingAccumulator manages streaming state and emits Gemini-format responses
 type StreamingAccumulator struct {
+	tools       []provider.Tool
 	handler     StreamEventHandler
 	accumulator provider.CompletionAccumulator
 	replay      stream.ReasoningBuffer
@@ -137,7 +138,7 @@ func (s *StreamingAccumulator) Complete() error {
 	}
 	candidate := &Candidate{FinishReason: toFinishReason(result)}
 	if s.afterCall != nil {
-		candidate = toCandidate(s.afterCall.Result().Message.Content, candidate.FinishReason)
+		candidate = toCandidate(s.afterCall.Result().Message.Content, candidate.FinishReason, s.tools...)
 		if candidate.Content != nil {
 			if err := s.flush(); err != nil {
 				return err
@@ -161,6 +162,9 @@ func (s *StreamingAccumulator) Complete() error {
 		} else {
 			candidate.Content.Parts = append(parts, &Part{ThoughtSignature: signature})
 		}
+	}
+	if result.Message != nil {
+		candidate.addWebMetadata(result.Message.Content)
 	}
 	return s.handler(GenerateContentResponse{
 		ResponseId: s.responseID, ModelVersion: s.model,

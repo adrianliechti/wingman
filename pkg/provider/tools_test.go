@@ -18,6 +18,16 @@ func TestAsyncToolSupport(t *testing.T) {
 	progress := ToolMessage("a", "progress")
 	progress.Content[0].ToolResult.Status = ToolResultRunning
 	turn := AssistantMessage("Still working.")
+	searchTools := []Tool{wait, {Name: "find"}, lookup}
+	reference := func(status ToolResultStatus) Message {
+		result := ToolMessage("a", "lookup")
+		result.Content[0].ToolResult.Status = status
+		result.Content[0].ToolResult.Parts[0].ToolReference = "lookup"
+		return result
+	}
+	if err := AsyncByResult.Validate(searchTools, []Message{call("find"), reference(ToolResultCompleted)}); err != nil {
+		t.Fatalf("the first, final result can load tools: %v", err)
+	}
 	if err := AsyncByResult.Validate([]Tool{wait, lookup}, []Message{call("lookup"), progress, turn, progress, turn, ToolMessage("a", "done")}); err != nil {
 		t.Fatalf("valid progress across turns: %v", err)
 	}
@@ -41,6 +51,8 @@ func TestAsyncToolSupport(t *testing.T) {
 		{"missing call", AsyncByResult, []Tool{wait, lookup}, []Message{progress}},
 		{"missing declaration", AsyncByResult, []Tool{wait}, []Message{call("lookup"), progress}},
 		{"running wait", AsyncByResult, []Tool{wait, lookup}, []Message{call("wait"), progress}},
+		{"reference in running result", AsyncByResult, searchTools, []Message{call("find"), reference(ToolResultRunning)}},
+		{"reference in late result", AsyncByResult, searchTools, []Message{call("find"), progress, turn, reference(ToolResultCompleted)}},
 		{"late first progress", AsyncByResult, []Tool{wait, lookup}, []Message{call("lookup"), turn, progress}},
 		{"two updates in one turn", AsyncByResult, []Tool{wait, lookup}, []Message{call("lookup"), progress, progress}},
 		{"two results in one message", AsyncByResult, []Tool{wait, lookup}, []Message{call("lookup"), {Role: MessageRoleUser, Content: []Content{progress.Content[0], failure.Content[0]}}}},

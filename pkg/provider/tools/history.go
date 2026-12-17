@@ -1,12 +1,17 @@
 package tools
 
 import (
+	"encoding/json/jsontext"
 	"fmt"
+	"slices"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
 )
 
-func waitFunction(limit *int) provider.Tool {
+func waitFunction(t provider.Tool) provider.Tool {
+	limit := t.MaxWaitSeconds
 	timeout := map[string]any{"type": "integer", "minimum": 1}
 	if limit != nil {
 		timeout["maximum"] = *limit
@@ -24,17 +29,91 @@ func waitFunction(limit *int) provider.Tool {
 	}
 }
 
+// FunctionHistory encodes tool evidence for APIs that accept function calls
+// but do not run the completion adapter, such as decisions.
+func (a Adapter) FunctionHistory(messages []provider.Message) []provider.Message {
+	return a.functionHistory(messages, true)
+}
+
+// Rewrite positional declarations, calls and results together. Clone only
+// changed turns so another route can replay the original client history.
+func (a Adapter) functionHistory(messages []provider.Message, adaptAsync bool) []provider.Message {
+	var out []provider.Message
+	for i, message := range messages {
+		var content []provider.Content
+		for j, part := range message.Content {
+			switch {
+			case part.AdditionalTools != nil:
+				tools := a.declarations(part.AdditionalTools.Tools, adaptAsync)
+				if tools == nil {
+					continue
+				}
+				part.AdditionalTools = new(*part.AdditionalTools)
+				part.AdditionalTools.Tools = tools
+			case part.ToolCall != nil && clientFunction(part.ToolCall.Kind) != nil:
+				part.ToolCall = new(*part.ToolCall)
+				switch part.ToolCall.Kind {
+				case provider.ToolKindCustom:
+					// The public custom argument is always text, even when the
+					// text itself looks exactly like a JSON input wrapper.
+					part.ToolCall.Arguments = custom.Wrap(part.ToolCall.Arguments)
+				case provider.ToolKindShell:
+					part.ToolCall.Arguments = shell.Normalize(part.ToolCall.Name, part.ToolCall.Arguments)
+				}
+				part.ToolCall.Kind = provider.ToolKindFunction
+			case part.ToolResult != nil:
+				failed := part.ToolResult.Status == provider.ToolResultFailed
+				failedMedia := a.TextOnlyErrors && failed &&
+					slices.ContainsFunc(part.ToolResult.Parts, func(p provider.Part) bool { return p.File != nil })
+				// Ordinary functions need no schema conversion, but an is_error
+				// flag would disappear on OpenAI. Search already renders its
+				// failure in the result and retains its execution mode.
+				markFailure := a.FunctionErrorsAsText && failed && part.ToolResult.Execution == ""
+				if !failedMedia && !markFailure && clientFunction(part.ToolResult.Kind) == nil {
+					continue
+				}
+				result := new(*part.ToolResult)
+				if result.Kind == provider.ToolKindComputer && jsontext.Value(result.Payload).IsValid() {
+					result.Parts = append([]provider.Part{{Text: `{"acknowledged_safety_checks":` + string(result.Payload) + "}"}}, result.Parts...)
+					result.Payload = nil
+				}
+				result.Kind = provider.ToolKindFunction
+				if failedMedia || markFailure {
+					result.Parts = append([]provider.Part{{Text: "Tool execution failed.\n"}}, result.Parts...)
+				}
+				if failedMedia {
+					// Keep the screenshot in tool output, never in a user message.
+					result.Status = provider.ToolResultCompleted
+				}
+				part.ToolResult = result
+			default:
+				continue
+			}
+			if out == nil {
+				out = slices.Clone(messages)
+			}
+			if content == nil {
+				content = slices.Clone(message.Content)
+				out[i].Content = content
+			}
+			content[j] = part
+		}
+	}
+	if out == nil {
+		return messages
+	}
+	return out
+}
+
 // Some APIs require exactly one result immediately after each call. Build
 // that view from the replayed history, keeping all tool data in tool results.
 // Never dispatch another call or promote tool output to user instructions.
 func pairedHistory(messages []provider.Message, async asyncNames, wait bool) ([]provider.Message, error) {
 	jobs := make(map[string]*job)
-	var positional bool
 	// A Responses call opts in at declaration time. A Messages call opts
 	// in only when the client supplies its first running result.
 	for i, message := range messages {
 		for _, part := range message.Content {
-			positional = positional || part.AdditionalTools != nil
 			if call := part.ToolCall; call != nil && (call.Async || async[provider.FlattenToolName(*call)]) {
 				if call.ID == "" || jobs[call.ID] != nil || message.Role != provider.MessageRoleAssistant {
 					return nil, fmt.Errorf("invalid or duplicate async tool call ID %q", call.ID)
@@ -59,7 +138,7 @@ func pairedHistory(messages []provider.Message, async asyncNames, wait bool) ([]
 			}
 		}
 	}
-	if len(jobs) == 0 && !positional {
+	if len(jobs) == 0 {
 		return messages, nil
 	}
 
@@ -73,12 +152,6 @@ func pairedHistory(messages []provider.Message, async asyncNames, wait bool) ([]
 		content := pending
 		pending = nil
 		for _, part := range message.Content {
-			// Positional declarations also have a request-wide fallback in options.
-			if addition := part.AdditionalTools; addition != nil {
-				if tools := declarations(addition.Tools); tools != nil {
-					part.AdditionalTools = &provider.AdditionalTools{ID: addition.ID, Tools: tools}
-				}
-			}
 			if result := part.ToolResult; result != nil && jobs[result.ID] != nil {
 				if jobs[result.ID].callAt >= i {
 					return nil, fmt.Errorf("result precedes async tool call %q", result.ID)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"iter"
+	"slices"
 	"strings"
 	"testing"
 
@@ -73,9 +74,9 @@ func TestAsyncWait(t *testing.T) {
 	if input[1].Content[0].ToolResult.Status == provider.ToolResultRunning || history[1].Content[0].ToolResult.Status != provider.ToolResultRunning {
 		t.Fatal("status leaked between upstreams")
 	}
-	native, original, _, err := (Adapter{NativeSearch: true, Async: provider.AsyncByResult}).prepare(history, options)
-	if err != nil || original.Tools[1].Kind != provider.ToolKindWait || native[1].Content[0].ToolResult.Status != provider.ToolResultRunning {
-		t.Fatalf("native replay changed: %v", err)
+	paired, original, _, err := (Adapter{Async: provider.AsyncByResult}).prepare(history, options)
+	if err != nil || original.Tools[1].Kind != provider.ToolKindFunction || paired[1].Content[0].ToolResult.Status == provider.ToolResultRunning || !strings.Contains(paired[1].Content[0].ToolResult.Parts[2].Text, "Call wait") {
+		t.Fatalf("wait did not use the shared function adapter: %v", err)
 	}
 	options.Tools = tools[:1]
 	if _, _, _, err := (Adapter{}).prepare(history, options); err == nil {
@@ -132,7 +133,7 @@ func TestAsyncDynamicDeclarations(t *testing.T) {
 	addition := &provider.AdditionalTools{ID: "at_1", Tools: []provider.Tool{lookup}}
 	history := []provider.Message{{Content: []provider.Content{{AdditionalTools: addition}}}}
 	options := &provider.CompleteOptions{Tools: []provider.Tool{lookup}}
-	adapter := Adapter{NativeSearch: true}
+	adapter := Adapter{}
 	input, opts, names, err := adapter.prepare(history, options)
 	if err != nil {
 		t.Fatal(err)
@@ -142,13 +143,22 @@ func TestAsyncDynamicDeclarations(t *testing.T) {
 		t.Fatal("positional declaration was lost, mutated or leaked async")
 	}
 
-	history = []provider.Message{{Role: provider.MessageRoleAssistant, Content: []provider.Content{
-		provider.ToolResultContent(provider.ToolResult{Kind: provider.ToolKindToolSearch, Execution: "server",
+	history = []provider.Message{{Role: provider.MessageRoleUser, Content: []provider.Content{
+		provider.ToolResultContent(provider.ToolResult{ID: "search", Kind: provider.ToolKindToolSearch, Execution: "client",
 			Payload: []byte(`[{"type":"function","name":"lookup","parameters":{"type":"object"},"async":true}]`)}),
 	}}}
-	input, opts, names, err = adapter.prepare(history, nil)
-	if err != nil || len(input) != 0 || len(opts.Tools) != 1 || opts.Tools[0].Async != nil || !names["lookup"] {
-		t.Fatalf("discovered async function was not adapted: %v, %v", opts, err)
+	next := func(_ context.Context, input []provider.Message, opts *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+		if len(input) != 1 || len(opts.Tools) != 1 || opts.Tools[0].Name != "lookup" || opts.Tools[0].Async != nil {
+			t.Fatalf("new async declaration was not adapted: %v", opts.Tools)
+		}
+		return func(yield func(*provider.Completion, error) bool) {
+			yield(&provider.Completion{Output: []provider.Content{provider.ToolCallContent(provider.ToolCall{ID: "c", Name: "lookup"})}}, nil)
+		}
+	}
+	for delta, err := range adapter.Complete(t.Context(), history, nil, next) {
+		if err != nil || !delta.Output[0].ToolCall.Async {
+			t.Fatalf("missing async call metadata: %v %v", delta, err)
+		}
 	}
 }
 
@@ -185,6 +195,74 @@ func TestAllowedCallsAndSnapshots(t *testing.T) {
 		}
 		if count != 2 || provider.KindFromError(failed) != provider.ErrorKindInternal || len(opts.Tools[0].Tools) != 2 {
 			t.Fatalf("native=%t: count=%d failure=%v options=%v", native, count, failed, opts)
+		}
+	}
+}
+
+func TestClientFunctionsOnEveryAttempt(t *testing.T) {
+	editor := provider.Tool{Kind: provider.ToolKindCustom, Name: "apply_patch", Format: &provider.ToolFormat{Type: "text"}, Async: new(true), InputScoped: true}
+	opts := &provider.CompleteOptions{Tools: []provider.Tool{
+		editor, {Kind: provider.ToolKindShell, Name: "shell"}, {Kind: provider.ToolKindShell, Name: "local_shell"},
+		{Kind: provider.ToolKindShell, Name: "bash"}, {Kind: provider.ToolKindTextEditor, Name: "str_replace_based_edit_tool", MaxCharacters: 40},
+	}}
+	input := []provider.Message{
+		{Content: []provider.Content{{AdditionalTools: &provider.AdditionalTools{ID: "position", Tools: []provider.Tool{editor}}}}},
+		{Role: provider.MessageRoleAssistant, Content: []provider.Content{provider.ToolCallContent(provider.ToolCall{ID: "id", Name: "shell", Kind: provider.ToolKindShell, Arguments: `{"commands":["pwd"]}`})}},
+		{Role: provider.MessageRoleUser, Content: []provider.Content{provider.ToolResultContent(provider.ToolResult{ID: "id", Kind: provider.ToolKindShell, Status: provider.ToolResultFailed, Parts: []provider.Part{{Text: "denied"}}})}},
+	}
+	snapshot := func() string {
+		data, err := json.Marshal([]any{opts.Tools, input}, json.Deterministic(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	before := snapshot()
+	for _, a := range []Adapter{{Async: provider.AsyncByDeclaration, FunctionErrorsAsText: true}, {}, {Async: provider.AsyncByResult}} {
+		messages, got, _, err := a.prepare(input, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, tool := range got.Tools {
+			if tool.Kind != provider.ToolKindFunction || tool.Name != opts.Tools[i].Name || tool.Strict == nil || *tool.Strict || tool.Parameters == nil || tool.Format != nil {
+				t.Fatalf("expected ordinary function: %+v", tool)
+			}
+		}
+		pos := messages[0].Content[0].AdditionalTools
+		if pos.ID != "position" || pos.Tools[0].Kind != provider.ToolKindFunction || (pos.Tools[0].Async != nil) != (a.Async == provider.AsyncByDeclaration) || !got.Tools[0].InputScoped || !strings.Contains(got.Tools[4].Description, "40") {
+			t.Fatalf("lost positional, async or editor metadata: %+v, %+v", pos, got.Tools)
+		}
+		call, result := messages[1].Content[0].ToolCall, messages[2].Content[0].ToolResult
+		if call.Kind != "" || call.ID != "id" || call.Arguments != input[1].Content[0].ToolCall.Arguments || result.ID != call.ID || result.Kind != "" || result.Status != provider.ToolResultFailed || result.Parts[len(result.Parts)-1].Text != "denied" || (len(result.Parts) == 2) != a.FunctionErrorsAsText {
+			t.Fatalf("incorrect replay: %+v, %+v", call, result)
+		}
+		if snapshot() != before {
+			t.Fatal("adapter mutated the next attempt's input")
+		}
+	}
+}
+
+func TestOrdinaryFunctionErrorReplay(t *testing.T) {
+	// The same text can describe success or failure. No error marker should
+	// leak into the original history when a retry uses a different provider.
+	result := func(id string, status provider.ToolResultStatus) provider.Content {
+		return provider.ToolResultContent(provider.ToolResult{ID: id, Kind: provider.ToolKindFunction, Status: status, Parts: []provider.Part{{Text: "42"}}})
+	}
+	in := []provider.Message{{Role: provider.MessageRoleUser, Content: []provider.Content{
+		result("failed", provider.ToolResultFailed), result("ok", provider.ToolResultCompleted),
+	}}}
+	for _, asText := range []bool{true, false, true} {
+		out := (Adapter{FunctionErrorsAsText: asText}).FunctionHistory(in)
+		failed, ok := out[0].Content[0].ToolResult, out[0].Content[1].ToolResult
+		want := []provider.Part{{Text: "42"}}
+		if asText {
+			want = append([]provider.Part{{Text: "Tool execution failed.\n"}}, want...)
+		}
+		if failed.ID != "failed" || failed.Status != provider.ToolResultFailed || !slices.Equal(failed.Parts, want) {
+			t.Fatalf("failure replay (asText=%t): %+v", asText, failed)
+		}
+		if len(ok.Parts) != 1 || ok.Parts[0].Text != "42" || len(in[0].Content[0].ToolResult.Parts) != 1 {
+			t.Fatal("modified successful result or original history")
 		}
 	}
 }

@@ -990,11 +990,6 @@ func TestApplyPatchSuppressFunctionCallArgumentsEvents(t *testing.T) {
 			tools:    []Tool{{Type: ToolTypeApplyPatch}},
 		},
 		{
-			name:     "str_replace_based_edit_tool",
-			toolName: "str_replace_based_edit_tool",
-			tools:    []Tool{{Type: ToolTypeApplyPatch}},
-		},
-		{
 			name:     "custom_apply_patch",
 			toolName: "apply_patch",
 			tools:    []Tool{{Type: ToolTypeCustom, Name: "apply_patch"}},

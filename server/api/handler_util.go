@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/adrianliechti/wingman/pkg/extractor"
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/policy"
 	"github.com/adrianliechti/wingman/pkg/provider"
@@ -195,7 +196,7 @@ func (h *Handler) extractText(r *http.Request, file *provider.File) (string, err
 		return "", err
 	}
 
-	result, err := p.Extract(r.Context(), *file, nil)
+	result, err := p.Extract(r.Context(), *file, &extractor.ExtractOptions{TextOnly: true})
 
 	if err != nil {
 		return "", err

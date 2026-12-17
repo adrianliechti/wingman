@@ -1,15 +1,10 @@
-// Package toolsearch bridges the tool-search dialects: OpenAI's tool_search
-// tool (server- or client-executed, with defer_loading on tools) and
-// Anthropic's tool search tool (tool_search_tool_regex/bm25, server-executed).
-//
-// On a backend with native server-side search (OpenAI hosted mode, Anthropic),
-// the search runs inside the turn. Hosted calls and results stay in shared
-// history for replay, followed by the call of a discovered tool. Client search
-// is emulated as a plain function tool; tools returned in tool_search_output are
-// merged back into the toolset on subsequent turns.
+// Package toolsearch adapts hosted and client-side discovery. A result may
+// name tools already in the catalog or supply new function definitions.
 package toolsearch
 
 import (
+	"encoding/json/v2"
+
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
 )
@@ -38,8 +33,7 @@ func Output(result provider.ToolResult) (status string, tools []byte) {
 	return "completed", result.Payload
 }
 
-// FunctionTool renders a client-executed tool_search tool as a plain function
-// tool, for backends without a native equivalent.
+// FunctionTool preserves a client-owned search as a callable function.
 func FunctionTool(t provider.Tool) provider.Tool {
 	description := t.Description
 
@@ -70,54 +64,82 @@ func FunctionTool(t provider.Tool) provider.Tool {
 	}
 }
 
-type function struct {
+// Use one wire shape for search outputs and replay. A namespace contains
+// individual function or custom tool definitions.
+type definition struct {
+	Type        string         `json:"type"`
 	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Parameters  map[string]any `json:"parameters"`
-	Strict      *bool          `json:"strict"`
-	Async       *bool          `json:"async"`
+	Description string         `json:"description,omitzero"`
+	Parameters  map[string]any `json:"parameters,omitzero"`
+	Format      *format        `json:"format,omitzero"`
+	Strict      *bool          `json:"strict,omitzero"`
+	Async       *bool          `json:"async,omitzero"`
+	Deferred    bool           `json:"defer_loading,omitzero"`
+	Tools       []definition   `json:"tools,omitempty"`
 }
 
-func (f function) tool() provider.Tool {
-	return provider.Tool{
-		Name: f.Name, Description: f.Description, Parameters: f.Parameters,
-		Strict: f.Strict, Async: f.Async,
-	}
+type format struct {
+	Type       string `json:"type"`
+	Syntax     string `json:"syntax,omitzero"`
+	Definition string `json:"definition,omitzero"`
 }
 
-// Tools decodes the top-level and namespaced functions in a tool_search_output.
-func Tools(payload []byte) []provider.Tool {
-	var raw []struct {
-		function
-		Type  string     `json:"type"`
-		Tools []function `json:"tools"`
-	}
-	if err := decodeJSON(payload, &raw); err != nil {
-		return nil
-	}
-
-	var result []provider.Tool
-	for _, t := range raw {
-		if t.Type != "namespace" {
-			if t.Name != "" {
-				result = append(result, t.tool())
+func definitions(tools []provider.Tool) []definition {
+	result := make([]definition, 0, len(tools))
+	for _, t := range tools {
+		d := definition{Name: t.Name, Description: t.Description}
+		if len(t.Tools) > 0 {
+			d.Type, d.Tools = "namespace", definitions(t.Tools)
+		} else {
+			d.Type = "function"
+			if t.Kind == provider.ToolKindCustom {
+				d.Type, d.Format = "custom", (*format)(t.Format)
 			}
-			continue
+			d.Deferred, d.Strict, d.Async, d.Parameters = true, t.Strict, t.Async, t.Parameters
 		}
-		if len(t.Tools) == 0 {
-			continue
-		}
-		namespace := provider.Tool{Name: t.Name, Description: t.Description}
-		for _, child := range t.Tools {
-			namespace.Tools = append(namespace.Tools, child.tool())
-		}
-		result = append(result, namespace)
+		result = append(result, d)
 	}
 	return result
 }
 
-// Tool schemas may contain numeric enums and defaults that cannot round-trip
-// through float64. Keep their original numbers when loading a search result.
-func decodeJSON(data []byte, value any) error {
-	return jsonutil.Unmarshal(data, value)
+func Payload(tools []provider.Tool) ([]byte, error) {
+	return json.Marshal(definitions(tools), json.Deterministic(true))
+}
+
+// Tools decodes only supported declarations. Preserve numbers in opaque schemas.
+func Tools(payload []byte) []provider.Tool {
+	var raw []definition
+	if jsonutil.Unmarshal(payload, &raw) != nil {
+		return nil
+	}
+	return decode(raw, false)
+}
+
+func decode(defs []definition, nested bool) []provider.Tool {
+	var tools []provider.Tool
+	for _, d := range defs {
+		if d.Name == "" {
+			continue
+		}
+		t := provider.Tool{Name: d.Name, Description: d.Description}
+		switch d.Type {
+		case "namespace":
+			if nested {
+				continue
+			}
+			t.Tools = decode(d.Tools, true)
+			if len(t.Tools) == 0 {
+				continue
+			}
+		case "", "function", "custom":
+			t.Parameters, t.Strict, t.Async = d.Parameters, d.Strict, d.Async
+			if d.Type == "custom" {
+				t.Kind, t.Format = provider.ToolKindCustom, (*provider.ToolFormat)(d.Format)
+			}
+		default:
+			continue
+		}
+		tools = append(tools, t)
+	}
+	return tools
 }

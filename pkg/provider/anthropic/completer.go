@@ -18,11 +18,6 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/internal/claude"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/schema"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/toolid"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
@@ -59,10 +54,7 @@ func NewCompleter(url, model string, options ...Option) (*Completer, error) {
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
 	protocol := adapter.Protocol{Compaction: adapter.NativeCompaction}
-	protocol.Tools.NativeSearch = claude.MatchesModel(c.model, claude.ToolSearchModels)
-	if claude.MatchesModel(c.model, claude.AsyncToolModels) {
-		protocol.Tools.Async = provider.AsyncByResult
-	}
+	protocol.Tools.TextOnlyErrors = true
 	return protocol.Complete(ctx, messages, options, c.complete)
 }
 
@@ -154,11 +146,6 @@ func (c *Completer) streamMessage(ctx context.Context, req *anthropic.BetaMessag
 		textItems := map[int64]string{}
 		textItem, afterText := "", false
 
-		// Emulated custom tools stream JSON-wrapped arguments. Their fragments
-		// cannot be unwrapped one at a time, so buffer them per block and emit
-		// the freeform text once the block closes.
-		customArgs := map[int64]*strings.Builder{}
-
 	messageStream:
 		for stream.Next() {
 			event := stream.Current()
@@ -199,15 +186,6 @@ func (c *Completer) streamMessage(ctx context.Context, req *anthropic.BetaMessag
 				afterText = isText
 
 				switch event := event.ContentBlock.AsAny().(type) {
-				case anthropic.BetaToolSearchToolResultBlock:
-					result, err := ParseToolSearchResult(event.ToolUseID, []byte(event.Content.RawJSON()), options.Tools)
-					if err != nil {
-						yield(nil, err)
-						return
-					}
-					if !yield(&provider.Completion{ID: message.ID, Model: c.model, Message: &provider.Message{Role: provider.MessageRoleAssistant, Content: []provider.Content{provider.ToolResultContent(result)}}, Usage: toUsage(message.Usage)}, nil) {
-						return
-					}
 				case anthropic.BetaThinkingBlock:
 					pendingSignatures[startIndex] = event.Signature
 					delta := &provider.Completion{
@@ -298,11 +276,6 @@ func (c *Completer) streamMessage(ctx context.Context, req *anthropic.BetaMessag
 						ID:   event.ID,
 						Name: event.Name,
 					})
-
-					if custom.IsEmulated(options.Tools, event.Name) {
-						call.Kind = provider.ToolKindCustom
-						customArgs[startIndex] = &strings.Builder{}
-					}
 
 					delta := &provider.Completion{
 						ID:    message.ID,
@@ -398,11 +371,6 @@ func (c *Completer) streamMessage(ctx context.Context, req *anthropic.BetaMessag
 						break
 					}
 
-					if buffer, ok := customArgs[blockIndex]; ok {
-						buffer.WriteString(event.PartialJSON)
-						break
-					}
-
 					delta := &provider.Completion{
 						ID:    message.ID,
 						Model: c.model,
@@ -431,77 +399,20 @@ func (c *Completer) streamMessage(ctx context.Context, req *anthropic.BetaMessag
 
 				block := &message.Content[event.Index]
 				if block.Type == "tool_use" && !toolArgsSeen[event.Index] {
-					// Keep input supplied in content_block_start. Only a function
-					// with no input becomes {}; an empty custom input stays empty.
+					// Preserve input supplied entirely in content_block_start.
 					arguments := string(block.Input)
-					if buffer, custom := customArgs[event.Index]; custom {
-						if arguments != "{}" {
-							buffer.WriteString(arguments)
-						}
-					} else {
-						if arguments == "" {
-							arguments = "{}"
-						}
-						if !yield(&provider.Completion{
-							ID: message.ID, Model: c.model,
-							Message: &provider.Message{
-								Role:    provider.MessageRoleAssistant,
-								Content: []provider.Content{provider.ToolCallContent(provider.ToolCall{ID: block.ID, Arguments: arguments})},
-							},
-						}, nil) {
-							return
-						}
+					if arguments == "" {
+						arguments = "{}"
 					}
-				}
-				if block.Type == "server_tool_use" && strings.HasPrefix(block.Name, "tool_search_tool_") {
 					if !yield(&provider.Completion{
-						ID:    message.ID,
-						Model: c.model,
+						ID: message.ID, Model: c.model,
 						Message: &provider.Message{
-							Role: provider.MessageRoleAssistant,
-							Content: []provider.Content{
-								provider.ToolCallContent(provider.ToolCall{
-									ID:        block.ID,
-									Name:      block.Name,
-									Kind:      provider.ToolKindToolSearch,
-									Execution: "server",
-									Arguments: string(block.Input),
-								}),
-							},
+							Role:    provider.MessageRoleAssistant,
+							Content: []provider.Content{provider.ToolCallContent(provider.ToolCall{ID: block.ID, Arguments: arguments})},
 						},
-						Usage: toUsage(message.Usage),
 					}, nil) {
 						return
 					}
-				}
-
-				buffer, ok := customArgs[event.Index]
-
-				if !ok {
-					break
-				}
-
-				delete(customArgs, event.Index)
-
-				delta := &provider.Completion{
-					ID:    message.ID,
-					Model: c.model,
-
-					Message: &provider.Message{
-						Role: provider.MessageRoleAssistant,
-
-						Content: []provider.Content{
-							provider.ToolCallContent(provider.ToolCall{
-								ID:        block.ID,
-								Kind:      provider.ToolKindCustom,
-								Arguments: custom.Unwrap(buffer.String()),
-							}),
-						},
-					},
-				}
-
-				if !yield(delta, nil) {
-					return
 				}
 
 			case anthropic.BetaRawMessageStopEvent:
@@ -539,6 +450,15 @@ func (c *Completer) streamMessage(ctx context.Context, req *anthropic.BetaMessag
 					delta.Status = provider.CompletionStatusIncomplete
 				case anthropic.BetaStopReasonMaxTokens:
 					delta.Status = provider.CompletionStatusIncomplete
+					// A tool block starts with an empty input object. If the turn
+					// ends before its first argument, that placeholder isn't a call
+					// with a completed set of arguments.
+					if i := len(message.Content) - 1; i >= 0 && message.Content[i].Type == "tool_use" && !toolArgsSeen[int64(i)] {
+						block := message.Content[i]
+						if len(block.Input) == 0 || string(block.Input) == "{}" {
+							delta.ToolStatuses = map[string]provider.CompletionStatus{block.ID: provider.CompletionStatusIncomplete}
+						}
+					}
 				case anthropic.BetaStopReasonRefusal:
 					delta.Status = provider.CompletionStatusRefused
 
@@ -567,49 +487,6 @@ func (c *Completer) streamMessage(ctx context.Context, req *anthropic.BetaMessag
 			return
 		}
 
-		for _, blockIndex := range slices.Sorted(maps.Keys(customArgs)) {
-			buffer := customArgs[blockIndex]
-			if int(blockIndex) >= len(message.Content) {
-				continue
-			}
-
-			block := message.Content[blockIndex]
-
-			// Only a tool_use block carries a call id; anything else would
-			// yield a tool call with an empty id.
-			if block.Type != "tool_use" {
-				continue
-			}
-
-			// The wrapper is unfinished here, so Unwrap would hand the raw
-			// `{"input":"...` back as if it were freeform text.
-			input, ok := custom.UnwrapPartial(buffer.String())
-
-			if !ok {
-				continue
-			}
-
-			delta := &provider.Completion{
-				ID:    message.ID,
-				Model: c.model,
-
-				Message: &provider.Message{
-					Role: provider.MessageRoleAssistant,
-
-					Content: []provider.Content{
-						provider.ToolCallContent(provider.ToolCall{
-							ID:        block.ID,
-							Kind:      provider.ToolKindCustom,
-							Arguments: input,
-						}),
-					},
-				},
-			}
-
-			if !yield(delta, nil) {
-				return
-			}
-		}
 	}
 }
 
@@ -680,32 +557,8 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 		req.MaxTokens = int64(*options.MaxTokens)
 	}
 
-	var hasToolSearch bool
-
-	for _, t := range options.Tools {
-		if t.Kind == provider.ToolKindToolSearch && t.Execution != "client" {
-			hasToolSearch = true
-		}
-	}
-
 	input = toolid.Messages(input, 128)
-	// Tools a client-executed tool_search returned in prior turns — they must
-	// be available (non-deferred) so the model can call them.
-	var discovered []provider.Tool
-	discoveredNames := map[string]bool{}
-
 	for _, m := range input {
-		for _, content := range m.Content {
-			if result := content.ToolResult; result != nil && result.Kind == provider.ToolKindToolSearch {
-				found := toolsearch.Resolve(toolsearch.Tools(result.Payload), options.Tools)
-				discovered = append(discovered, found...)
-				if result.Execution == "client" {
-					for _, tool := range provider.FlattenTools(found) {
-						discoveredNames[tool.Name] = true
-					}
-				}
-			}
-		}
 		var effort provider.Effort
 		for _, content := range m.Content {
 			if content.ConfigurationUpdate != nil {
@@ -821,39 +674,6 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 				}
 
 				if c.ToolResult != nil {
-					if c.ToolResult.Kind == provider.ToolKindToolSearch {
-						if c.ToolResult.Execution != "client" {
-							// Responses represents hosted results as separate input
-							// items; Claude keeps them in the assistant's turn.
-							block := toolSearchResultBlock(*c.ToolResult)
-							if len(messages) > 0 && messages[len(messages)-1].OfAssistant != nil {
-								assistant := messages[len(messages)-1].OfAssistant
-								assistant.Content = append(assistant.Content, block)
-							} else {
-								messages = append(messages, anthropic.BetaMessageParam{OfAssistant: &anthropic.BetaAssistantMessageParam{Content: []anthropic.BetaContentBlockParamUnion{block}}})
-							}
-							continue
-						}
-
-						result := &anthropic.BetaToolResultBlockParam{
-							ToolUseID: c.ToolResult.ID,
-							Content: []anthropic.BetaToolResultBlockParamContentUnion{
-								{OfText: &anthropic.BetaTextBlockParam{Text: string(c.ToolResult.Payload)}},
-							},
-						}
-						if c.ToolResult.Status == provider.ToolResultFailed {
-							result.IsError = anthropic.Bool(true)
-						}
-						if mark(c) {
-							result.CacheControl = cacheControl(options.CacheOptions, c.CacheControl)
-						}
-
-						blocks = append(blocks, anthropic.BetaContentBlockParamUnion{
-							OfToolResult: result,
-						})
-						continue
-					}
-
 					var parts []anthropic.BetaToolResultBlockParamContentUnion
 
 					for _, p := range c.ToolResult.Parts {
@@ -897,7 +717,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 						}
 					}
 
-					if len(parts) == 0 && c.ToolResult.Status != provider.ToolResultRunning {
+					if len(parts) == 0 {
 						parts = []anthropic.BetaToolResultBlockParamContentUnion{
 							{OfText: &anthropic.BetaTextBlockParam{Text: ""}},
 						}
@@ -907,10 +727,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 						ToolUseID: c.ToolResult.ID,
 						Content:   parts,
 					}
-					switch c.ToolResult.Status {
-					case provider.ToolResultRunning:
-						result.Status = anthropic.BetaToolResultBlockParamStatusRunning
-					case provider.ToolResultFailed:
+					if c.ToolResult.Status == provider.ToolResultFailed {
 						result.IsError = anthropic.Bool(true)
 					}
 					if mark(c) {
@@ -967,24 +784,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 				}
 
 				if c.ToolCall != nil {
-					if c.ToolCall.Kind == provider.ToolKindToolSearch && c.ToolCall.Execution != "client" {
-						arguments := jsontext.Value(c.ToolCall.Arguments)
-						if len(arguments) == 0 {
-							arguments = jsontext.Value("{}")
-						}
-						blocks = append(blocks, anthropic.BetaContentBlockParamUnion{OfServerToolUse: &anthropic.BetaServerToolUseBlockParam{
-							ID: toolSearchID(c.ToolCall.ID), Name: anthropic.BetaServerToolUseBlockParamName(toolSearchCallName(*c.ToolCall, options.Tools)), Input: arguments,
-						}})
-						continue
-					}
-
 					arguments := c.ToolCall.Arguments
-
-					if c.ToolCall.Kind == provider.ToolKindCustom && !custom.IsWrapped(arguments) {
-						// freeform input from the client — re-encode it the way
-						// the emulated tool was declared, or the replay drops it
-						arguments = custom.Wrap(arguments)
-					}
 
 					var input map[string]jsontext.Value
 
@@ -1000,9 +800,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 						},
 					})
 				}
-				if c.ToolResult != nil && c.ToolResult.Kind == provider.ToolKindToolSearch && c.ToolResult.Execution != "client" {
-					blocks = append(blocks, toolSearchResultBlock(*c.ToolResult))
-				}
+
 			}
 
 			// Filtering unsigned reasoning or unsupported content can leave an
@@ -1025,115 +823,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 		}
 	}
 
-	toolList := provider.FlattenTools(options.Tools)
-
-	defined := map[string]bool{}
-	for _, t := range toolList {
-		defined[t.Name] = true
-	}
-
-	for _, t := range provider.FlattenTools(discovered) {
-
-		if !defined[t.Name] {
-			defined[t.Name] = true
-			toolList = append(toolList, t)
-		}
-	}
-
-	for _, t := range toolList {
-		if t.Kind == provider.ToolKindWait {
-			wait := &anthropic.BetaWaitTool20261101Param{}
-			if t.MaxWaitSeconds != nil {
-				wait.MaxWaitSeconds = anthropic.Int(int64(*t.MaxWaitSeconds))
-			}
-			tools = append(tools, anthropic.BetaToolUnionParam{OfWaitTool20261101: wait})
-			continue
-		}
-		if t.Kind == provider.ToolKindToolSearch {
-			if t.Execution == "client" {
-				t = toolsearch.FunctionTool(t)
-			} else if strings.Contains(t.Name, "bm25") {
-				tools = append(tools, anthropic.BetaToolUnionParam{
-					OfToolSearchToolBm25_20251119: &anthropic.BetaToolSearchToolBm25_20251119Param{
-						Type: "tool_search_tool_bm25_20251119",
-					},
-				})
-				continue
-			} else {
-				tools = append(tools, anthropic.BetaToolUnionParam{
-					OfToolSearchToolRegex20251119: &anthropic.BetaToolSearchToolRegex20251119Param{
-						Type: "tool_search_tool_regex_20251119",
-					},
-				})
-				continue
-			}
-		}
-
-		if t.Kind == provider.ToolKindTextEditor {
-			if t.Name == texteditor.NameApplyPatch {
-				// apply_patch dialect — emulate as a function tool so calls and
-				// results stay in the client's dialect end-to-end
-				t = texteditor.FunctionTool(t)
-			} else {
-				editor := &anthropic.BetaToolTextEditor20250728Param{}
-
-				if t.MaxCharacters > 0 {
-					editor.MaxCharacters = anthropic.Int(int64(t.MaxCharacters))
-				}
-
-				tools = append(tools, anthropic.BetaToolUnionParam{
-					OfTextEditor20250728: editor,
-				})
-				continue
-			}
-		}
-
-		if t.Kind == provider.ToolKindComputer {
-			if t.Dialect == computeruse.DialectOpenAI {
-				// OpenAI dialect — emulate as a function tool so calls and
-				// results stay in the client's dialect end-to-end
-				t = computeruse.FunctionTool(t)
-			} else {
-				req.Betas = append(req.Betas, "computer-use-2025-11-24")
-
-				w, h := int64(1024), int64(768)
-				if t.Display != nil {
-					if t.Display.Width > 0 {
-						w = int64(t.Display.Width)
-					}
-					if t.Display.Height > 0 {
-						h = int64(t.Display.Height)
-					}
-				}
-
-				tools = append(tools, anthropic.BetaToolUnionParam{
-					OfComputerUseTool20251124: &anthropic.BetaToolComputerUse20251124Param{
-						DisplayWidthPx:  w,
-						DisplayHeightPx: h,
-					},
-				})
-				continue
-			}
-		}
-
-		if t.Kind == provider.ToolKindShell {
-			if t.Name == shell.NameBash || t.Name == "" {
-				tools = append(tools, anthropic.BetaToolUnionParam{
-					OfBashTool20250124: &anthropic.BetaToolBash20250124Param{},
-				})
-				continue
-			}
-
-			// OpenAI shell dialect — emulate as a function tool
-			t = shell.FunctionTool(t)
-		}
-
-		if t.Kind == provider.ToolKindCustom {
-			// the Messages API has no freeform tool type — carry the text in a
-			// single string parameter and unwrap it at the stream boundary
-			t = custom.FunctionTool(t)
-		}
-
+	for _, t := range provider.FlattenTools(options.Tools) {
 		if t.Name == "" {
 			continue
 		}
@@ -1193,12 +883,6 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 
 		if t.Strict != nil {
 			tool.Strict = anthropic.Bool(*t.Strict)
-		}
-
-		// Hosted results keep references in history. Keeping definitions
-		// deferred also preserves the prefix covered by thinking signatures.
-		if t.Deferred != nil && *t.Deferred && hasToolSearch && !discoveredNames[t.Name] {
-			tool.DeferLoading = anthropic.Bool(true)
 		}
 
 		tools = append(tools, anthropic.BetaToolUnionParam{OfTool: &tool})

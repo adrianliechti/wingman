@@ -176,6 +176,7 @@ func (c *Agent) Complete(ctx context.Context, messages []provider.Message, optio
 			Stop:             opts.Stop,
 			Tools:            slices.Collect(maps.Values(inputTools)),
 			ToolOptions:      inputToolOptions,
+			ToolDecider:      opts.ToolDecider,
 
 			OutputOptions:    opts.OutputOptions,
 			ReasoningOptions: opts.ReasoningOptions,
@@ -271,9 +272,9 @@ func (c *Agent) Complete(ctx context.Context, messages []provider.Message, optio
 				if cnt.ToolCall == nil {
 					continue
 				}
-				// Hosted discovery has already executed upstream. Keep it in
+				// Hosted discovery has already executed. Keep it in
 				// the transcript, but it needs neither an agent nor caller result.
-				if cnt.ToolCall.Kind == provider.ToolKindToolSearch && cnt.ToolCall.Execution != "client" {
+				if cnt.ToolCall.IsHostedSearch() {
 					continue
 				}
 

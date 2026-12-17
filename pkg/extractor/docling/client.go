@@ -52,7 +52,7 @@ func New(endpoint string, options ...Option) (*Client, error) {
 	return c, nil
 }
 
-func (c *Client) Extract(ctx context.Context, file extractor.File, _ *extractor.ExtractOptions) (*extractor.Document, error) {
+func (c *Client) Extract(ctx context.Context, file extractor.File, options *extractor.ExtractOptions) (*extractor.Document, error) {
 	contentType, _, _ := mime.ParseMediaType(strings.TrimSpace(file.ContentType))
 	name := file.Name
 	if !c.ExtractCapabilities().MaySupport(extractor.File{Name: name}) {
@@ -65,11 +65,15 @@ func (c *Client) Extract(ctx context.Context, file extractor.File, _ *extractor.
 	header := make(textproto.MIMEHeader)
 	header.Set("Content-Disposition", multipart.FileContentDisposition("files", name))
 	header.Set("Content-Type", cmp.Or(contentType, "application/octet-stream"))
-	req, err := provider.NewMultipartRequest(ctx, c.url+"/v1/convert/file/async",
-		provider.MultipartPart{Header: header, Content: bytes.NewReader(file.Content)},
+	parts := []provider.MultipartPart{
+		{Header: header, Content: bytes.NewReader(file.Content)},
 		formField("to_formats", "md"),
 		formField("target_type", "inbody"),
-	)
+	}
+	if options == nil || !options.TextOnly {
+		parts = append(parts, formField("to_formats", "json"))
+	}
+	req, err := provider.NewMultipartRequest(ctx, c.url+"/v1/convert/file/async", parts...)
 	if err != nil {
 		return nil, err
 	}
@@ -138,31 +142,33 @@ func (c *Client) readDocument(ctx context.Context, taskID string) (*extractor.Do
 		return nil, errors.New("docling: missing document")
 	}
 
-	text := task.Document.Markdown
-	if text == "" {
-		text = task.Document.Text
+	document := task.Document
+	result := &extractor.Document{Text: cmp.Or(document.Markdown, document.Text, document.Html)}
+	data := document.Json
+	// Older servers may return serialized JSON as a string.
+	if data.Kind() == '"' {
+		var raw string
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return nil, err
+		}
+		data = []byte(raw)
 	}
-	if text == "" {
-		text = task.Document.Html
-	}
-
-	if text == "" && len(task.Document.Json) > 0 && string(task.Document.Json) != "null" {
-		text = string(task.Document.Json)
-		// Older servers may return serialized JSON as a string.
-		if task.Document.Json[0] == '"' {
-			if err := json.Unmarshal(task.Document.Json, &text); err != nil {
-				return nil, err
-			}
+	if len(data) > 0 && data.Kind() != 'n' {
+		if result.Text == "" {
+			result.Text = string(data)
+		}
+		// Optional layout data must not invalidate an otherwise usable conversion.
+		var layout documentLayout
+		if json.Unmarshal(data, &layout) == nil {
+			layout.addTo(result)
 		}
 	}
 
-	if text == "" {
+	if result.Text == "" {
 		return nil, errors.New("no document content")
 	}
 
-	return &extractor.Document{
-		Text: text,
-	}, nil
+	return result, nil
 }
 
 func (c *Client) get(ctx context.Context, path string, result any) error {

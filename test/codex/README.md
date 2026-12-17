@@ -70,18 +70,19 @@ own `CODEX_HOME` and a dummy key. The recording proxy alone holds the upstream
 credential; authentication and cookie headers are excluded from artifacts.
 Bodies stream to the CLI immediately while being recorded.
 
-A generated `model_catalog_json` gives every target the same minimal fixture
+Outside the code mode checks, a generated `model_catalog_json` gives every target the same minimal fixture
 instructions, shell tool, and freeform `apply_patch` capability. This is needed
 because Codex's fallback metadata for unfamiliar model names omits the patch
 tool. The actual model name is preserved in API requests. The suite validates
 this explicit fixture configuration.
 
 Runs use ephemeral sessions, no approval prompts, and a workspace sandbox for
-edits (read-only for text). Shell network access, login shell startup, web
-search, apps, hooks, subagents, remote plugins, and telemetry are disabled.
+edits (read-only for text). Shell network access, login shell startup, apps,
+hooks, subagents, remote plugins, and telemetry are disabled. Only search
+scenarios enable web search.
 Pin the CLI version in CI; the suite logs the installed version.
 
-Each run retains `config/config.toml`, `config/models.json`, `stdout.jsonl`,
+Each run retains `config/config.toml`, `config/models.json` (when generated), `stdout.jsonl`,
 `stderr.log`, `http.json`, and fixture files when `CODEX_ARTIFACTS` is set.
 Project runs also retain the independent test output in `verification.log`.
 Traces contain prompts, tool input/output, and provider response bodies.
@@ -90,11 +91,41 @@ Otherwise Go removes temporary artifacts when the test ends.
 Without `CODEX_LIVE=1`, the suite checks protocol validation locally and runs
 the installed CLI against scripted text, read/edit, and project-repair APIs
 when available. These offline tests make no paid provider calls. The project
-test exercises a real failing command, a patch across two files, and a passing
-rerun; negative validator tests reject missing or unsuccessful repair steps.
+test runs through the local Wingman Responses handler. Codex observes a failing
+command, applies a patch across two files and verifies the repair. Negative
+validator tests reject missing or unsuccessful repair steps.
+
+`TestCodexOfflineWebSearch` runs Codex with `web_search = "live"` against
+Wingman with a scripted model and local searcher. It requires a CLI search
+event, the correct completed or failed Responses item and the final answer.
 
 The suite covers bounded, single-session workflows. Resume, compaction, and
 long-running interactive sessions are not exercised.
+
+## Code mode
+
+Run `task test:cli` for the offline checks with both installed CLIs. The code
+mode checks use the installed Codex catalog at `xhigh`. They run Wingman
+in-process and require a shell read and a result with the original call ID.
+
+- `go test -count=1 ./test/codex -run '^TestCodexOfflineCodeMode$'` uses a
+  scripted backend. It checks the strict function in `additional_tools`, omits
+  the default namespace on the returned `exec` call and verifies the script
+  and file contents on the second request.
+- `TestCodexOfflineCodeModeWait` makes a script yield, passes the returned
+  cell ID to `functions.wait` and checks that the result contains the README
+  text under the wait call's ID.
+- `TestCodexOfflineAdapter` reads, patches and rereads files using
+  `functions.exec` on the installed Astra 6.3, Astra 6.2, Sol 6.2 and Luna
+  profiles. It also routes Astra 6.3 through the Anthropic SDK. Scripted
+  transports check the tool name, arguments and result evidence on replay.
+- `CODEX_LIVE=1 go test -count=1 ./test/codex -run '^TestCodexLiveCodeMode$'`
+  uses the configured OpenAI service. It permits up to three paid requests
+  and requires the project ID in the final answer.
+
+`TestCodexOfflineParallelReadsAndImage` uses the portable shell catalog.
+Two reads must occur in one response, with distinct file contents matched
+to their call IDs. The next call must return image data from `view_image`.
 
 ## Hard scenarios
 

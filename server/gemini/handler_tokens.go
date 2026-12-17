@@ -52,9 +52,18 @@ func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tools := toTools(toolDefs, false)
+	tools, err := requestTools(toolDefs, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 
-	total := tokens.Estimate(model, tokens.Input{Messages: messages, Tools: tools})
+	opts := &provider.CompleteOptions{Tools: tools}
+	if err := h.configureWeb(r.Context(), toolDefs, opts, messages); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	total := tokens.Estimate(model, tokens.Input{Messages: messages, Tools: opts.Tools})
 
 	writeJson(w, CountTokensResponse{
 		TotalTokens:         total,

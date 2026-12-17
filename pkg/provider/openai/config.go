@@ -67,11 +67,15 @@ func (c *Config) isAzureResource() bool {
 	return c.endpointMatches("openai.azure.com", "cognitiveservices.azure.com", "services.ai.azure.com")
 }
 
-// isOpenAI reports whether the endpoint hosts OpenAI models and thus supports
-// built-in tools like apply_patch. OpenAI-compatible third-party endpoints
-// (xAI, proxies, …) get function-tool emulation instead.
 func (c *Config) isOpenAI() bool {
 	return c.url == "" || c.endpointMatches("api.openai.com", "openai.azure.com", "cognitiveservices.azure.com")
+}
+
+// A proxy can expose GPT models too. Other compatible servers may reject
+// strict schemas, so keep their portable function declarations.
+func (c *Config) strictCustomTools() bool {
+	model := strings.ToLower(c.model)
+	return c.isOpenAI() || strings.HasPrefix(model, "gpt-5") || strings.HasPrefix(model, "gpt-6")
 }
 
 func (c *Config) init() {

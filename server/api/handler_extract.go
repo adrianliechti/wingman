@@ -72,7 +72,7 @@ func (h *Handler) handleExtract(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		options := &extractor.ExtractOptions{}
+		options := &extractor.ExtractOptions{TextOnly: !acceptJSON}
 
 		result, err := p.Extract(r.Context(), *file, options)
 

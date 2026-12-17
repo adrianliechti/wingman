@@ -194,7 +194,7 @@ func progressOutput(t *testing.T, rec *httptest.ResponseRecorder, api string, st
 			t.Fatalf("stream error: %v", event.Data)
 		case "response.output_item.done":
 			blocks = append(blocks, event.Data["item"])
-		case "response.completed":
+		case "response.completed", "response.incomplete":
 			output := event.Data["response"].(map[string]any)["output"]
 			if !reflect.DeepEqual(blocks, output) {
 				t.Fatalf("streamed items differ from final output: %v != %v", blocks, output)

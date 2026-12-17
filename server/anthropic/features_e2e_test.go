@@ -275,8 +275,8 @@ func TestUnsupportedFeaturesRejectedE2E(t *testing.T) {
 		`"messages":[{"role":"user","content":"Temporary","clear_at":"next_user_message"}]`,
 		`"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"}}`,
 		`"output_config":{"task_budget":{"type":"tokens","total":20000}}`,
-		`"tools":[{"type":"computer_toolset_20260801"}]`,
-		`"tools":[{"type":"browser_toolset_20260801"}]`,
+		`"tools":[{"type":"computer_toolset_20260801","name":"computer"}]`,
+		`"tools":[{"type":"browser_toolset_20260801","name":"browser"}]`,
 		`"messages":[{"role":"system","content":[{"type":"tool_removal","name":"lookup"}]}]`,
 		`"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":{"type":"thinking_turns","value":2}}]}`,
 		`"context_management":{"edits":[{"type":"compact_20260112","pause_after_compaction":true}]}`,
@@ -311,22 +311,12 @@ func featureBackend(t *testing.T, backend string, capture func(*http.Request, ma
 	t.Helper()
 	wire := claudeFeatureStream
 	switch backend {
-	case "responses", "responses-legacy", "xai":
+	case "openai", "responses", "responses-legacy", "xai":
 		wire = responsesFeatureStream
 	case "chat":
 		wire = "data: {\"id\":\"chatcmpl_test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
-	case "gemini":
-		wire = `data: {"event_type":"interaction.created","interaction":{"id":"int_test","model":"gemini-3.8-flash","status":"in_progress"}}
-
-data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}
-
-data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"done"}}
-
-data: {"event_type":"step.stop","index":0}
-
-data: {"event_type":"interaction.completed","interaction":{"id":"int_test","status":"completed"}}
-
-`
+	case "gemini", "gemini-legacy":
+		wire = geminiFeatureStream
 	case "bedrock":
 		var buffer bytes.Buffer
 		encoder := eventstream.NewEncoder()
@@ -358,6 +348,8 @@ data: {"event_type":"interaction.completed","interaction":{"id":"int_test","stat
 			model = "claude-opus-4-1"
 		}
 		p, err = anthropic.NewCompleter("https://upstream.invalid", model, anthropic.WithClient(client))
+	case "openai":
+		p, err = openai.NewResponder("https://api.openai.com/v1", "gpt-6.3-astra", openai.WithClient(client))
 	case "responses":
 		p, err = openai.NewResponder("https://upstream.invalid", "gpt-6-astra", openai.WithClient(client))
 	case "responses-legacy":
@@ -366,6 +358,8 @@ data: {"event_type":"interaction.completed","interaction":{"id":"int_test","stat
 		p, err = openai.NewCompleter("https://upstream.invalid", "gpt-6-astra", openai.WithClient(client))
 	case "gemini":
 		p, err = google.NewCompleter("gemini-3.8-flash", google.WithToken("test"), google.WithClient(client))
+	case "gemini-legacy":
+		p, err = google.NewCompleter("gemini-2.5-flash", google.WithToken("test"), google.WithClient(client))
 	case "xai":
 		p, err = xai.NewCompleter("grok-4", xai.WithToken("test"), xai.WithClient(client))
 	case "bedrock":
@@ -394,8 +388,7 @@ func TestToolSearchFailureReplay(t *testing.T) {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
 	output := payload["input"].([]any)[1].(map[string]any)
-	tools, ok := output["tools"].([]any)
-	if output["status"] != "incomplete" || !ok || len(tools) != 0 {
+	if output["type"] != "function_call_output" || output["call_id"] != "search" || output["output"] != "Tool search failed." {
 		t.Fatalf("lost incomplete search on replay: %v", output)
 	}
 }
@@ -409,7 +402,7 @@ func TestToolSearchDeclarationRouting(t *testing.T) {
 			map[string]any{"type": "function", "name": "ping", "parameters": map[string]any{"type": "object"}},
 		},
 	}
-	for _, backend := range []string{"responses", "responses-legacy", "claude", "claude-legacy", "gemini", "bedrock", "chat", "xai"} {
+	for _, backend := range []string{"responses", "responses-legacy", "claude", "claude-legacy", "gemini", "gemini-legacy", "bedrock", "chat", "xai"} {
 		t.Run(backend, func(t *testing.T) {
 			var wire []byte
 			router := featureRouter(featureBackend(t, backend, func(_ *http.Request, b map[string]any) { wire, _ = json.Marshal(b) }))
@@ -417,8 +410,7 @@ func TestToolSearchDeclarationRouting(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("tool search: %d %s", rec.Code, rec.Body)
 			}
-			native := backend == "responses" || backend == "claude"
-			if !bytes.Contains(wire, []byte("lookup")) || bytes.Contains(wire, []byte("tool_search")) != native || bytes.Contains(wire, []byte("defer_loading")) != native {
+			if bytes.Contains(wire, []byte("lookup")) || !bytes.Contains(wire, []byte("ping")) || !bytes.Contains(wire, []byte("search_tools")) || bytes.Contains(wire, []byte("tool_search")) || bytes.Contains(wire, []byte("defer_loading")) {
 				t.Fatalf("unexpected search declaration: %s", wire)
 			}
 		})
@@ -450,8 +442,6 @@ func TestAsyncToolDeclarationRouting(t *testing.T) {
 }
 
 func TestAsyncToolHistory(t *testing.T) {
-	var payload map[string]any
-	router := featureRouter(featureBackend(t, "claude", func(_ *http.Request, body map[string]any) { payload = body }))
 	var request map[string]any
 	if err := json.Unmarshal([]byte(`{
 		"model":"target","max_tokens":512,
@@ -468,26 +458,7 @@ func TestAsyncToolHistory(t *testing.T) {
 	}`), &request); err != nil {
 		t.Fatal(err)
 	}
-	rec := featurePost(t, router, "/messages", request)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
-	}
-	wait := payload["tools"].([]any)[1].(map[string]any)
-	if wait["type"] != "wait_20261101" || wait["name"] != "wait" || wait["max_wait_seconds"] != float64(60) {
-		t.Fatalf("unexpected wait declaration: %v", wait)
-	}
-	messages := payload["messages"].([]any)
-	for i, id := range map[int]string{2: "", 4: "w1", 6: "w2"} {
-		parts := messages[i].(map[string]any)["content"].([]any)
-		if id != "" && parts[0].(map[string]any)["tool_use_id"] != id {
-			t.Fatalf("lost wait result: %v", parts)
-		}
-		result := parts[len(parts)-1].(map[string]any)
-		if result["tool_use_id"] != "job" || (i < 6 && (result["status"] != "running" || result["is_error"] != nil)) || (i == 6 && result["is_error"] != true) {
-			t.Fatalf("unexpected job result: %v", result)
-		}
-	}
-	for _, backend := range []string{"claude-fallback", "gemini", "bedrock", "chat", "responses", "xai"} {
+	for _, backend := range []string{"claude", "claude-fallback", "gemini", "bedrock", "chat", "responses", "openai", "xai"} {
 		t.Run(backend, func(t *testing.T) {
 			var upstream []byte
 			other := featureRouter(featureBackend(t, backend, func(_ *http.Request, body map[string]any) {
@@ -499,7 +470,7 @@ func TestAsyncToolHistory(t *testing.T) {
 			if bytes.Contains(upstream, []byte("wait_20261101")) || bytes.Contains(upstream, []byte(`"status":"running"`)) {
 				t.Fatalf("leaked Claude-specific fields: %s", upstream)
 			}
-			for _, want := range []string{"timeout_seconds", "Started", "50%", "Build failed", "w1", "w2"} {
+			for _, want := range []string{"timeout_seconds", `"maximum":60`, "Started", "50%", "Build failed", "w1", "w2"} {
 				if !bytes.Contains(upstream, []byte(want)) {
 					t.Errorf("missing %s: %s", want, upstream)
 				}
@@ -600,3 +571,15 @@ data: {"type":"message_stop"}
 		t.Fatalf("lost or duplicated late result: %v", attempts)
 	}
 }
+
+const geminiFeatureStream = `data: {"event_type":"interaction.created","interaction":{"id":"int_test","model":"gemini-3.8-flash","status":"in_progress"}}
+
+data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}
+
+data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"done"}}
+
+data: {"event_type":"step.stop","index":0}
+
+data: {"event_type":"interaction.completed","interaction":{"id":"int_test","status":"completed"}}
+
+`

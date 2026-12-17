@@ -82,7 +82,7 @@ func modelCapabilities(name string) harness.Capabilities {
 		}
 
 	case strings.Contains(n, "gemini"):
-		return harness.Capabilities{Thinking: true, StructuredOutput: true, Audio: true}
+		return harness.Capabilities{Thinking: true, StructuredOutput: true, Audio: true, ToolSearch: true, TextEditor: true, Shell: true}
 
 	case strings.HasPrefix(n, "gpt-6"), strings.HasPrefix(n, "gpt-5.4"), strings.HasPrefix(n, "gpt-5.5"), strings.HasPrefix(n, "gpt-5.6"):
 		return harness.Capabilities{Thinking: true, StructuredOutput: true, Cache: true, Compaction: true, TextEditor: true, Shell: true, ToolSearch: true, ComputerUse: true}

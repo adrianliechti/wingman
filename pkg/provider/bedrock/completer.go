@@ -18,8 +18,6 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider/internal/claude"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/schema"
 	"github.com/adrianliechti/wingman/pkg/provider/internal/toolid"
-	"github.com/adrianliechti/wingman/pkg/provider/tools"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -70,7 +68,10 @@ func NewCompleter(model string, options ...Option) (*Completer, error) {
 }
 
 func (c *Completer) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
-	return adapter.Protocol{}.Complete(ctx, messages, options, c.complete)
+	// Claude rejects an image in a failed tool result.
+	protocol := adapter.Protocol{}
+	protocol.Tools.TextOnlyErrors = true
+	return protocol.Complete(ctx, messages, options, c.complete)
 }
 
 func (c *Completer) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
@@ -130,11 +131,6 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 		schemaBlocks := map[int32]bool{}
 		sawToolCall := false
 
-		// Emulated custom tools stream JSON-wrapped arguments. Their fragments
-		// cannot be unwrapped one at a time, so buffer them per block and emit
-		// the freeform text once the block closes.
-		customArgs := map[int32]*strings.Builder{}
-
 		// Adjacent text blocks share an item; reasoning and tool blocks
 		// separate them so replay preserves their order. Converse streams
 		// blocks sequentially, so only the current text item is needed.
@@ -176,11 +172,6 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 						ID:   aws.ToString(b.Value.ToolUseId),
 						Name: aws.ToString(b.Value.Name),
 					})
-
-					if custom.IsEmulated(options.Tools, aws.ToString(b.Value.Name)) {
-						call.Kind = provider.ToolKindCustom
-						customArgs[aws.ToInt32(v.Value.ContentBlockIndex)] = &strings.Builder{}
-					}
 
 					delta := &provider.Completion{
 						ID:    id,
@@ -286,11 +277,6 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 						toolArgsSeen[aws.ToInt32(v.Value.ContentBlockIndex)] = true
 					}
 
-					if buffer, ok := customArgs[aws.ToInt32(v.Value.ContentBlockIndex)]; ok {
-						buffer.WriteString(aws.ToString(b.Value.Input))
-						continue
-					}
-
 					delta := &provider.Completion{
 						ID:    id,
 						Model: c.model,
@@ -328,33 +314,6 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 				blockIndex := aws.ToInt32(v.Value.ContentBlockIndex)
 				if !flushSignature(blockIndex) {
 					return
-				}
-
-				if buffer, ok := customArgs[blockIndex]; ok {
-					delete(customArgs, blockIndex)
-
-					delta := &provider.Completion{
-						ID:    id,
-						Model: c.model,
-
-						Message: &provider.Message{
-							Role: provider.MessageRoleAssistant,
-
-							Content: []provider.Content{
-								provider.ToolCallContent(provider.ToolCall{
-									ID:        toolCallIDs[blockIndex],
-									Kind:      provider.ToolKindCustom,
-									Arguments: custom.Unwrap(buffer.String()),
-								}),
-							},
-						},
-					}
-
-					if !yield(delta, nil) {
-						return
-					}
-
-					continue
 				}
 
 				if callID, ok := toolCallIDs[blockIndex]; ok && !toolArgsSeen[blockIndex] && !schemaBlocks[blockIndex] {
@@ -471,38 +430,6 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 		if !messageStopped {
 			yield(nil, fmt.Errorf("bedrock: stream ended without messageStop: %w", io.ErrUnexpectedEOF))
 			return
-		}
-
-		for _, blockIndex := range slices.Sorted(maps.Keys(customArgs)) {
-			buffer := customArgs[blockIndex]
-			// The wrapper is unfinished here, so Unwrap would hand the raw
-			// `{"input":"...` back as if it were freeform text.
-			input, ok := custom.UnwrapPartial(buffer.String())
-
-			if !ok {
-				continue
-			}
-
-			delta := &provider.Completion{
-				ID:    id,
-				Model: c.model,
-
-				Message: &provider.Message{
-					Role: provider.MessageRoleAssistant,
-
-					Content: []provider.Content{
-						provider.ToolCallContent(provider.ToolCall{
-							ID:        toolCallIDs[blockIndex],
-							Kind:      provider.ToolKindCustom,
-							Arguments: input,
-						}),
-					},
-				},
-			}
-
-			if !yield(delta, nil) {
-				return
-			}
 		}
 
 	}
@@ -1142,12 +1069,6 @@ func convertAssistantContent(m provider.Message) ([]types.ContentBlock, error) {
 		if c.ToolCall != nil {
 			arguments := c.ToolCall.Arguments
 
-			if c.ToolCall.Kind == provider.ToolKindCustom && !custom.IsWrapped(arguments) {
-				// freeform input from the client — re-encode it the way the
-				// emulated tool was declared, or the replay would drop it
-				arguments = custom.Wrap(arguments)
-			}
-
 			var data map[string]any
 
 			if err := jsonutil.Unmarshal([]byte(arguments), &data); err != nil || data == nil {
@@ -1180,10 +1101,6 @@ func (c *Completer) convertToolConfigPolicy(definitions []provider.Tool, options
 	result := &types.ToolConfiguration{}
 
 	for _, t := range definitions {
-		t, err := tools.Function(t)
-		if err != nil {
-			return nil, err
-		}
 
 		tool := types.ToolSpecification{
 			Name: aws.String(t.Name),
@@ -1272,8 +1189,8 @@ func inputHasToolBlocks(messages []provider.Message) bool {
 func withHistoryTools(definitions []provider.Tool, messages []provider.Message) []provider.Tool {
 	known := make(map[string]bool, len(definitions))
 	for _, t := range definitions {
-		if fn, err := tools.Function(t); err == nil && fn.Name != "" {
-			known[fn.Name] = true
+		if t.Name != "" {
+			known[t.Name] = true
 		}
 	}
 

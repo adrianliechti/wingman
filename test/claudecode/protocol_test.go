@@ -127,6 +127,8 @@ func validateStream(raw string) (map[string]string, error) {
 	}
 	blocks := map[float64]*block{}
 	tools := map[string]string{}
+	hosted := map[string]string{}
+	seen := map[string]bool{}
 	started, stopped, delta := false, false, false
 	for _, event := range events {
 		data := event.Data
@@ -157,6 +159,13 @@ func validateStream(raw string) (map[string]string, error) {
 			b.kind, _ = content["type"].(string)
 			b.id, _ = content["id"].(string)
 			b.name, _ = content["name"].(string)
+			if b.kind == "web_search_tool_result" || b.kind == "web_fetch_tool_result" {
+				id, _ := content["tool_use_id"].(string)
+				if id == "" || hosted[id]+"_tool_result" != b.kind {
+					return nil, fmt.Errorf("unmatched hosted result %q", id)
+				}
+				delete(hosted, id)
+			}
 			blocks[index] = b
 		case "content_block_delta":
 			if !hasIndex || b == nil || b.closed || delta {
@@ -165,7 +174,7 @@ func validateStream(raw string) (map[string]string, error) {
 			d, _ := data["delta"].(map[string]any)
 			if d["type"] == "input_json_delta" {
 				text, ok := d["partial_json"].(string)
-				if !ok || b.kind != "tool_use" {
+				if !ok || b.kind != "tool_use" && b.kind != "server_tool_use" {
 					return nil, fmt.Errorf("invalid tool input delta")
 				}
 				b.partial.WriteString(text)
@@ -175,22 +184,30 @@ func validateStream(raw string) (map[string]string, error) {
 				return nil, fmt.Errorf("stop outside an open content block")
 			}
 			b.closed = true
-			if b.kind == "tool_use" {
+			if b.kind == "tool_use" || b.kind == "server_tool_use" {
 				input, _ := b.input.(map[string]any)
 				if b.partial.Len() > 0 {
 					if err := json.Unmarshal([]byte(b.partial.String()), &input); err != nil {
 						return nil, fmt.Errorf("invalid streamed tool JSON: %w", err)
 					}
 				}
-				if b.id == "" || b.name == "" || input == nil || tools[b.id] != "" {
+				if b.id == "" || b.name == "" || input == nil || seen[b.id] {
 					return nil, fmt.Errorf("invalid tool_use block")
 				}
-				tools[b.id] = b.name
+				seen[b.id] = true
+				if b.kind == "tool_use" {
+					tools[b.id] = b.name
+				} else if b.name == "web_search" || b.name == "web_fetch" {
+					hosted[b.id] = b.name
+				}
 			}
 		case "message_delta":
 			d, _ := data["delta"].(map[string]any)
 			if delta || d["stop_reason"] == "" || d["stop_reason"] == nil || !hasUsage(data["usage"], "output_tokens") {
 				return nil, fmt.Errorf("invalid message_delta or missing usage")
+			}
+			if len(tools) > 0 && d["stop_reason"] != "tool_use" {
+				return nil, fmt.Errorf("client tool calls ended with stop_reason %v", d["stop_reason"])
 			}
 			for _, b := range blocks {
 				if !b.closed {
@@ -211,6 +228,9 @@ func validateStream(raw string) (map[string]string, error) {
 	}
 	if !stopped {
 		return nil, fmt.Errorf("incomplete SSE stream")
+	}
+	if len(hosted) > 0 {
+		return nil, fmt.Errorf("missing hosted result for %v", hosted)
 	}
 	return tools, nil
 }

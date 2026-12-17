@@ -1,11 +1,11 @@
 package codex
 
 import (
+	"crypto/rand"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,16 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adrianliechti/wingman/config"
-	"github.com/adrianliechti/wingman/pkg/policy/noop"
 	"github.com/adrianliechti/wingman/pkg/provider/adapter/signatures"
 	oai "github.com/adrianliechti/wingman/pkg/provider/openai"
-	"github.com/adrianliechti/wingman/server/openai/responses"
 	"github.com/adrianliechti/wingman/test/hardtest"
 	"github.com/adrianliechti/wingman/test/harness"
+	"github.com/adrianliechti/wingman/test/harness/clitools"
 	"github.com/adrianliechti/wingman/test/openai"
-
-	"github.com/go-chi/chi/v5"
 )
 
 // TestCodexHard covers what the base scenarios avoid: parallel tool calls in
@@ -62,17 +58,18 @@ func TestCodexHard(t *testing.T) {
 		logCompactions(t, exchanges)
 	}
 
+	a, b := rand.Text(), rand.Text()
 	for _, scenario := range []codexScenario{
 		{
 			name:   "parallel_shell",
 			prompt: "Use two separate exec_command calls in the same turn, in parallel, to run exactly `cat a.txt` and exactly `cat b.txt` in the current directory. After both results, reply with exactly the content of a.txt, a plus sign, and the content of b.txt, without spaces or newlines. Do not use other tools.",
-			want:   "alpha+beta",
+			want:   a + "+" + b,
 			options: codexRunOptions{setup: func(t *testing.T, dir string) {
-				writeArtifact(t, filepath.Join(dir, "a.txt"), []byte("alpha\n"))
-				writeArtifact(t, filepath.Join(dir, "b.txt"), []byte("beta\n"))
+				writeArtifact(t, filepath.Join(dir, "a.txt"), []byte(a+"\n"))
+				writeArtifact(t, filepath.Join(dir, "b.txt"), []byte(b+"\n"))
 			}},
 			verify: func(t *testing.T, exchanges []harness.Exchange, _ []cliEvent, _ string) {
-				logParallelCalls(t, exchanges)
+				requireParallelReads(t, exchanges)
 			},
 		},
 		{
@@ -94,13 +91,16 @@ func TestCodexHard(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			run := func(t *testing.T, endpoint harness.Endpoint, model string) outcome {
 				actual, exchanges, fixture, events := runCodexWithOptions(t, binary, endpoint, model, scenario.prompt, scenario.input, scenario.options)
-				checkExchanges(t, exchanges, model)
+				tools := checkExchanges(t, exchanges, model)
 				logFeatures(t, exchanges)
 				if scenario.verify != nil {
 					scenario.verify(t, exchanges, events, fixture)
 				}
 				actual.Answer = strings.TrimSpace(actual.Answer)
 				if scenario.name == "view_image" {
+					if !tools["view_image"] {
+						t.Error("image was never opened by the CLI")
+					}
 					actual.Answer = strings.ToLower(strings.Trim(actual.Answer, " .\n\""))
 				}
 				if actual.Answer != scenario.want {
@@ -157,36 +157,44 @@ func logCompactions(t *testing.T, exchanges []harness.Exchange) {
 			resumes++
 		}
 	}
-	if summaries == 0 {
-		t.Error("Codex never compacted; lower autoCompactTokenLimit for this project size")
+	if summaries == 0 || resumes == 0 {
+		t.Error("expected a compaction checkpoint and a resumed thread")
 	}
 	t.Logf("compaction: %d checkpoint summaries, %d resumed threads", summaries, resumes)
 }
 
-// logParallelCalls reports the largest number of tool calls one response
-// carried; the model decides whether to parallelize, so this is informational
-// while the outcome check proves both calls were served.
-func logParallelCalls(t *testing.T, exchanges []harness.Exchange) {
+// The answer alone cannot distinguish two sequential calls from one
+// response with two calls. Check the arguments of both completed items.
+func requireParallelReads(t *testing.T, exchanges []harness.Exchange) {
 	t.Helper()
-	most := 0
 	for _, record := range exchanges {
 		events, err := harness.ParseSSE(strings.NewReader(record.Response))
 		if err != nil {
-			continue
+			t.Fatal(err)
 		}
-		calls := 0
+		commands := map[string]bool{}
 		for _, event := range events {
-			if event.Data["type"] != "response.output_item.added" {
+			if event.Event != "response.output_item.done" {
 				continue
 			}
 			item, _ := event.Data["item"].(map[string]any)
-			if item["type"] == "function_call" || item["type"] == "custom_tool_call" {
-				calls++
+			if item["type"] != "function_call" || item["name"] != "exec_command" {
+				continue
 			}
+			args, _ := item["arguments"].(string)
+			var call struct {
+				Cmd string `json:"cmd"`
+			}
+			if err := json.Unmarshal([]byte(args), &call); err != nil {
+				t.Fatal(err)
+			}
+			commands[call.Cmd] = true
 		}
-		most = max(most, calls)
+		if commands["cat a.txt"] && commands["cat b.txt"] {
+			return
+		}
 	}
-	t.Logf("most tool calls in one response: %d", most)
+	t.Error("no response contained both requested exec_command reads")
 }
 
 // TestCodexUpstream places Wingman between Codex and OpenAI with both hops
@@ -206,13 +214,7 @@ func TestCodexUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{Policy: noop.New()}
-	cfg.RegisterCompleter(model, signatures.ScopedTo(model, completer))
-	router := chi.NewRouter()
-	router.Route("/v1", func(r chi.Router) { responses.New(cfg).Attach(r) })
-	local := httptest.NewServer(router)
-	defer local.Close()
-	endpoint := harness.Endpoint{Name: "wingman", BaseURL: local.URL + "/v1", APIKey: "test-key"}
+	endpoint := clitools.Gateway(t, model, signatures.ScopedTo(model, completer))
 
 	scenario := projectScenario(t)
 	actual, exchanges, fixture, events := runCodexWithOptions(t, binary, endpoint, model, scenario.prompt, scenario.input, scenario.options)

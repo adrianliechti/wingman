@@ -13,7 +13,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/v2/bedrock"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/config"
 )
 
 type Config struct {
@@ -98,7 +98,7 @@ func (cfg *Config) Options() ([]option.RequestOption, error) {
 		if cfg.token != "" {
 			awsConfig = aws.Config{Region: region, BearerAuthTokenProvider: bedrock.NewStaticBearerTokenProvider(cfg.token)}
 		} else {
-			awsConfig, err = awsconfig.LoadDefaultConfig(context.Background(), awsconfig.WithRegion(region), awsconfig.WithHTTPClient(client))
+			awsConfig, err = config.LoadDefaultConfig(context.Background(), config.WithRegion(region), config.WithHTTPClient(client))
 
 			if err != nil {
 				return nil, fmt.Errorf("anthropic: configure Bedrock Runtime: %w", err)

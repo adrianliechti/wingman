@@ -14,7 +14,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/agent/react"
 	"github.com/adrianliechti/wingman/pkg/provider"
-	claude "github.com/adrianliechti/wingman/pkg/provider/anthropic"
+	"github.com/adrianliechti/wingman/pkg/provider/anthropic"
 	"github.com/adrianliechti/wingman/pkg/provider/bedrock"
 	"github.com/adrianliechti/wingman/pkg/provider/google"
 	"github.com/adrianliechti/wingman/pkg/provider/openai"
@@ -63,7 +63,7 @@ func TestNativeThinkingStreamsBeforeItemCompletion(t *testing.T) {
 				var p provider.Completer
 				var err error
 				if backend == "anthropic" {
-					p, err = claude.NewCompleter("https://upstream.invalid", "claude-sonnet-4-6", claude.WithClient(client))
+					p, err = anthropic.NewCompleter("https://upstream.invalid", "claude-sonnet-4-6", anthropic.WithClient(client))
 				} else {
 					p, err = bedrock.NewCompleter("eu.anthropic.claude-sonnet-4-6", bedrock.WithClient(client))
 				}
@@ -157,14 +157,17 @@ func TestReactToolsOnGeminiAndNonClaudeBedrock(t *testing.T) {
 	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "")
 	t.Setenv("AWS_REGION", "eu-central-1")
 	for _, model := range []string{"gemini-test", "amazon.nova-pro-v1:0", "arn:aws:bedrock:eu-central-1:123456789012:application-inference-profile/test"} {
-		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", model, stream), func(t *testing.T) {
+		for _, tc := range []struct{ stream, deferred bool }{{}, {true, false}, {false, true}, {true, true}} {
+			t.Run(fmt.Sprintf("%s/stream=%t/deferred=%t", model, tc.stream, tc.deferred), func(t *testing.T) {
 				requests := 0
 				client := &http.Client{Transport: featureTransport(func(r *http.Request) (*http.Response, error) {
 					requests++
 					body, err := io.ReadAll(r.Body)
 					if err != nil {
 						return nil, err
+					}
+					if requests == 1 {
+						require.Equal(t, !tc.deferred, strings.Contains(string(body), `"lookup"`), "unexpected upstream tool declarations")
 					}
 					if requests == 2 {
 						require.Contains(t, string(body), "READY")
@@ -206,9 +209,18 @@ func TestReactToolsOnGeminiAndNonClaudeBedrock(t *testing.T) {
 				}
 				require.NoError(t, err)
 				lookup := &agentLookup{}
+				if tc.deferred {
+					lookup.deferred = new(true)
+				}
 				agent, err := react.New("target", react.WithCompleter(backend), react.WithTools(lookup))
 				require.NoError(t, err)
-				rec := featurePost(t, featureRouter(agent), "/responses", map[string]any{"model": "target", "input": "Use lookup", "stream": stream})
+				rec := featurePost(t, featureRouter(agent), "/responses", map[string]any{"model": "target", "input": "Use lookup", "stream": tc.stream})
+				if tc.deferred {
+					require.Contains(t, rec.Body.String(), "deferred tool before discovery")
+					require.Equal(t, 1, requests)
+					require.Zero(t, lookup.calls)
+					return
+				}
 				require.Equal(t, 200, rec.Code, rec.Body.String())
 				require.Contains(t, rec.Body.String(), "done")
 				require.Equal(t, 2, requests)

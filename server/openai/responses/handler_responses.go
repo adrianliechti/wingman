@@ -6,11 +6,11 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/web"
 	"github.com/adrianliechti/wingman/server/openai/shared"
 
 	"github.com/google/uuid"
@@ -76,6 +76,7 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 		SafetyIdentifier: req.SafetyIdentifier,
 		Tier:             shared.ParseTier(req.Tier),
 		Tools:            tools,
+		ToolDecider:      h.ToolDecider(r.Context(), tools),
 		ToolOptions:      toToolOptions(req.ToolChoice),
 
 		MaxTokens: req.MaxOutputTokens,
@@ -83,6 +84,10 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 		CacheOptions: shared.CacheOptions(req.PromptCacheKey, req.PromptCacheRetention, req.PromptCacheOptions),
 	}
 
+	if err := h.configureWeb(r.Context(), req, options, messages); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	if req.Truncation != "" {
 		options.TruncationOptions = &provider.TruncationOptions{Mode: provider.TruncationMode(req.Truncation)}
 	}
@@ -470,6 +475,12 @@ func responseDefaults(resp *Response, req ResponsesRequest, completion *provider
 		resp.Metadata = map[string]any{}
 	}
 
+	resp.MaxToolCalls = req.MaxToolCalls
+	for _, item := range resp.Output {
+		if item.WebSearch != nil {
+			resp.ToolUsage.WebSearch.NumRequests++
+		}
+	}
 	if resp.Output == nil {
 		resp.Output = []ResponseOutput{}
 	}
@@ -490,6 +501,7 @@ func reasoningPartsRequested(req ResponsesRequest) bool {
 }
 
 type responseOutputOptions struct {
+	IncludeSources        bool
 	IncludeSummary        bool
 	IncludeReasoningParts bool
 
@@ -497,22 +509,27 @@ type responseOutputOptions struct {
 }
 
 func (o responseOutputOptions) kindOf(name string) provider.ToolKind {
-	kind := outputKind(name, o.Tools)
-	if kind != provider.ToolKindFunction || !strings.HasPrefix(name, "tool_search_tool_") {
-		return kind
-	}
-	for _, tool := range o.Tools {
-		if tool.Type == ToolTypeFunction && tool.Name == name {
-			return kind
-		}
-		if tool.Type == ToolTypeNamespace && slices.ContainsFunc(tool.Tools, func(inner Tool) bool { return inner.Name == name }) {
-			return kind
-		}
-	}
-	return provider.ToolKindToolSearch
+	return outputKind(name, o.Tools)
 }
 
-func (o responseOutputOptions) kind(callKind provider.ToolKind, name string) provider.ToolKind {
+func (o responseOutputOptions) kind(callKind provider.ToolKind, name, namespace string) provider.ToolKind {
+	// A client tool_search_output can add tools to a declared namespace. The
+	// adapter knows their kind.
+	if namespace != "" {
+		for _, t := range o.Tools {
+			if t.Type == ToolTypeNamespace && t.Name == namespace {
+				if k := outputKind(name, t.Tools); k != provider.ToolKindFunction {
+					return k
+				}
+			}
+		}
+		return callKind
+	}
+	// A discovered function can itself be named tool_search. The adapter
+	// sets the kind and execution mode on actual searches.
+	if callKind == provider.ToolKindToolSearch {
+		return callKind
+	}
 	if k := o.kindOf(name); k != provider.ToolKindFunction || callKind == "" {
 		return k
 	}
@@ -573,6 +590,24 @@ func responseOutputs(message *provider.Message, ids *messageIDs, status string, 
 		output = append(output, messageOutputs(&part, nextID, partStatus, opts)...)
 	}
 
+	var sources []web.Source
+	for _, p := range message.Content {
+		if p.ToolResult != nil && p.ToolResult.Kind == provider.ToolKindHosted {
+			sources = append(sources, web.Read(p.ToolResult).Sources...)
+		}
+	}
+	if len(sources) > 0 {
+		for _, o := range output {
+			if o.OutputMessage == nil {
+				continue
+			}
+			for i, c := range o.Contents {
+				if c.Type == "output_text" {
+					o.Contents[i].Annotations = webAnnotations(c.Text, sources)
+				}
+			}
+		}
+	}
 	return output
 }
 
@@ -675,7 +710,7 @@ func messageOutputs(message *provider.Message, nextID func(string) string, statu
 			flushMessage()
 			call := *content.ToolCall
 
-			switch opts.kind(call.Kind, call.Name) {
+			switch opts.kind(call.Kind, call.Name, call.Namespace) {
 			case provider.ToolKindCustom:
 				output = append(output, ResponseOutput{
 					Type:               ResponseOutputTypeCustomToolCall,
@@ -691,14 +726,14 @@ func messageOutputs(message *provider.Message, nextID func(string) string, statu
 			case provider.ToolKindComputer:
 				output = append(output, ResponseOutput{
 					Type:             ResponseOutputTypeComputerCall,
-					ComputerCallItem: toolCallToComputerCall(call, status),
+					ComputerCallItem: opts.computerCall(call, status),
 				})
 
 			case provider.ToolKindShell:
-				itemType := shellOutputType(opts.Tools)
+				itemType := shellOutputType(call.Name)
 				output = append(output, ResponseOutput{
 					Type:          itemType,
-					ShellCallItem: toolCallToShellCall(call, status, itemType),
+					ShellCallItem: toolCallToShellCall(call, status),
 				})
 
 			case provider.ToolKindToolSearch:
@@ -713,6 +748,10 @@ func messageOutputs(message *provider.Message, nextID func(string) string, statu
 					FunctionCallOutputItem: functionCallItem(call, status),
 				})
 			}
+		}
+		if content.ToolResult != nil && content.ToolResult.Kind == provider.ToolKindHosted {
+			flushMessage()
+			output = append(output, ResponseOutput{Type: "web_search_call", WebSearch: webItem(content.ToolResult, opts.IncludeSources)})
 		}
 		if content.ToolResult != nil && content.ToolResult.Kind == provider.ToolKindToolSearch {
 			flushMessage()
@@ -820,6 +859,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	}
 
 	outputOpts := responseOutputOptions{
+		IncludeSources:        slices.Contains(req.Include, "web_search_call.action.sources"),
 		IncludeSummary:        options.ReasoningOptions != nil && options.ReasoningOptions.IncludeSummary,
 		IncludeReasoningParts: reasoningPartsRequested(req),
 		Tools:                 requestTools(req.Tools, req.Input.Items),
@@ -839,9 +879,16 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	}
 
 	// Create streaming accumulator with event handler
+	var webSources []web.Source
 	accumulator := NewStreamingAccumulator(func(event StreamEvent) error {
 		switch event.Type {
 		case StreamEventToolSearchResultAdded, StreamEventToolSearchResult:
+			if event.ToolResult.Kind == provider.ToolKindHosted {
+				if event.Type == StreamEventToolSearchResult {
+					webSources = append(webSources, web.Read(event.ToolResult).Sources...)
+				}
+				return webEvents(w, event, nextSeq, outputOpts.IncludeSources)
+			}
 			item := ResponseOutput{Type: ResponseOutputTypeToolSearchOutput, ToolSearchOutputItem: toolResultToToolSearchOutput(*event.ToolResult)}
 			kind := "response.output_item.done"
 			if event.Type == StreamEventToolSearchResultAdded {
@@ -918,6 +965,12 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 			})
 
 		case StreamEventContentPartDone:
+			for i, a := range webAnnotations(event.Text, webSources) {
+				const kind = "response.output_text.annotation.added"
+				if err := writeEvent(w, kind, map[string]any{"type": kind, "sequence_number": nextSeq(), "output_index": event.OutputIndex, "item_id": ids.get(event.MessageIndex, event.MessageID), "content_index": event.ContentIndex, "annotation_index": i, "annotation": a}); err != nil {
+					return err
+				}
+			}
 			return writeEvent(w, "response.content_part.done", ContentPartDoneEvent{
 				Type:           "response.content_part.done",
 				SequenceNumber: nextSeq(),
@@ -927,7 +980,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 				Part: &OutputContent{
 					Type:        "output_text",
 					Text:        event.Text,
-					Annotations: []any{},
+					Annotations: webAnnotations(event.Text, webSources),
 					Logprobs:    []any{},
 				},
 			})
@@ -979,7 +1032,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 			})
 
 		case StreamEventFunctionCallAdded:
-			switch outputOpts.kind(event.ToolCallKind, event.ToolCallName) {
+			switch outputOpts.kind(event.ToolCallKind, event.ToolCallName, event.ToolCallNamespace) {
 			case provider.ToolKindCustom:
 				return writeEvent(w, "response.output_item.added", CustomToolCallOutputItemAddedEvent{
 					Type:           "response.output_item.added",
@@ -1015,19 +1068,11 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 					Type:           "response.output_item.added",
 					SequenceNumber: nextSeq(),
 					OutputIndex:    event.OutputIndex,
-					Item: &ComputerCallItem{
-						ID:     "cu_" + event.ToolCallID,
-						Type:   "computer_call",
-						CallID: event.ToolCallID,
-						Status: "in_progress",
-
-						Actions:             []any{},
-						PendingSafetyChecks: []SafetyCheck{},
-					},
+					Item:           outputOpts.computerCall(provider.ToolCall{ID: event.ToolCallID}, "in_progress"),
 				})
 
 			case provider.ToolKindShell:
-				itemType := shellOutputType(outputOpts.Tools)
+				itemType := shellOutputType(event.ToolCallName)
 
 				item := &ShellCallItem{
 					ID:     "sh_" + event.ToolCallID,
@@ -1084,7 +1129,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 			}
 
 		case StreamEventFunctionCallArgumentsDelta:
-			switch outputOpts.kind(event.ToolCallKind, event.ToolCallName) {
+			switch outputOpts.kind(event.ToolCallKind, event.ToolCallName, event.ToolCallNamespace) {
 			case provider.ToolKindCustom:
 				if isApplyPatchToolCall(provider.ToolCall{Name: event.ToolCallName, Namespace: event.ToolCallNamespace}) {
 					return nil
@@ -1112,7 +1157,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 			}
 
 		case StreamEventFunctionCallArgumentsDone:
-			switch outputOpts.kind(event.ToolCallKind, event.ToolCallName) {
+			switch outputOpts.kind(event.ToolCallKind, event.ToolCallName, event.ToolCallNamespace) {
 			case provider.ToolKindCustom:
 				call := provider.ToolCall{
 					ID:        event.ToolCallID,
@@ -1157,7 +1202,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 
 			status := itemStatus(event.Incomplete)
 
-			switch outputOpts.kind(event.ToolCallKind, event.ToolCallName) {
+			switch outputOpts.kind(event.ToolCallKind, event.ToolCallName, event.ToolCallNamespace) {
 			case provider.ToolKindCustom:
 				return writeEvent(w, "response.output_item.done", CustomToolCallOutputItemDoneEvent{
 					Type:           "response.output_item.done",
@@ -1179,7 +1224,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 					Type:           "response.output_item.done",
 					SequenceNumber: nextSeq(),
 					OutputIndex:    event.OutputIndex,
-					Item:           toolCallToComputerCall(call, status),
+					Item:           outputOpts.computerCall(call, status),
 				})
 
 			case provider.ToolKindShell:
@@ -1187,7 +1232,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 					Type:           "response.output_item.done",
 					SequenceNumber: nextSeq(),
 					OutputIndex:    event.OutputIndex,
-					Item:           toolCallToShellCall(call, status, shellOutputType(outputOpts.Tools)),
+					Item:           toolCallToShellCall(call, status),
 				})
 
 			case provider.ToolKindToolSearch:
@@ -1400,7 +1445,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 				content = append(content, OutputContent{
 					Type:        "output_text",
 					Text:        event.Text,
-					Annotations: []any{},
+					Annotations: webAnnotations(event.Text, webSources),
 					Logprobs:    []any{},
 				})
 			}
@@ -1543,7 +1588,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 
 	// Emit final events
 	if !failed {
-		if err := accumulator.Complete(); err != nil {
+		if err := outputOpts.finish(accumulator); err != nil {
 			accumulator.Error(err)
 		}
 	}
@@ -1553,6 +1598,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 
 func (h *Handler) handleResponsesComplete(w http.ResponseWriter, r *http.Request, req ResponsesRequest, completer provider.Completer, messages []provider.Message, options *provider.CompleteOptions) {
 	outputOpts := responseOutputOptions{
+		IncludeSources:        slices.Contains(req.Include, "web_search_call.action.sources"),
 		IncludeSummary:        options.ReasoningOptions != nil && options.ReasoningOptions.IncludeSummary,
 		IncludeReasoningParts: reasoningPartsRequested(req),
 		Tools:                 requestTools(req.Tools, req.Input.Items),
@@ -1576,7 +1622,7 @@ func (h *Handler) handleResponsesComplete(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	if err := acc.Complete(); err != nil {
+	if err := outputOpts.finish(acc); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}

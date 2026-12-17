@@ -1,71 +1,51 @@
 package shell
 
 import (
-	"reflect"
+	"encoding/json/v2"
 	"testing"
 
-	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
 )
 
-func TestBashInput(t *testing.T) {
-	tests := []struct {
-		args string
-		want string
-	}{
-		{`{"command":"ls -la"}`, "ls -la"},
-		{`{"commands":["cd /tmp","ls"]}`, "cd /tmp\nls"},
-		{`{"command":["bash","-lc","make test"]}`, "make test"},
-		{`{"command":["git","status"]}`, "git status"},
-	}
-
-	for _, tt := range tests {
-		input := BashInput(tt.args)
-		if input["command"] != tt.want {
-			t.Errorf("BashInput(%s) = %q, want %q", tt.args, input["command"], tt.want)
+func TestRejectInvalidAction(t *testing.T) {
+	for _, tc := range []struct{ name, args string }{
+		{NameShell, `{"commands":[]}`},
+		{NameShell, `{"commands":["one", 7]}`},
+		{NameShell, `{"commands":["one"],"timeout_ms":1.5}`},
+		{NameShell, `{"command":["bash","-c","pwd"]}`},
+		{NameLocalShell, `{"command":"pwd"}`},
+		{NameLocalShell, `{"command":["x"],"type":"other"}`},
+		{NameLocalShell, `{"command":["x"],"env":{"key":1}}`},
+		{NameLocalShell, `{"command":["x"],"commands":["y"]}`},
+		{NameBash, `{"command":["printf","$HOME"]}`},
+		{NameBash, `{"commands":["one","two"]}`},
+		{NameBash, `{"restart":false}`},
+		{NameBash, `{"restart":true,"command":"pwd"}`},
+		{NameBash, `{}`},
+	} {
+		if _, err := Action(tc.name, tc.args); err == nil {
+			t.Errorf("%s accepted %s", tc.name, tc.args)
 		}
 	}
 }
 
-func TestShellAction(t *testing.T) {
-	action := ShellAction(`{"command":"ls -la"}`)
-
-	if !reflect.DeepEqual(action["commands"], []string{"ls -la"}) {
-		t.Fatalf("commands: %+v", action["commands"])
-	}
-
-	passthrough := ShellAction(`{"commands":["a","b"],"timeout_ms":500}`)
-	if passthrough["timeout_ms"] != jsonutil.Number("500") {
-		t.Fatalf("timeout: %+v", passthrough)
-	}
-}
-
-func TestLocalShellAction(t *testing.T) {
-	action := LocalShellAction(`{"command":"make test"}`)
-
-	if action["type"] != "exec" {
-		t.Fatalf("type: %v", action["type"])
-	}
-	if !reflect.DeepEqual(action["command"], []string{"bash", "-lc", "make test"}) {
-		t.Fatalf("command: %+v", action["command"])
-	}
-
-	passthrough := LocalShellAction(`{"command":["git","status"],"working_directory":"/repo"}`)
-	if passthrough["working_directory"] != "/repo" {
-		t.Fatalf("passthrough: %+v", passthrough)
-	}
-}
-
-func TestOutputText(t *testing.T) {
-	text := OutputText(`[{"stdout":"hello\n","stderr":"warn","outcome":{"type":"exit","exit_code":2}}]`)
-
-	want := "hello\nwarn\n(exit code 2)"
-	if text != want {
-		t.Fatalf("text: %q, want %q", text, want)
-	}
-
-	if OutputText("plain output") != "plain output" {
-		t.Fatal("plain text should pass through")
+// Every optional field of the three actions is nullable. The model sees the
+// function arguments without nulls, the client the documented action.
+func TestNullMeansAbsent(t *testing.T) {
+	for _, tc := range []struct{ name, args, function, client string }{
+		{NameBash, `{"command":"pwd","restart":null}`, `{"command":"pwd"}`, `{"command":"pwd"}`},
+		{NameBash, `{"command":null,"restart":true}`, `{"restart":true}`, `{"restart":true}`},
+		{NameShell, `{"commands":["pwd"],"timeout_ms":null}`, `{"commands":["pwd"]}`, `{"commands":["pwd"],"max_output_length":null,"timeout_ms":null}`},
+		{NameShell, `{"max_output_length":4096,"commands":["pwd"]}`, `{"commands":["pwd"],"max_output_length":4096}`, `{"commands":["pwd"],"max_output_length":4096,"timeout_ms":null}`},
+		{NameLocalShell, `{"command":["pwd"],"env":null,"user":null}`, `{"command":["pwd"],"type":"exec"}`, `{"command":["pwd"],"env":{},"type":"exec"}`},
+	} {
+		if got := Normalize(tc.name, tc.args); got != tc.function {
+			t.Errorf("%s %s: function arguments %s, want %s", tc.name, tc.args, got, tc.function)
+		}
+		action, err := Action(tc.name, tc.args)
+		if data, _ := json.Marshal(action); err != nil || string(data) != tc.client {
+			t.Errorf("%s %s: client action %s (%v), want %s", tc.name, tc.args, data, err, tc.client)
+		}
 	}
 }
 
@@ -76,7 +56,7 @@ func TestFunctionTool(t *testing.T) {
 		if tool.Kind != provider.ToolKindFunction || tool.Name != name {
 			t.Fatalf("%s tool: %+v", name, tool)
 		}
-		if tool.Description == "" || tool.Parameters == nil {
+		if tool.Description == "" || tool.Parameters == nil || tool.Strict == nil || *tool.Strict {
 			t.Fatalf("%s tool missing description or schema", name)
 		}
 	}

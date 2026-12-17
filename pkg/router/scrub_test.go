@@ -1,6 +1,7 @@
 package router
 
 import (
+	"encoding/base64"
 	"testing"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
@@ -87,6 +88,22 @@ func TestScrubMessages_ToolIDSignatures(t *testing.T) {
 
 	if got := plain[0].Content[0].ToolCall.ID; got != "call_2" {
 		t.Errorf("expected plain tool call ID unchanged, got %q", got)
+	}
+
+	// The tool adapter strips legacy signatures when it converts this pair.
+	searchID := "wmts_" + base64.RawURLEncoding.EncodeToString([]byte(`{"ID":"call_3","Call":"a","Result":"b","Realm":"gemini"}`))
+	search := ScrubMessages([]provider.Message{
+		{
+			Role: provider.MessageRoleAssistant,
+			Content: []provider.Content{
+				provider.ToolCallContent(provider.ToolCall{ID: searchID, Kind: provider.ToolKindToolSearch}),
+				provider.ToolResultContent(provider.ToolResult{ID: searchID, Kind: provider.ToolKindToolSearch}),
+			},
+		},
+	})
+
+	if call, res := search[0].Content[0].ToolCall, search[0].Content[1].ToolResult; call.ID != searchID || res.ID != searchID {
+		t.Errorf("expected the legacy ID to survive routing, got %q and %q", call.ID, res.ID)
 	}
 
 	// The originals must not be mutated.

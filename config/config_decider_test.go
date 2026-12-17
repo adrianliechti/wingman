@@ -1,7 +1,11 @@
 package config
 
 import (
+	"context"
 	"testing"
+
+	"github.com/adrianliechti/wingman/pkg/policy"
+	"github.com/adrianliechti/wingman/pkg/provider"
 )
 
 const testDecisionProviders = `
@@ -91,5 +95,43 @@ providers:
 	}
 	if _, _, err := cfg.Decider(""); err == nil {
 		t.Fatal("a completion model serves decisions outside the openai provider")
+	}
+}
+
+type searchPolicy struct {
+	id   string
+	deny bool
+}
+
+func (p *searchPolicy) Verify(_ context.Context, resource policy.Resource, id string, action policy.Action) error {
+	p.id = id
+	if p.deny || resource != policy.ResourceModel || action != policy.ActionAccess {
+		return policy.ErrAccessDenied
+	}
+	return nil
+}
+
+func TestDefaultToolDecider(t *testing.T) {
+	cfg, err := parseTestConfig(t, testDecisionProviders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := &searchPolicy{}
+	cfg.Policy = access
+	for _, tool := range []provider.Tool{{Name: "tool_search"}, {Kind: provider.ToolKindToolSearch, Execution: "client"}, {Kind: provider.ToolKindToolSearch, Name: "tool_search_tool_regex"}} {
+		if got := cfg.ToolDecider(t.Context(), []provider.Tool{tool}); got != nil || access.id != "" {
+			t.Fatal("unneeded decider lookup")
+		}
+	}
+	tools := []provider.Tool{{Kind: provider.ToolKindToolSearch}}
+	if cfg.ToolDecider(t.Context(), tools) == nil || access.id != "gpt-6-luna" {
+		t.Fatalf("wrong default decider: %s", access.id)
+	}
+	access.deny = true
+	if cfg.ToolDecider(t.Context(), tools) != nil {
+		t.Fatal("unauthorized decision model")
+	}
+	if (&Config{}).ToolDecider(t.Context(), tools) != nil {
+		t.Fatal("missing default decider should use lexical search")
 	}
 }

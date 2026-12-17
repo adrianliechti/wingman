@@ -47,6 +47,10 @@ type codexRunOptions struct {
 	setup       func(*testing.T, string)
 	timeout     time.Duration
 	maxRequests int
+	// Use the installed CLI's model metadata, including code mode and
+	// positional declarations, instead of the portable shell fixture.
+	nativeCatalog bool
+	effort        string
 	// webSearch sets Codex's web_search mode ("disabled", "cached", "live");
 	// anything but disabled adds the hosted web_search tool to requests.
 	webSearch string
@@ -79,10 +83,15 @@ func codexConfigWithOptions(baseURL, model, catalog string, edit bool, options c
 	if options.autoCompactTokenLimit > 0 {
 		extra = fmt.Sprintf("model_auto_compact_token_limit = %d\n", options.autoCompactTokenLimit)
 	}
+	if !options.nativeCatalog {
+		extra += fmt.Sprintf("model_catalog_json = %q\n", catalog)
+	}
+	if options.effort == "" {
+		options.effort = "low"
+	}
 	return fmt.Sprintf(`model = %q
 model_provider = "wingman_e2e"
-model_catalog_json = %q
-model_reasoning_effort = "low"
+model_reasoning_effort = %q
 model_reasoning_summary = "none"
 approval_policy = "never"
 sandbox_mode = %q
@@ -107,12 +116,14 @@ stream_idle_timeout_ms = 60000
 shell_tool = %t
 unified_exec = true
 shell_snapshot = false
-multi_agent = false
 apps = false
 remote_plugin = false
 hooks = false
 enable_request_compression = false
 skill_mcp_dependency_install = false
+
+[agents]
+enabled = false
 
 [shell_environment_policy]
 inherit = "core"
@@ -134,7 +145,7 @@ enabled = false
 
 [otel]
 exporter = "none"
-`, model, catalog, sandbox, webSearch, extra, baseURL, edit)
+`, model, options.effort, sandbox, webSearch, extra, baseURL, edit)
 }
 
 // Unknown model names otherwise use Codex's fallback metadata, which omits
@@ -211,7 +222,9 @@ func runCodexWithOptions(t *testing.T, binary string, endpoint harness.Endpoint,
 	}
 	r := harness.NewRecorder(t, strings.TrimRight(endpoint.BaseURL, "/"), http.Header{"Authorization": {"Bearer " + endpoint.APIKey}}, options.maxRequests)
 	catalog := filepath.Join(configDir, "models.json")
-	writeArtifact(t, catalog, codexCatalog(t, model))
+	if !options.nativeCatalog {
+		writeArtifact(t, catalog, codexCatalog(t, model))
+	}
 	writeArtifact(t, filepath.Join(configDir, "config.toml"), []byte(codexConfigWithOptions(r.URL, model, catalog, input != "" || options.setup != nil, options)))
 	ctx, cancel := context.WithTimeout(t.Context(), options.timeout)
 	defer cancel()

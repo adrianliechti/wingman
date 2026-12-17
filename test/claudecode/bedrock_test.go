@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os/exec"
 	"slices"
 	"testing"
 
@@ -30,10 +29,7 @@ func (f bedrockTransport) RoundTrip(r *http.Request) (*http.Response, error) { r
 // system instruction. Its presence must not depend on which CLI version is
 // installed; Converse must receive it at the top level and end on the user turn.
 func TestClaudeCodeOfflineBedrock(t *testing.T) {
-	binary, err := exec.LookPath("claude")
-	if err != nil {
-		t.Skip("Claude Code is not installed")
-	}
+	binary := claudeBinary(t, false)
 	t.Setenv("AWS_REGION", "us-east-1")
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")

@@ -117,11 +117,108 @@ requires the original model. Once output reaches a streaming client, Wingman
 cannot switch models. Chat, Messages and Gemini streams report an error if a
 terminal correction would require replacing text or calls already sent.
 
+## Tool support by provider
+
+The HTTP servers translate each client's tool declarations and history into `provider.Tool`, `provider.ToolCall` and `provider.ToolResult`. The [shared adapter](pkg/provider/tools/adapter.go) prepares a copy for each upstream attempt, including tools discovered later. The provider encodes the resulting request in its own API. When a call comes back, the server uses the client's declaration and namespace to choose the response format.
+
+| Feature | Upstream behavior |
+| --- | --- |
+| File edits, shell commands | Wingman supplies ordinary function schemas on every completion backend. The client approves and executes each action. |
+| Tool search | Wingman handles discovery, or the client handles it when requested. Providers receive ordinary functions. |
+| Computer and browser use | Functions carry individual actions or an ordered action list. The client approves and executes them. |
+| Web search and fetch | Wingman calls a configured retrieval service and returns evidence to the model as a text tool result. |
+| Freeform custom tools and grammars | A function carries one string. The schema describes the grammar. Clients must validate the text. |
+| Async calls and `wait` | Supported Responses models carry `async`. Waits use synchronous functions on every completion route. Realtime models advertise their own async capabilities. |
+| Namespaces and `additional_tools` | Responses supports namespaces and, where available, positional declarations. Other routes flatten names and use request-level declarations. |
+
+Hosted file search, code interpreter, MCP and image generation have no completion tool implementation. Recognizing a `tool_choice` value alone does not enable a tool.
+
+A call cut off by the output limit reaches the client unchecked: Responses marks the item `incomplete` and Messages ends with `stop_reason: "max_tokens"`. Do not run it. Retry with a higher limit instead.
+
+## File editing tools
+
+Wingman declares file edits as ordinary functions on every upstream, including OpenAI and Claude. Your client still authorizes and executes edits. Return the result with the original call ID and replay the history when switching providers.
+
+| Client declaration | Client receives | Return the result as |
+| --- | --- | --- |
+| Responses [`apply_patch`](https://developers.openai.com/api/docs/guides/tools-apply-patch) | One `apply_patch_call` per file with a create, update or delete operation | `apply_patch_call_output` with `completed` or `failed` |
+| Responses `custom` named `apply_patch` at the top level | A `custom_tool_call` containing the full patch text, including renames and multiple files | `custom_tool_call_output` |
+| Messages [`text_editor_20250728`](https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool) | A `tool_use` for `str_replace_based_edit_tool` with `view`, `create`, `str_replace` or `insert` | A `tool_result` with `is_error: true` on failure |
+
+Freeform patches travel upstream in one string parameter. A supplied grammar guides the model through the function description. Wingman checks patch boundaries and basic operation fields. The client must validate the full patch, paths and file contents before applying changes. For Messages, the client also applies `max_characters` when returning a view. See the [live comparisons](docs/tool-provider-comparison.md#file-editing).
+
+## Shell tools
+
+The client owns command execution, approval, limits and session state. Wingman supports local execution only. Omit the Responses shell environment or use `{"type":"local"}`. Requests for hosted containers return HTTP 400.
+
+| Client declaration | Client receives | Return the result as |
+| --- | --- | --- |
+| Responses [`shell`](https://developers.openai.com/api/docs/guides/tools-shell) | `shell_call` with ordered `commands`, `timeout_ms` and `max_output_length`. Unset limits are `null`. | `shell_call_output` with `call_id`, one output per command and the requested `max_output_length` when present |
+| Responses `local_shell` | `local_shell_call` with `type: "exec"`, an argument array and environment | `local_shell_call_output` with the item `id` and a string `output` |
+| Messages [`bash_20250124`](https://platform.claude.com/docs/en/agents-and-tools/tool-use/bash-tool) | `tool_use` named `bash` with a command or `restart: true` | `tool_result` with `tool_use_id` and `is_error: true` on failure |
+
+The adapter keeps argument arrays distinct from command strings. Shell replay preserves each command's stdout, stderr, exit code or timeout. See the [cross-provider comparisons](docs/tool-provider-comparison.md#shell-commands).
+
+## Computer and custom tools
+
+Choose the declaration for your client API. Any upstream that accepts the resulting functions and schemas can request these actions. Reading screenshots also requires image input. Routing can change models between turns. Keep the original client format, tool names and call IDs when replaying results.
+
+| Client | Declaration | What the client receives and returns |
+| --- | --- | --- |
+| [Responses](https://developers.openai.com/api/docs/guides/tools-computer-use) | `computer` or `computer_use_preview` | A `computer_call` with ordered `actions`, or one `action` for preview. Reply with a `computer_call_output` containing the screenshot. |
+| [Messages](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) | `computer_20250124` or `computer_20251124` | One action per `tool_use`. The November version supports `enable_zoom: true`. Return a `tool_result` with the screenshot or error text. |
+| Messages | `computer_toolset_20260801` | 17 desktop actions. Echo `toolset_name: "computer"` on the result and use `tool_use_id` to pair it with the call. |
+| [Messages browser](https://platform.claude.com/docs/en/agents-and-tools/tool-use/browser-use-tool) | `browser_toolset_20260801` | 27 actions by default. Enable `javascript_exec`, `read_console`, `read_network` and `file_upload` individually in `configs`. Echo `toolset_name: "browser"`. Successful tab operations require one `browser_state`. |
+| [Gemini generateContent](https://aistudio.google.com/docs/computer-use) | `computerUse` with `ENVIRONMENT_BROWSER`, `ENVIRONMENT_DESKTOP` or `ENVIRONMENT_MOBILE` | 20, 17 or 10 predefined functions respectively. Coordinates run from 0 to 999. Use `excludedPredefinedFunctions` to remove or replace actions. Reply with `functionResponse` and send screenshots in its `parts`. |
+
+The two Messages toolsets can coexist. Declare each by `type` without a `name` or display dimensions. All enabled members within a toolset must share the same `defer_loading` setting. When discovery is enabled the entire group loads at once. Successful `screenshot` and `zoom` results require an image.
+
+Wingman returns each action in your declaration's format. Null fields count as absent. Wingman fills a gap only when its meaning is plain: a click without a button is a left click, a double click without keys holds none and an omitted scroll axis does not move. It never supplies a missing position, so such a call fails the response. A Messages click or scroll may omit `coordinate`. Perform it at the cursor. Responses `computer` declares no display size, so Wingman tells the model the size of the latest screenshot.
+
+**Your client must approve and execute computer actions.** Wingman checks action names and required fields. It preserves existing pending and acknowledged checks on replay. New calls use ordinary functions, so they receive no provider-generated safety checks. An empty `pending_safety_checks` list does not imply approval. Wingman asks for confirmation on every Gemini computer action. It rejects requests for native prompt-injection detection or disabled safety policies.
+
+Responses [custom tools](https://developers.openai.com/api/docs/guides/function-calling) return `custom_tool_call` with raw text in `input`. Reply with `custom_tool_call_output` using the original `call_id`. Wingman wraps the text once in an ordinary function argument when sending history upstream, including text that looks like JSON. If Responses omits the `functions` namespace, Wingman restores it for declared members such as Codex's `functions.exec`. A top-level tool with the same name takes precedence on an unqualified call.
+
+On OpenAI, Azure OpenAI and proxied GPT-5 and GPT-6 models, the function schema requires exactly one string field, `input`. An explicit `{"input":""}` carries empty text. A completed call with `{}` fails validation. Other backends can represent empty input with `{}`. Regex and Lark grammars guide the model through the field description. Clients must still validate the raw text against their grammar.
+
+## Hosted web search and fetch
+
+The client must declare the capability. Wingman passes a `web_search(query)` or `web_fetch(url)` function to the model. When the model calls it, Wingman sends the query or URL to the configured service, returns untrusted evidence as a text tool result with the same call ID, then resumes generation. Each extra round incurs model usage. Discovery and retrieval share a four-call limit per attempt. A call past the limit returns a `max_uses_exceeded` error to the model, which then answers without it. The response reports cumulative generation tokens.
+
+| Client | Request | Response |
+| --- | --- | --- |
+| [Responses](https://developers.openai.com/api/docs/guides/tools-web-search) | `web_search` or `web_search_preview` | `web_search_call` with a search action. Add `web_search_call.action.sources` to `include` for source URLs. Exact links in the answer receive `url_citation` annotations. |
+| [Messages search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) | `web_search_20250305`, `web_search_20260209` or `web_search_20260318` named `web_search` | `server_tool_use` and `web_search_tool_result` with source titles and URLs or an error. |
+| [Messages fetch](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool) | `web_fetch_20250910`, `web_fetch_20260209`, `web_fetch_20260309` or `web_fetch_20260318` named `web_fetch` | `server_tool_use` and `web_fetch_tool_result` with a text document or an error. |
+| [Gemini generateContent](https://aistudio.google.com/api-reference/generate-content) | `googleSearch` or `urlContext` | `groundingMetadata` with queries and source links, or `urlContextMetadata` with retrieval status. |
+
+Search uses the default searcher. If only a researcher is configured for search, Wingman sends its report and explicit source links to the model. Domain filters and location hints require a searcher. Fetch requires a scraper. With no search service, Responses ignores an optional search declaration for Codex compatibility. Forced search and unavailable Messages or Gemini tools return HTTP 400.
+
+Fetch accepts public HTTP(S) URLs from user input, client tool results or structured web results. The built-in HTTP scraper checks the connection address and disallows redirects and proxies for model requests. External scraping services control their own DNS and redirect handling. Domain restrictions are checked locally. Messages `url_sources` supports `all` and `none`. Use `max_uses` to cap calls and `max_content_tokens` to limit fetched text by estimated token count.
+
+These operations use the configured services on every backend. Results can differ from provider-hosted browsing. Wingman supplies search results and text documents without native dynamic filtering, encrypted citation tokens or Google search suggestions. Responses supports the search action only and rejects cached-only search. See the [live comparisons](docs/tool-provider-comparison.md#browser-computer-and-retrieval-checks).
+
+## Tool search
+
+Wingman accepts [OpenAI Responses tool search](https://developers.openai.com/api/docs/guides/tools-tool-search) and [Claude Messages tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) over HTTP and SSE. Set `defer_loading: true` on the functions or custom tools to discover, including individual members of a Responses namespace. Keep the search tool itself available.
+
+| Client request | What Wingman does |
+| --- | --- |
+| Responses `{"type":"tool_search"}` | Ranks deferred tools with BM25 and returns a `tool_search_call` and `tool_search_output` with the matched definitions. Hosted items have a null `call_id`. |
+| Messages `tool_search_tool_bm25_20251119` | Uses the same ranking and returns `server_tool_use` and `tool_search_tool_result` with tool references. |
+| Messages `tool_search_tool_regex_20251119` | Matches a Go regular expression against tool names, descriptions and parameter fields. Patterns are case-sensitive by default, support `(?i)` and are limited to 200 bytes. Invalid patterns produce `invalid_tool_input`. |
+| Responses `{"type":"tool_search","execution":"client"}` | Returns the call to the application using its supplied schema. Reply with `tool_search_output` using the same `call_id` and `execution: "client"`. The result can introduce new functions. |
+| Messages custom search function | Return `{"type":"tool_reference","tool_name":"lookup"}` inside the ordinary `tool_result.content` array. Declare each referenced function in `tools`. Wingman loads only the referenced deferred schemas. |
+
+**How hosted search runs.** Wingman sends an ordinary function called `search_tools` to the generation model, choosing a different name if necessary. Wingman searches the current request's catalog, exposes up to five matches per search and continues generation. The model can request a smaller `limit`. Each search round costs an additional generation request. Wingman allows four searches per completion attempt, counts generation usage across rounds and respects the remaining output token budget. A search past the limit fails with `too_many_requests`, and the model continues without it. When fewer than 16 output tokens remain, the response ends with `max_tokens` instead of another round.
+
+**Default decider.** For a non-exact BM25 query, Wingman uses the caller's accessible default decision model when available. The decision request includes the query and up to 32 candidate names with descriptions truncated to 256 characters. It can promote one candidate, including a synonym with no token overlap. This can send tool metadata to a different provider and incur a separate decision charge. Exact name matches and regex searches run locally. Both `files.edit` and `files_edit` match an individually deferred `edit` member of the `files` namespace. Without an accessible decider or on a transient decision failure, Wingman uses the lexical ranking. No search-specific configuration is required.
+
+Replay the entire output in order, keep item IDs intact and resend the catalog on each turn. For hosted searches, answer only the application function call. See the [cross-provider results](docs/tool-provider-comparison.md) for replay examples and failure checks.
+
 ## Asynchronous tools
 
 Your application runs each tool and returns the result with its original call ID. Keep the full history when continuing a request. A router can switch upstreams between turns without changing the client API. The independent `defer_loading` option controls when the model sees a tool's schema.
-
-Wingman uses hosted search on supported [OpenAI](https://developers.openai.com/api/docs/guides/tools-tool-search) and [Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) models. On older models and unrecognized deployments, it sends the catalog as ordinary tools. This can increase input tokens. Client-executed search stays callable as a function. See [provider compatibility](docs/provider-adapters.md) for the upstream contracts.
 
 | Client API | How to request a later result |
 | --- | --- |
@@ -131,11 +228,12 @@ Wingman uses hosted search on supported [OpenAI](https://developers.openai.com/a
 | [Amazon Nova 2 Sonic](https://docs.aws.amazon.com/nova/latest/nova2-userguide/sonic-async-tools.html) | All functions run asynchronously. Omit `async` or set it to `true`. |
 | [Claude Messages](#messages) | Declare the wait tool. Decide whether to keep each call open when you send the first result. |
 
-For completers, Wingman uses native async declarations on GPT-6 Astra models and native running results on supported Claude models when the client's protocol matches. Otherwise the [tool adapter](pkg/provider/tools/adapter.go) translates the request for each upstream attempt.
+The [tool adapter](pkg/provider/tools/adapter.go) prepares the history separately for each completion attempt. GPT-6 Astra models can receive native Responses async declarations. On routes requiring an immediate result, Wingman pairs progress and the latest outcome with each original call. This may change the order the model sees updates in and reduce prompt cache reuse. The original history stays intact for retries.
 
-- A Responses client can send another turn while an async call is open. The upstream may pause after issuing the call until the client sends the next request.
-- A Messages client can declare `wait_20261101` and send `status: "running"`. On other upstreams, Wingman presents `wait` as a regular function with an optional `timeout_seconds` argument. The application still answers each wait and enforces the timeout.
-- On upstreams requiring one immediate result per call, Wingman pairs progress and the latest outcome with the original call in the replayed history. This can change the order the model sees updates in and reduce prompt cache reuse. The original history stays intact for retries. Wingman neither runs background jobs nor stores their results between requests.
+- A Responses client can send another turn while an async call is open. To let the model wait, declare a synchronous function named `wait_for_tasks` with a required `task_handles` array of strings, as in the [OpenAI guide](https://developers.openai.com/api/docs/guides/async-tool-calling). Your application maps each selected handle to the original call. Send the available task results on their original call IDs first, then send the wait status on the wait call ID. Wingman does not add this function automatically.
+- A Messages client can declare [`wait_20261101`](#asynchronous-tool-results) and send `status: "running"`. All upstreams receive a regular `wait` function with an optional `timeout_seconds` argument. The application answers each wait and enforces the timeout.
+
+Your application owns the job registry and results between requests. See the [cross-provider comparisons](docs/tool-provider-comparison.md#computer-custom-and-responses-wait-functions).
 
 On the Realtime endpoint, `async` is an optional Wingman extension. Set it in `session.update` before starting the session. When you omit it, the model keeps its default behavior and function call events keep the standard format.
 
@@ -360,6 +458,8 @@ To use [Claude-style async tools](https://platform.claude.com/docs/en/agents-and
 
 Send `{"type":"tool_result","tool_use_id":"job","status":"running","content":"Started"}` in a user message to keep a call open. Keep its declaration, call, and results in subsequent requests. Send the first result immediately after the call. For each ID, send at most one result between assistant turns and stop after the final result. Wingman treats `completed` as ordinary success and `failed` as `is_error: true` with nonempty error text. Omit `is_error` when sending `status`.
 
+If a [custom search](#tool-search) returns `tool_reference` blocks, send them in a single completed result. Claude rejects references in running results and in any result that follows a running result for the same call.
+
 ## Count Tokens
 
 **Endpoint:** `POST /v1/messages/count_tokens`
@@ -446,6 +546,10 @@ Extract text from files or URLs.
 | Header    | Value                | Description                               |
 |-----------|----------------------|-------------------------------------------|
 | `Accept`  | `application/json`   | Structured output with OCR details        |
+
+For file uploads, send `Accept: application/json` and omit `schema` to get the document's `text` plus available `pages` and `blocks`. Match each block to its page by the one-based `page` number. A `polygon` contains `[x, y]` points measured from the top left in the page's `unit`. To draw a highlight, multiply each x by the displayed width divided by the page width, and each y by the displayed height divided by the page height.
+
+Azure Document Intelligence gives word and selection regions. Docling provides item and table cell regions in points. Mistral OCR provides content regions in pixels. A block can lack a polygon when the provider returns only text, or lack text for a picture or selection mark.
 
 ```bash
 # From file (text output)

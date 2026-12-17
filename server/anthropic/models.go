@@ -103,14 +103,16 @@ type ContentBlockParam struct {
 	Title        string       `json:"title,omitzero"`
 
 	// For tool_use blocks (in assistant messages)
-	ID     string       `json:"id,omitzero"`
-	Name   string       `json:"name,omitzero"`
-	Input  any          `json:"input,omitzero"`
-	Caller *BlockCaller `json:"caller,omitzero"`
+	ID          string       `json:"id,omitzero"`
+	Name        string       `json:"name,omitzero"`
+	Input       any          `json:"input,omitzero"`
+	Caller      *BlockCaller `json:"caller,omitzero"`
+	ToolsetName string       `json:"toolset_name,omitzero"`
 
 	// For tool_result blocks (in user messages)
 	ToolUseID string `json:"tool_use_id,omitzero"`
-	Content   any    `json:"content,omitzero"` // string or []ContentBlockParam
+	ToolName  string `json:"tool_name,omitzero"` // tool_reference within a tool_result
+	Content   any    `json:"content,omitzero"`   // string or []ContentBlockParam
 	IsError   *bool  `json:"is_error,omitzero"`
 	Status    string `json:"status,omitzero"`
 
@@ -171,6 +173,19 @@ type BlockSource struct {
 }
 
 type ToolParam struct {
+	MaxUses          *int     `json:"max_uses,omitzero"`
+	MaxContentTokens *int     `json:"max_content_tokens,omitzero"`
+	AllowedDomains   []string `json:"allowed_domains,omitempty"`
+	BlockedDomains   []string `json:"blocked_domains,omitempty"`
+	Citations        *struct {
+		Enabled bool `json:"enabled"`
+	} `json:"citations,omitzero"`
+	UserLocation *struct {
+		Country string `json:"country"`
+	} `json:"user_location,omitzero"`
+	URLSources map[string]struct {
+		Type string `json:"type"`
+	} `json:"url_sources,omitempty"`
 	Type        string         `json:"type,omitzero"` // "custom" for regular tools
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitzero"`
@@ -180,9 +195,14 @@ type ToolParam struct {
 	DeferLoading   bool `json:"defer_loading,omitzero"`
 	MaxWaitSeconds *int `json:"max_wait_seconds,omitzero"`
 
+	Configs             jsontext.Value `json:"configs,omitzero"`
+	AllowedCallers      []string       `json:"allowed_callers,omitzero"`
+	invalidToolsetField string
+
 	// For computer_* tool types
-	DisplayWidthPx  int `json:"display_width_px,omitzero"`
-	DisplayHeightPx int `json:"display_height_px,omitzero"`
+	EnableZoom      bool `json:"enable_zoom,omitzero"`
+	DisplayWidthPx  int  `json:"display_width_px,omitzero"`
+	DisplayHeightPx int  `json:"display_height_px,omitzero"`
 
 	// For text_editor_* tool types
 	MaxCharacters int `json:"max_characters,omitzero"`
@@ -258,10 +278,11 @@ type ContentBlock struct {
 	ToolUseID        string `json:"tool_use_id,omitzero"`
 
 	// For tool_use blocks
-	ID     string       `json:"id,omitzero"`
-	Name   string       `json:"name,omitzero"`
-	Input  any          `json:"input,omitzero"`
-	Caller *BlockCaller `json:"caller,omitzero"`
+	ID          string       `json:"id,omitzero"`
+	Name        string       `json:"name,omitzero"`
+	Input       any          `json:"input,omitzero"`
+	Caller      *BlockCaller `json:"caller,omitzero"`
+	ToolsetName string       `json:"toolset_name,omitzero"`
 }
 
 type BlockCaller struct {
@@ -306,8 +327,9 @@ type StopDetails struct {
 }
 
 type Usage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	ServerToolUse *ServerToolUsage `json:"server_tool_use,omitzero"`
+	InputTokens   int              `json:"input_tokens"`
+	OutputTokens  int              `json:"output_tokens"`
 
 	OutputTokensDetails *OutputTokensDetails `json:"output_tokens_details,omitzero"`
 
@@ -379,8 +401,9 @@ type MessageDelta struct {
 }
 
 type DeltaUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	ServerToolUse *ServerToolUsage `json:"server_tool_use,omitzero"`
+	InputTokens   int              `json:"input_tokens"`
+	OutputTokens  int              `json:"output_tokens"`
 
 	OutputTokensDetails *OutputTokensDetails `json:"output_tokens_details,omitzero"`
 

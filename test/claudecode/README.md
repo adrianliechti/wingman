@@ -87,16 +87,36 @@ has its own conversation, keeping signatures associated with their origin.
 Without `CLAUDE_CODE_LIVE=1`, `go test ./test/claudecode` exercises the recorder
 and stream checks locally, and runs the installed CLI against a scripted local
 API when available. It makes no paid provider calls.
+
+`task test:cli` requires both CLIs and Python 3. It runs the offline checks
+even if a live test flag is set. `TestClaudeCodeOfflineAdapter` keeps the
+default tool catalog, permits Read and Edit, and uses Wingman's OpenAI
+Responses and Anthropic Messages adapters. In each run Claude Code reads
+two text files and a PNG in one turn, attempts a stale edit and retries
+with the correct text. The test checks each result at the provider boundary
+and compares the edited file with the unpredictable source bytes.
+
+For a small paid check, run
+`CLAUDE_CODE_LIVE=1 go test -count=1 ./test/claudecode -run '^TestClaudeCodeLiveDefaultTools$'`.
+It uses a local gateway, limits the upstream to three requests and
+requires Claude Code to read a random receipt using the default tool set.
+
 The Bedrock regression runs the CLI through Wingman's real handler and Bedrock
 adapter with a scripted Converse transport, checking trailing system instructions
 and the CLI's keep-all thinking setting.
+
+`TestClaudeCodeOfflineWebSearch` runs Claude Code through Wingman with a
+scripted model and searcher. It checks the outer `WebSearch` call, nested
+server search, matching result IDs and final answers for success and failure.
+Claude Code 2.1.346 hides web tools in `--bare` mode, so this test uses
+`--restricted`, an isolated home, Chrome disabled and only `WebSearch` allowed.
 
 ## Hard scenarios
 
 `TestClaudeCodeHard` covers what the base scenarios avoid, with the same
 reference-then-Wingman comparison:
 
-- `default_tools`: the CLI's built-in tool set instead of an explicit list.
+- `default_tools` requires a successful Read and the exact receipt from disk.
 - `image_read`: `Read` on a PNG, so the tool result carries an image.
 - `thinking_repair`: the project repair at high effort, so thinking blocks
   are produced and replayed on every turn; the run checks each replayed

@@ -8,6 +8,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
 	"github.com/adrianliechti/wingman/server/openai/shared"
 )
 
@@ -21,6 +22,7 @@ type ResponsesRequest struct {
 	Instructions string         `json:"instructions,omitzero"`
 	Input        ResponsesInput `json:"input"`
 
+	MaxToolCalls    *int             `json:"max_tool_calls,omitzero"`
 	MaxOutputTokens *int             `json:"max_output_tokens,omitzero"`
 	Reasoning       *ReasoningConfig `json:"reasoning,omitzero"`
 	Text            *TextConfig      `json:"text,omitzero"`
@@ -112,15 +114,16 @@ type TextFormat struct {
 type ToolType string
 
 const (
-	ToolTypeFunction   ToolType = "function"
-	ToolTypeCustom     ToolType = "custom"
-	ToolTypeApplyPatch ToolType = "apply_patch"
-	ToolTypeComputer   ToolType = "computer"
-	ToolTypeShell      ToolType = "shell"
-	ToolTypeLocalShell ToolType = "local_shell"
-	ToolTypeNamespace  ToolType = "namespace"
-	ToolTypeToolSearch ToolType = "tool_search"
-	ToolTypeWebSearch  ToolType = "web_search"
+	ToolTypeFunction        ToolType = "function"
+	ToolTypeCustom          ToolType = "custom"
+	ToolTypeApplyPatch      ToolType = "apply_patch"
+	ToolTypeComputer        ToolType = "computer"
+	ToolTypeComputerPreview ToolType = "computer_use_preview"
+	ToolTypeShell           ToolType = "shell"
+	ToolTypeLocalShell      ToolType = "local_shell"
+	ToolTypeNamespace       ToolType = "namespace"
+	ToolTypeToolSearch      ToolType = "tool_search"
+	ToolTypeWebSearch       ToolType = "web_search"
 )
 
 // Tool represents a tool in the request
@@ -148,10 +151,19 @@ type Tool struct {
 	// initial tool list, surface via tool_search instead.
 	DeferLoading *bool `json:"defer_loading,omitzero"`
 
+	Filters           *WebFilters `json:"filters,omitzero"`
+	ExternalWebAccess *bool       `json:"external_web_access,omitzero"`
+	UserLocation      *struct {
+		Country  string `json:"country,omitzero"`
+		Type     string `json:"type,omitzero"`
+		City     string `json:"city,omitzero"`
+		Region   string `json:"region,omitzero"`
+		Timezone string `json:"timezone,omitzero"`
+	} `json:"user_location,omitzero"`
 	// For computer tool
-	DisplayWidth  int    `json:"display_width,omitzero"`
-	DisplayHeight int    `json:"display_height,omitzero"`
-	Environment   string `json:"environment,omitzero"` // "browser", "ubuntu", "windows", "mac"
+	DisplayWidth  int `json:"display_width,omitzero"`
+	DisplayHeight int `json:"display_height,omitzero"`
+	Environment   any `json:"environment,omitzero"` // Computer environment name or shell environment object.
 }
 
 type ToolChoice struct {
@@ -194,7 +206,6 @@ var hostedToolChoiceTypes = map[string]struct{}{
 	"file_search":          {},
 	"web_search":           {},
 	"web_search_preview":   {},
-	"computer":             {},
 	"computer_use_preview": {},
 	"image_generation":     {},
 	"code_interpreter":     {},
@@ -254,9 +265,12 @@ func (t *ToolChoice) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 			return err
 		}
 		switch {
-		case wire.Type == "function" && wire.Name != "":
+		case wire.Type == "apply_patch", wire.Type == "shell", wire.Type == "local_shell", wire.Type == "computer":
 			value.Mode = ToolChoiceModeRequired
-			value.AllowedTools = []ToolChoiceAllowedTool{{Type: wire.Type, Name: wire.Name}}
+			value.AllowedTools = []ToolChoiceAllowedTool{{Type: "function", Name: wire.Type}}
+		case (wire.Type == "function" || wire.Type == "custom") && wire.Name != "":
+			value.Mode = ToolChoiceModeRequired
+			value.AllowedTools = []ToolChoiceAllowedTool{{Type: "function", Name: wire.Name}}
 		case wire.Type == "allowed_tools":
 			value.Mode, value.AllowedTools = wire.Mode, wire.Tools
 			if value.Mode == "" {
@@ -270,13 +284,23 @@ func (t *ToolChoice) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 				value.Mode, value.AllowedTools = wire.Mode, wire.AllowedTools
 			}
 		}
-		if (wire.Type == "allowed_tools" || wire.Type == "function" || wire.AllowedTools != nil) && len(value.AllowedTools) == 0 {
+		if (wire.Type == "allowed_tools" || wire.Type == "function" || wire.Type == "custom" || wire.AllowedTools != nil) && len(value.AllowedTools) == 0 {
 			return errors.New("tool_choice requires at least one named function")
 		}
-		for _, tool := range value.AllowedTools {
-			if tool.Type != "function" || tool.Name == "" {
-				return errors.New("only named functions are supported in allowed_tools")
+		// Client tools are functions named after their type, as for a single choice.
+		for i, tool := range value.AllowedTools {
+			switch tool.Type {
+			case "custom":
+				tool.Type = "function"
+			case "apply_patch", "shell", "local_shell", "computer":
+				tool = ToolChoiceAllowedTool{Type: "function", Name: tool.Type}
+			case "computer_use_preview":
+				tool = ToolChoiceAllowedTool{Type: "function", Name: computeruse.Name}
 			}
+			if tool.Type != "function" || tool.Name == "" {
+				return errors.New("only named functions and client tools are supported in allowed_tools")
+			}
+			value.AllowedTools[i] = tool
 		}
 	}
 	*t = value
@@ -323,7 +347,8 @@ type ResponsesInput struct {
 
 // InputItem represents a single item in the input array
 type InputItem struct {
-	Type InputItemType `json:"type,omitzero"`
+	WebSearch *WebSearchCall `json:"-"`
+	Type      InputItemType  `json:"type,omitzero"`
 
 	// For message type
 	*InputMessage
@@ -386,10 +411,11 @@ type InputAdditionalTools struct {
 
 // InputComputerCall represents a computer call in the input (for multi-turn)
 type InputComputerCall struct {
-	ID      string `json:"id,omitzero"`
-	CallID  string `json:"call_id,omitzero"`
-	Status  string `json:"status,omitzero"`
-	Actions []any  `json:"actions,omitempty"`
+	ID      string         `json:"id,omitzero"`
+	CallID  string         `json:"call_id,omitzero"`
+	Status  string         `json:"status,omitzero"`
+	Action  map[string]any `json:"action,omitzero"`
+	Actions []any          `json:"actions,omitempty"`
 
 	PendingSafetyChecks []SafetyCheck `json:"pending_safety_checks,omitempty"`
 }
@@ -424,10 +450,11 @@ type InputShellCall struct {
 // local_shell_call_output. Output is a content list for shell and a plain
 // JSON string for local_shell.
 type InputShellCallOutput struct {
-	ID     string         `json:"id,omitzero"`
-	CallID string         `json:"call_id,omitzero"`
-	Status string         `json:"status,omitzero"`
-	Output jsontext.Value `json:"output,omitzero"`
+	MaxOutputLength *int           `json:"max_output_length,omitzero"`
+	ID              string         `json:"id,omitzero"`
+	CallID          string         `json:"call_id,omitzero"`
+	Status          string         `json:"status,omitzero"`
+	Output          jsontext.Value `json:"output,omitzero"`
 }
 
 // InputApplyPatchCall represents an apply_patch call in the input (for multi-turn)
@@ -564,19 +591,24 @@ type InputFunctionCall struct {
 
 // InputFunctionCallOutput represents a function call output in the input
 type InputFunctionCallOutput struct {
-	CallID string         `json:"call_id,omitzero"`
-	Output []InputContent `json:"output,omitempty"`
+	CallID    string         `json:"call_id,omitzero"`
+	Name      string         `json:"name,omitzero"`
+	Namespace string         `json:"namespace,omitzero"`
+	Output    []InputContent `json:"output,omitempty"`
 }
 
 func (o *InputFunctionCallOutput) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	var wire struct {
-		CallID string      `json:"call_id"`
-		Output inputOutput `json:"output"`
+		CallID    string      `json:"call_id"`
+		Name      string      `json:"name"`
+		Namespace string      `json:"namespace"`
+		Output    inputOutput `json:"output"`
 	}
 	if err := json.UnmarshalDecode(dec, &wire); err != nil {
 		return err
 	}
 	o.CallID = wire.CallID
+	o.Name, o.Namespace = wire.Name, wire.Namespace
 	o.Output = wire.Output
 	return nil
 }
@@ -691,6 +723,8 @@ func (item *InputItem) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		target = &value.InputShellCall
 	case InputItemTypeShellCallOutput, InputItemTypeLocalShellCallOutput:
 		target = &value.InputShellCallOutput
+	case "web_search_call":
+		target = &value.WebSearch
 	case InputItemTypeToolSearchCall:
 		target = &value.InputToolSearchCall
 	case InputItemTypeToolSearchOutput:
@@ -921,7 +955,8 @@ type IncompleteDetails struct {
 }
 
 type ResponseOutput struct {
-	Type ResponseOutputType `json:"type,omitzero"`
+	WebSearch *WebSearchCall
+	Type      ResponseOutputType `json:"type,omitzero"`
 
 	*OutputMessage
 	*FunctionCallOutputItem
@@ -970,6 +1005,8 @@ func (r *ResponseOutput) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		target = &value.ComputerCallItem
 	case ResponseOutputTypeShellCall, ResponseOutputTypeLocalShellCall:
 		target = &value.ShellCallItem
+	case "web_search_call":
+		target = &value.WebSearch
 	case ResponseOutputTypeToolSearchCall:
 		target = &value.ToolSearchCallItem
 	case ResponseOutputTypeToolSearchOutput:
@@ -992,6 +1029,8 @@ func (r *ResponseOutput) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 // discriminator and defaults on the wire do not mutate the caller's item.
 func (r ResponseOutput) MarshalJSONTo(enc *jsontext.Encoder) error {
 	switch r.Type {
+	case "web_search_call":
+		return json.MarshalEncode(enc, r.WebSearch)
 	case ResponseOutputTypeToolSearchOutput:
 		if r.ToolSearchOutputItem == nil {
 			return errors.New("tool-search output requires a payload")
@@ -1031,6 +1070,9 @@ func (r ResponseOutput) MarshalJSONTo(enc *jsontext.Encoder) error {
 		if r.ComputerCallItem != nil {
 			item := *r.ComputerCallItem
 			item.Type = string(r.Type)
+			if item.Action == nil && item.Actions == nil {
+				item.Actions = []any{}
+			}
 			return json.MarshalEncode(enc, item)
 		}
 	case ResponseOutputTypeApplyPatchCall:
@@ -1118,11 +1160,12 @@ func (item ToolSearchCallItem) MarshalJSONTo(enc *jsontext.Encoder) error {
 
 // ComputerCallItem represents a computer use tool call in the output
 type ComputerCallItem struct {
-	ID      string `json:"id"`
-	Type    string `json:"type"` // computer_call
-	CallID  string `json:"call_id"`
-	Status  string `json:"status"`
-	Actions []any  `json:"actions"`
+	ID      string         `json:"id"`
+	Type    string         `json:"type"` // computer_call
+	CallID  string         `json:"call_id"`
+	Status  string         `json:"status"`
+	Action  map[string]any `json:"action,omitzero"`
+	Actions []any          `json:"actions,omitzero"`
 
 	PendingSafetyChecks []SafetyCheck `json:"pending_safety_checks"`
 }

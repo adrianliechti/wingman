@@ -14,6 +14,8 @@ var (
 )
 
 type ScrapeOptions struct {
+	// PublicOnly restricts model-selected URLs on direct HTTP scrapers.
+	PublicOnly bool
 }
 
 type Document struct {

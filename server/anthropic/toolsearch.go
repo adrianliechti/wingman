@@ -3,19 +3,14 @@ package anthropic
 import (
 	"encoding/json/v2"
 	"fmt"
-	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/internal/toolid"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
-// ParseToolSearchResult converts Claude references into the shared catalog.
-// The request's tool declarations supply schemas; references without a catalog
-// can be resolved later at the target provider boundary.
-func ParseToolSearchResult(id string, data []byte, catalog []provider.Tool) (provider.ToolResult, error) {
+func parseToolSearchResult(id string, data []byte) (provider.ToolResult, error) {
 	var content anthropic.BetaToolSearchToolResultBlockContentUnion
 	if err := json.Unmarshal(data, &content); err != nil {
 		return provider.ToolResult{}, err
@@ -27,7 +22,7 @@ func ParseToolSearchResult(id string, data []byte, catalog []provider.Tool) (pro
 		for _, reference := range content.ToolReferences {
 			tools = append(tools, provider.Tool{Name: reference.ToolName})
 		}
-		payload, err := toolsearch.Payload(toolsearch.Resolve(tools, catalog))
+		payload, err := toolsearch.Payload(tools)
 		result.Payload = payload
 		return result, err
 	case "tool_search_tool_result_error":
@@ -40,7 +35,7 @@ func ParseToolSearchResult(id string, data []byte, catalog []provider.Tool) (pro
 	}
 }
 
-func ToolSearchResultContent(result provider.ToolResult) anthropic.BetaToolSearchToolResultBlockParamContentUnion {
+func toolSearchResultContent(result provider.ToolResult) anthropic.BetaToolSearchToolResultBlockParamContentUnion {
 	if result.Status == provider.ToolResultFailed {
 		var detail struct {
 			Code    string `json:"code"`
@@ -61,29 +56,4 @@ func ToolSearchResultContent(result provider.ToolResult) anthropic.BetaToolSearc
 		references = append(references, anthropic.BetaToolReferenceBlockParam{ToolName: tool.Name})
 	}
 	return anthropic.BetaToolSearchToolResultBlockParamContentUnion{OfRequestToolSearchToolSearchResultBlock: &anthropic.BetaToolSearchToolSearchResultBlockParam{ToolReferences: references}}
-}
-
-func toolSearchCallName(call provider.ToolCall, tools []provider.Tool) string {
-	if strings.HasPrefix(call.Name, "tool_search_tool_") {
-		return call.Name
-	}
-	for _, tool := range tools {
-		if tool.Kind == provider.ToolKindToolSearch && strings.Contains(tool.Name, "bm25") {
-			return "tool_search_tool_bm25"
-		}
-	}
-	return "tool_search_tool_regex"
-}
-
-func toolSearchResultBlock(result provider.ToolResult) anthropic.BetaContentBlockParamUnion {
-	return anthropic.BetaContentBlockParamUnion{OfToolSearchToolResult: &anthropic.BetaToolSearchToolResultBlockParam{
-		ToolUseID: toolSearchID(result.ID), Content: ToolSearchResultContent(result),
-	}}
-}
-
-func toolSearchID(id string) string {
-	if strings.HasPrefix(id, "srvtoolu_") {
-		return id
-	}
-	return "srvtoolu_" + strings.ReplaceAll(toolid.Sanitize(id, 119), "-", "_")
 }

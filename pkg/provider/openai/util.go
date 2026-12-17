@@ -53,22 +53,28 @@ func convertError(err error) error {
 	// appear in error.headers or in the message even after HTTP 200 was sent.
 	if streamErr, ok := errors.AsType[*ssestream.StreamError](err); ok {
 		var envelope struct {
-			Error struct {
-				Type    string         `json:"type"`
-				Code    string         `json:"code"`
-				Message string         `json:"message"`
-				Headers jsontext.Value `json:"headers"`
-			} `json:"error"`
+			Error jsontext.Value `json:"error"`
+		}
+		var body struct {
+			Type    string         `json:"type"`
+			Code    string         `json:"code"`
+			Message string         `json:"message"`
+			Headers jsontext.Value `json:"headers"`
 		}
 		_ = json.Unmarshal(streamErr.Event.Data, &envelope)
-
-		body := envelope.Error
+		_ = json.Unmarshal(envelope.Error, &body)
 		if body.Message == "" {
 			body.Message = streamErr.Message
 		}
 
 		// The stream already returned 200; the error's type and code classify it.
-		return newProviderError(body.Type, body.Code, body.Message, 0, parseRetryHeaders(body.Headers), err)
+		upstream := newProviderError(body.Type, body.Code, body.Message, 0, parseRetryHeaders(body.Headers), err)
+		// Preserve fields such as param on early SSE rejections just as
+		// for HTTP errors. Retry headers are transport metadata.
+		if len(body.Headers) == 0 {
+			upstream.RawJSON = string(envelope.Error)
+		}
+		return upstream
 	}
 
 	if apierr, ok := errors.AsType[*openai.Error](err); ok {

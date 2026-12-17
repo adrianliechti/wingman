@@ -1,6 +1,9 @@
 package provider
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // AsyncToolSupport describes when a client can defer a tool result.
 // Schema discovery (Tool.Deferred) is independent of execution.
@@ -41,8 +44,7 @@ func (mode AsyncToolSupport) Validate(tools []Tool, messages []Message) error {
 		if tool.Async == nil {
 			continue
 		}
-		// The freeform text editor is a custom tool with a grammar.
-		if *tool.Async && tool.Kind != ToolKindFunction && tool.Kind != ToolKindCustom && !(tool.Kind == ToolKindTextEditor && tool.Format != nil) {
+		if *tool.Async && tool.Kind != ToolKindFunction && tool.Kind != ToolKindCustom {
 			return fmt.Errorf("async is only supported for client functions and custom tools")
 		}
 		if !*tool.Async && mode == AsyncOnly {
@@ -124,6 +126,15 @@ func validateToolHistory(messages []Message, allowAsync bool, functions map[stri
 			if state.answered && state.turn == turn {
 				return fmt.Errorf("only one result per turn is allowed for tool call %q", result.ID)
 			}
+			// A tool reference must arrive in a single, final result.
+			// A previous running result makes even a completed result late.
+			if result.Status == ToolResultRunning || state.answered {
+				for _, part := range result.Parts {
+					if part.ToolReference != "" {
+						return fmt.Errorf("running or late result for tool call %q cannot contain a tool_reference", result.ID)
+					}
+				}
+			}
 			calls[result.ID] = callState{turn: turn, answered: true, closed: result.Status != ToolResultRunning}
 		}
 	}
@@ -144,6 +155,56 @@ func UnsupportedToolError(t Tool) error {
 		Kind:    ErrorKindInvalidArgument,
 		Message: fmt.Sprintf("Tool '%s' of type '%s' is not supported by this provider.", name, t.Kind),
 	}
+}
+
+// MapToolCalls applies the same conversion to streamed calls and the
+// authoritative output snapshot. The upstream's data remains reusable.
+func (c *Completion) MapToolCalls(visit func(*ToolCall) error) (*Completion, error) {
+	return c.MapToolCallParts(visit, visit)
+}
+
+// MapToolCallParts lets a stream decoder treat complete snapshot calls
+// independently from fragments with the same ID.
+func (c *Completion) MapToolCallParts(delta, snapshot func(*ToolCall) error) (*Completion, error) {
+	mapParts := func(parts []Content, visit func(*ToolCall) error) ([]Content, error) {
+		var changed []Content
+		for i, part := range parts {
+			if part.ToolCall == nil {
+				continue
+			}
+			call := *part.ToolCall
+			if err := visit(&call); err != nil {
+				return nil, err
+			}
+			if call != *part.ToolCall {
+				if changed == nil {
+					changed = slices.Clone(parts)
+				}
+				changed[i].ToolCall = &call
+			}
+		}
+		return changed, nil
+	}
+	if c.Message != nil {
+		parts, err := mapParts(c.Message.Content, delta)
+		if err != nil {
+			return nil, err
+		}
+		if parts != nil {
+			c = new(*c)
+			c.Message = new(*c.Message)
+			c.Message.Content = parts
+		}
+	}
+	parts, err := mapParts(c.Output, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if parts != nil {
+		c = new(*c)
+		c.Output = parts
+	}
+	return c, nil
 }
 
 func FlattenTools(tools []Tool) []Tool {

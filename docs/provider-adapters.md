@@ -1,18 +1,18 @@
 # Provider compatibility
 
-Reviewed on December 12, 2026. This is a contract review of Wingman's upstream adapters. The linked specifications describe provider behavior. The checks below distinguish local tests from live calls.
+Tool routing updated on December 14, 2026. This is a contract review of Wingman's upstream adapters. The linked specifications describe provider behavior. The checks below distinguish local tests from live calls.
 
 ## Switching models
 
-For the widest compatibility, use named functions with JSON object parameters, keep the original call IDs and replay the conversation. The [tool adapter](../pkg/provider/tools/adapter.go) runs after routing, so a failed attempt cannot replace the history used by the next upstream. The application executes the functions.
+For the widest compatibility, use named functions with JSON object parameters, keep the original call IDs and replay the conversation. The [tool adapter](../pkg/provider/tools/adapter.go) runs after routing, so a failed attempt cannot replace the history used by the next upstream. For edits, shell commands, computer actions, waits and custom inputs, Wingman uses [ordinary functions](../API.md#tool-support-by-provider) on every completion backend. The application approves and executes them. Wingman runs [tool discovery](../API.md#tool-search) through an ordinary function across all backends. It keeps deferred schemas local until discovery and can use the default decider for ranking. The same loop executes [web search and fetch](../API.md#hosted-web-search-and-fetch) with the requested capabilities and configured services. The shared adapter aliases computer and browser namespaces before sending them upstream and restores their client names on return.
 
 | Upstream | What changes when routing |
 | --- | --- |
-| [OpenAI Responses](https://developers.openai.com/api/docs/guides/async-tool-calling) | Known GPT-6 Astra models accept async declarations. [Hosted search](https://developers.openai.com/api/docs/guides/tools-tool-search) starts at GPT-5.4. Opaque deployment names use the portable path. |
-| [Anthropic Messages](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools) | Supported models accept running results and a wait tool. [Each call gets one result per turn](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tool-errors). [Hosted search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) starts at Claude 4.5. |
-| [Gemini Interactions](https://ai.google.dev/gemini-api/docs/function-calling) | Functions and results stay paired. Wingman flattens namespaces and presents wait as a function. Google will [redirect Argon requests to Carbon](https://ai.google.dev/gemini-api/docs/deprecations) on December 15, 2026. The live tests target Carbon directly. |
+| [OpenAI Responses](https://developers.openai.com/api/docs/guides/async-tool-calling) | Known GPT-6 Astra models accept async declarations. Applications can declare a synchronous `wait_for_tasks` function. |
+| [Anthropic Messages](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools) | Wingman pairs running and final results with the original call and supplies a regular wait function. Failed results with images carry an explicit error message because Claude requires text for `is_error`. |
+| [Gemini Interactions](https://ai.google.dev/gemini-api/docs/function-calling) | Wingman flattens namespaces and presents wait as a function. After a search result, a new function round needs its own thought signature. Wingman supplies a placeholder if the client drops reasoning. Google will [redirect Argon requests to Carbon](https://ai.google.dev/gemini-api/docs/deprecations) on December 15, 2026. The live tests target Carbon directly. |
 | [Bedrock Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultBlock.html) | Uses the same paired history. Only Nova and Claude 3 and 4 receive a tool result status. Other models receive errors as text. |
-| [xAI](https://docs.x.ai/developers/tools/function-calling) and [Chat Completions](https://developers.openai.com/api/docs/guides/function-calling) | Ordinary functions carry pending work, progress and final outcomes. Hosted discovery becomes an inline catalog. |
+| [xAI](https://docs.x.ai/developers/tools/function-calling) and [Chat Completions](https://developers.openai.com/api/docs/guides/function-calling) | Ordinary functions carry pending work, progress and final outcomes. |
 
 Wingman also sends Responses requests to [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses), [Mistral](https://docs.mistral.ai/inference/conversations/responses), [OpenRouter](https://openrouter.ai/docs/api/reference/responses/overview), [NVIDIA NIM](https://docs.nvidia.com/nim/large-language-models/latest/api-reference.html), [Ollama](https://docs.ollama.com/api/openai-compatibility) and [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/master/tools/server). Support depends on the server version and model. In particular, Mistral documents client functions only, and Ollama Cloud excludes custom tool replay. Use `openai-compatible` for the Chat Completions transport.
 
@@ -36,5 +36,6 @@ The reviewed Go SDKs match the published [OpenAI v4.6.0](https://github.com/open
 ## Verification
 
 - Local protocol and failover tests inspect the outbound requests, including the call IDs, deferred schemas and final outcomes. Run `go test -skip 'Live|Integration' ./pkg/provider/... ./server/... ./test/protocol`.
+- `task test:tools:cross` runs the paid [cross-provider tool comparisons](tool-provider-comparison.md) with OpenAI, Claude and Gemini. It replays pending calls, failed jobs and search histories across providers and checks rejected inputs against native errors.
 - `task test:async` is paid and opt-in. It exercises both client APIs against OpenAI, Claude and Gemini, plus supported realtime sessions. Each case uses synthetic prompts. A missing credential skips that route. Nova Sonic needs AWS credentials capable of SigV4 signing.
 - These tests do not certify every model or deployment. To qualify a failover pair, repeat a representative tool workflow on both models and verify that the client can use the same transcript after switching.

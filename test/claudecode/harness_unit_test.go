@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"reflect"
 	"strings"
 	"sync"
@@ -100,11 +99,25 @@ func TestValidateStream(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(tools, map[string]string{"tool_1": "Read"}) {
 		t.Fatalf("valid tool stream rejected: %v, %v", tools, err)
 	}
+	hosted := strings.NewReplacer(`"type":"tool_use"`, `"type":"server_tool_use"`, `"name":"Read"`, `"name":"web_search"`).Replace(toolStream)
+	result := `event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"tool_1","content":[]}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+`
+	paired := strings.Replace(hosted, "event: message_delta", result+"event: message_delta", 1)
 	for _, tc := range []struct {
 		name, stream string
 		valid        bool
 	}{
 		{"text", textStream, true},
+		{"hosted_search", paired, true},
+		{"missing_search_result", hosted, false},
+		{"mismatched_search_result", strings.Replace(paired, `"tool_use_id":"tool_1"`, `"tool_use_id":"other"`, 1), false},
+		{"wrong_search_result_kind", strings.Replace(paired, "web_search_tool_result", "web_fetch_tool_result", 1), false},
+		{"wrong_tool_stop", strings.Replace(toolStream, `"stop_reason":"tool_use"`, `"stop_reason":"end_turn"`, 1), false},
 		{"missing_stop", strings.Split(textStream, "event: message_stop")[0], false},
 		{"duplicate_start", textStream + textStream, false},
 		{"missing_usage", strings.Replace(textStream, `"output_tokens":5`, `"other":5`, 1), false},
@@ -125,10 +138,7 @@ func TestValidateStream(t *testing.T) {
 // Exercise the installed CLI and subprocess flags against a local scripted
 // API. This test never calls a paid provider; it skips if Claude is absent.
 func TestClaudeCodeOffline(t *testing.T) {
-	binary, err := exec.LookPath("claude")
-	if err != nil {
-		t.Skip("Claude Code is not installed")
-	}
+	binary := claudeBinary(t, false)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.URL.Path != "/v1/messages" {
 			http.NotFound(w, req)

@@ -148,14 +148,14 @@ func TestGPT6AstraResponsesFeaturesRoundTrip(t *testing.T) {
 			Role: provider.MessageRoleAssistant,
 			Content: []provider.Content{
 				provider.ToolCallContent(provider.ToolCall{ID: "call_fn", Async: true, Name: "lookup", Arguments: `{}`}),
-				provider.ToolCallContent(provider.ToolCall{ID: "call_custom", Async: true, Kind: provider.ToolKindCustom, Name: "query", Arguments: "select 1"}),
+				provider.ToolCallContent(provider.ToolCall{ID: "call_query", Async: true, Name: "query", Arguments: `{"input":"select 1"}`}),
 			},
 		},
 	}
 
 	req, err := responder.convertResponsesRequest(messages, &provider.CompleteOptions{Tools: []provider.Tool{
 		{Name: "lookup", Async: &async, Parameters: map[string]any{"type": "object"}},
-		{Name: "query", Kind: provider.ToolKindCustom, Async: &async},
+		{Name: "query", Async: &async},
 	}})
 	if err != nil {
 		t.Fatalf("convert: %v", err)
@@ -270,13 +270,6 @@ func TestResponseToolCallAsyncUnmarshal(t *testing.T) {
 		t.Fatal("expected async=true on function_call")
 	}
 
-	var customCall responses.ResponseCustomToolCall
-	if err := json.Unmarshal([]byte(`{"type":"custom_tool_call","call_id":"c2","name":"custom","input":"x","async":true}`), &customCall); err != nil {
-		t.Fatal(err)
-	}
-	if !customCall.Async {
-		t.Fatal("expected async=true on custom_tool_call")
-	}
 }
 
 // TestConvertResponsesRequest_ReasoningMax verifies effort "max" (GPT-5.6+,

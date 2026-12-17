@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/computeruse"
+	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
 	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
@@ -33,6 +35,9 @@ func toToolOptions(v *ToolChoice) *provider.ToolOptions {
 		choice = provider.ToolChoiceAny
 	}
 
+	if v.Hosted != nil && v.Hosted.Type == string(ToolTypeComputerPreview) {
+		return &provider.ToolOptions{Choice: provider.ToolChoiceAny, Allowed: []string{computeruse.Name}}
+	}
 	var allowed []string
 
 	for _, t := range v.AllowedTools {
@@ -57,9 +62,9 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 	var pendingReasoning []provider.Content
 	var pendingCalls []provider.Content
 	var pendingResults []provider.Content
-	var searchCallID string
-
-	kindByCallID := make(map[string]provider.ToolKind)
+	var hostedSearchIDs []string
+	var implicitNamespaces map[string]bool
+	var localShellIDs map[string]string
 
 	flushCalls := func() {
 		if len(pendingCalls) == 0 && len(pendingReasoning) == 0 {
@@ -254,12 +259,18 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			flushResults()
 
 			call := item.InputFunctionCall
+			// Responses gives loaded top-level functions an implicit
+			// namespace. Other backends would flatten lookup into lookup_lookup.
+			namespace := call.Namespace
+			if namespace == call.Name && implicitNamespaces[call.Name] {
+				namespace = ""
+			}
 
 			pendingCalls = append(pendingCalls, provider.ToolCallContent(provider.ToolCall{
 				ID:        call.CallID,
 				Async:     call.Async,
 				Name:      call.Name,
-				Namespace: call.Namespace,
+				Namespace: namespace,
 				Arguments: call.Arguments,
 			}))
 
@@ -271,6 +282,12 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			flushCalls()
 
 			output := item.InputFunctionCallOutput
+			if output.CallID == "" && output.Name == "" {
+				return nil, &shared.Error{
+					Param:   "input",
+					Message: "A function call output without a call_id requires a name.",
+				}
+			}
 
 			parts, err := toParts(output.Output)
 			if err != nil {
@@ -278,8 +295,10 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			}
 
 			pendingResults = append(pendingResults, provider.ToolResultContent(provider.ToolResult{
-				ID:    output.CallID,
-				Parts: parts,
+				ID:        output.CallID,
+				Name:      output.Name,
+				Namespace: output.Namespace,
+				Parts:     parts,
 			}))
 
 		case InputItemTypeApplyPatchCall:
@@ -328,30 +347,13 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 
 			call := item.InputCustomToolCall
 
-			kind := provider.ToolKindCustom
-			name := call.Name
-			args := call.Input
-
-			// only the top-level Codex patch tool; a namespaced tool that
-			// happens to be called apply_patch is an ordinary custom tool
-			if call.Name == texteditor.NameApplyPatch && call.Namespace == "" {
-				kind = provider.ToolKindTextEditor
-
-				// multi-file envelopes keep their raw form — only the freeform
-				// representation can express them
-				if ops := texteditor.ParseEnvelopeOperations(call.Input); len(ops) == 1 {
-					args = ops[0].Args()
-				}
-			}
-
-			kindByCallID[call.CallID] = kind
 			pendingCalls = append(pendingCalls, provider.ToolCallContent(provider.ToolCall{
 				ID:        call.CallID,
 				Async:     call.Async,
-				Kind:      kind,
-				Name:      name,
+				Kind:      provider.ToolKindCustom,
+				Name:      call.Name,
 				Namespace: call.Namespace,
-				Arguments: args,
+				Arguments: call.Input,
 			}))
 
 		case InputItemTypeCustomToolCallOutput:
@@ -368,16 +370,23 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 				return nil, err
 			}
 
-			kind := kindByCallID[output.CallID]
-			if kind == "" {
-				kind = provider.ToolKindCustom
-			}
-			pendingResults = append(pendingResults, provider.ToolResultContent(provider.ToolResult{
+			result := provider.ToolResult{
 				ID:    output.CallID,
-				Kind:  kind,
+				Kind:  provider.ToolKindCustom,
 				Parts: parts,
-			}))
+			}
+			if output.Status == "failed" || output.Status == "incomplete" {
+				result.Status = provider.ToolResultFailed
+			}
+			pendingResults = append(pendingResults, provider.ToolResultContent(result))
 
+		case "web_search_call":
+			flushCalls()
+			flushResults()
+			if item.WebSearch != nil {
+				action, _ := json.Marshal(item.WebSearch.Action, json.Deterministic(true))
+				result = append(result, provider.AssistantMessage("[web_search "+item.WebSearch.Status+"] "+string(action)))
+			}
 		case InputItemTypeComputerCall:
 			if item.InputComputerCall == nil {
 				continue
@@ -386,12 +395,16 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			flushResults()
 
 			call := item.InputComputerCall
+			args, err := toComputerCallArgs(i, call)
+			if err != nil {
+				return nil, err
+			}
 
 			pendingCalls = append(pendingCalls, provider.ToolCallContent(provider.ToolCall{
 				ID:        call.CallID,
 				Kind:      provider.ToolKindComputer,
 				Name:      computeruse.Name,
-				Arguments: toComputerCallArgs(call.CallID, call.Actions, call.PendingSafetyChecks),
+				Arguments: args,
 			}))
 
 		case InputItemTypeComputerCallOutput:
@@ -413,6 +426,9 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 				Parts: parts,
 			}
 
+			if output.Status == "failed" || output.Status == "incomplete" {
+				result.Status = provider.ToolResultFailed
+			}
 			if len(output.AcknowledgedSafetyChecks) > 0 {
 				result.Payload, _ = json.Marshal(output.AcknowledgedSafetyChecks)
 			}
@@ -431,10 +447,16 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			name := shell.NameShell
 			if item.Type == InputItemTypeLocalShellCall {
 				name = shell.NameLocalShell
+				if call.ID != "" && call.CallID != "" {
+					if localShellIDs == nil {
+						localShellIDs = make(map[string]string)
+					}
+					localShellIDs[call.ID] = call.CallID
+				}
 			}
 
 			pendingCalls = append(pendingCalls, provider.ToolCallContent(provider.ToolCall{
-				ID:        call.CallID,
+				ID:        cmp.Or(call.CallID, call.ID),
 				Kind:      provider.ToolKindShell,
 				Name:      name,
 				Arguments: string(call.Action),
@@ -449,30 +471,43 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 
 			output := item.InputShellCallOutput
 
-			callID := output.CallID
-			if callID == "" {
-				// local_shell_call_output may carry the call id as `id`
-				callID = output.ID
+			result := provider.ToolResult{ID: cmp.Or(output.CallID, output.ID), Kind: provider.ToolKindShell}
+			if output.Status == "failed" || output.Status == "incomplete" {
+				result.Status = provider.ToolResultFailed
 			}
-
-			text := string(output.Output)
-
-			var plain string
-			if err := json.Unmarshal(output.Output, &plain); err == nil {
-				text = plain
+			var text string
+			if item.Type == InputItemTypeLocalShellCallOutput {
+				result.ID = cmp.Or(output.CallID, localShellIDs[output.ID], output.ID)
+				if output.Output.Kind() != '"' || json.Unmarshal(output.Output, &text) != nil {
+					return nil, fmt.Errorf("local_shell_call_output requires text output")
+				}
+			} else {
+				// Keep each stdout, stderr and outcome together in the function result.
+				var chunks []struct {
+					Outcome struct {
+						Type     string `json:"type"`
+						ExitCode int    `json:"exit_code"`
+					} `json:"outcome"`
+				}
+				if output.Output.Kind() != '[' || json.Unmarshal(output.Output, &chunks) != nil {
+					return nil, fmt.Errorf("shell_call_output requires an output array")
+				}
+				for _, c := range chunks {
+					if c.Outcome.Type == "timeout" || c.Outcome.ExitCode != 0 {
+						result.Status = provider.ToolResultFailed
+					}
+				}
+				data, err := json.Marshal(struct {
+					Output          jsontext.Value `json:"output"`
+					MaxOutputLength *int           `json:"max_output_length,omitzero"`
+				}{output.Output, output.MaxOutputLength})
+				if err != nil {
+					return nil, err
+				}
+				text = string(data)
 			}
-
-			payload, _ := json.Marshal(map[string]any{
-				"type":   string(item.Type),
-				"output": jsontext.Value(output.Output),
-			})
-
-			pendingResults = append(pendingResults, provider.ToolResultContent(provider.ToolResult{
-				ID:      callID,
-				Kind:    provider.ToolKindShell,
-				Parts:   []provider.Part{{Text: shell.OutputText(text)}},
-				Payload: payload,
-			}))
+			result.Parts = []provider.Part{{Text: text}}
+			pendingResults = append(pendingResults, provider.ToolResultContent(result))
 
 		case InputItemTypeToolSearchCall:
 			if item.InputToolSearchCall == nil {
@@ -482,14 +517,15 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 			flushResults()
 
 			call := item.InputToolSearchCall
-			searchCallID = call.CallID
+			searchCallID := call.CallID
 			if searchCallID == "" {
-				// Our output item ID prefixes the shared call ID. Recover it
-				// when hosted call_id is null so Claude's signed replay is stable.
+				// Hosted calls have a null call_id. Retain their order when
+				// several searches run before the first result.
 				searchCallID = strings.TrimPrefix(call.ID, "tsc_")
 				if searchCallID == "" {
 					searchCallID = fmt.Sprintf("search_%d", i)
 				}
+				hostedSearchIDs = append(hostedSearchIDs, searchCallID)
 			}
 
 			pendingCalls = append(pendingCalls, provider.ToolCallContent(provider.ToolCall{
@@ -509,11 +545,19 @@ func toMessages(items []InputItem, instructions string) ([]provider.Message, err
 
 			output := item.InputToolSearchOutput
 			id := output.CallID
-			if id == "" {
-				id = searchCallID
+			if id == "" && len(hostedSearchIDs) > 0 {
+				id, hostedSearchIDs = hostedSearchIDs[0], hostedSearchIDs[1:]
 			}
 
 			result := toolsearch.Result(id, output.Execution, output.Status, output.Tools)
+			for _, loaded := range toolsearch.Tools(result.Payload) {
+				if len(loaded.Tools) == 0 {
+					if implicitNamespaces == nil {
+						implicitNamespaces = map[string]bool{}
+					}
+					implicitNamespaces[loaded.Name] = true
+				}
+			}
 			pendingResults = append(pendingResults, provider.ToolResultContent(result))
 
 		case InputItemTypeCompactionTrigger:
@@ -555,7 +599,7 @@ func supportedToolType(toolType ToolType) bool {
 	case ToolTypeFunction,
 		ToolTypeCustom,
 		ToolTypeApplyPatch,
-		ToolTypeComputer,
+		ToolTypeComputer, ToolTypeComputerPreview,
 		ToolTypeShell,
 		ToolTypeLocalShell,
 		ToolTypeNamespace,
@@ -618,7 +662,7 @@ func toTools(tools []Tool) ([]provider.Tool, error) {
 			converted := clientTool(t)
 			// Codex's top-level freeform patch tool keeps its grammar.
 			if t.Type == ToolTypeCustom && t.Name == texteditor.NameApplyPatch {
-				converted.Kind = provider.ToolKindTextEditor
+				converted.Description = texteditor.FreeformDescription
 			}
 			result = append(result, converted)
 
@@ -628,39 +672,54 @@ func toTools(tools []Tool) ([]provider.Tool, error) {
 				Kind: provider.ToolKindTextEditor,
 			})
 
-		case ToolTypeComputer:
+		case ToolTypeComputer, ToolTypeComputerPreview:
+			dialect := computeruse.DialectOpenAI
+			if t.Type == ToolTypeComputerPreview {
+				dialect = computeruse.DialectOpenAIPreview
+			}
+			for _, seen := range result {
+				if seen.Kind == provider.ToolKindComputer {
+					return nil, &shared.Error{Param: fmt.Sprintf("tools[%d]", i), Code: "invalid_value", Message: "Declare only one computer tool."}
+				}
+			}
+			environment, ok := t.Environment.(string)
+			if !ok && t.Environment != nil {
+				return nil, &shared.Error{Param: fmt.Sprintf("tools[%d].environment", i), Code: "invalid_value", Message: "Expected a computer environment name."}
+			}
 			result = append(result, provider.Tool{
 				Name:    computeruse.Name,
 				Kind:    provider.ToolKindComputer,
-				Dialect: computeruse.DialectOpenAI,
+				Dialect: dialect,
 				Display: &provider.Display{
 					Width:       t.DisplayWidth,
 					Height:      t.DisplayHeight,
-					Environment: t.Environment,
+					Environment: environment,
 				},
 			})
 
-		case ToolTypeShell:
-			result = append(result, provider.Tool{
-				Name: shell.NameShell,
-				Kind: provider.ToolKindShell,
-			})
-
-		case ToolTypeLocalShell:
-			result = append(result, provider.Tool{
-				Name: shell.NameLocalShell,
-				Kind: provider.ToolKindShell,
-			})
+		case ToolTypeShell, ToolTypeLocalShell:
+			if t.Environment != nil {
+				env, _ := t.Environment.(map[string]any)
+				if t.Type != ToolTypeShell || env["type"] != "local" || len(env) != 1 {
+					return nil, &shared.Error{Param: fmt.Sprintf("tools[%d].environment", i), Code: "invalid_value", Message: "Only client-executed shell tools with a local environment are supported."}
+				}
+			}
+			result = append(result, provider.Tool{Name: string(t.Type), Kind: provider.ToolKindShell})
 
 		case ToolTypeToolSearch:
+			if t.Execution != "" && t.Execution != "server" && t.Execution != "client" {
+				return nil, &shared.Error{
+					Param: fmt.Sprintf("tools[%d].execution", i), Code: "invalid_value",
+					Message: "Tool search execution must be 'server' or 'client'.",
+				}
+			}
 			search := provider.Tool{
 				Kind:        provider.ToolKindToolSearch,
 				Description: t.Description,
 				Execution:   t.Execution,
 			}
 
-			// hosted tool_search takes no schema — only normalize what the
-			// client provided, or the upstream rejects the fabricated one
+			// Client-executed searches can supply their own schema.
 			if len(t.Parameters) > 0 {
 				search.Parameters = tool.NormalizeSchema(t.Parameters)
 			}
@@ -690,11 +749,8 @@ func toTools(tools []Tool) ([]provider.Tool, error) {
 				Tools:       children,
 			})
 
-		case ToolTypeWebSearch:
-			// web_search is hosted by OpenAI and is unavailable on BYOK
-			// backends such as Azure. Codex advertises it even when using a
-			// custom provider, so accept and omit it instead of rejecting the
-			// entire request.
+		case ToolTypeWebSearch, "web_search_preview":
+			// The handler resolves configured services after parsing client tools.
 			continue
 
 		default:
@@ -708,48 +764,29 @@ func toTools(tools []Tool) ([]provider.Tool, error) {
 	return result, nil
 }
 
-// outputKind picks the wire-format wrapper for a tool call by name, using
-// the request's original tool definitions. Calls returning under the
-// Anthropic str_replace_based_edit_tool name are mapped to whichever
-// apply_patch flavor the client originally registered.
+// Only wrap the exact tool the client declared. An unrelated function
+// can have the same name as another protocol's built-in tool.
 func outputKind(name string, tools []Tool) provider.ToolKind {
-	const strReplaceAlias = "str_replace_based_edit_tool"
-	applyPatchAlias := name == "apply_patch" || name == strReplaceAlias
-
 	for _, t := range tools {
 		switch t.Type {
 		case ToolTypeApplyPatch:
-			if applyPatchAlias {
+			if name == texteditor.NameApplyPatch {
 				return provider.ToolKindTextEditor
 			}
 		case ToolTypeCustom:
-			if t.Name == name || (t.Name == "apply_patch" && name == strReplaceAlias) {
+			if t.Name == name {
 				return provider.ToolKindCustom
 			}
-		case ToolTypeComputer:
+		case ToolTypeComputer, ToolTypeComputerPreview:
 			if name == "computer" {
 				return provider.ToolKindComputer
 			}
 		case ToolTypeShell, ToolTypeLocalShell:
-			if name == shell.NameShell || name == shell.NameLocalShell || name == shell.NameBash {
+			if name == string(t.Type) {
 				return provider.ToolKindShell
-			}
-		case ToolTypeToolSearch:
-			if name == "tool_search" {
-				return provider.ToolKindToolSearch
 			}
 		case ToolTypeFunction:
 			if t.Name == name {
-				return provider.ToolKindFunction
-			}
-		case ToolTypeNamespace:
-			for _, inner := range t.Tools {
-				if inner.Name != name {
-					continue
-				}
-				if inner.Type == ToolTypeCustom {
-					return provider.ToolKindCustom
-				}
 				return provider.ToolKindFunction
 			}
 		}
@@ -758,19 +795,81 @@ func outputKind(name string, tools []Tool) provider.ToolKind {
 	return provider.ToolKindFunction
 }
 
-// isApplyPatchToolCall returns true if the tool call is an apply_patch or
-// text_editor call. Namespaced calls are ordinary custom/function tools that
-// merely share the name.
 func isApplyPatchToolCall(call provider.ToolCall) bool {
-	if call.Namespace != "" {
-		return false
-	}
-
-	return call.Name == texteditor.NameApplyPatch || call.Name == texteditor.NameTextEditor
+	return call.Namespace == "" && call.Name == texteditor.NameApplyPatch
 }
 
-// toolCallToApplyPatchCall converts a ToolCall (from apply_patch or str_replace_based_edit_tool)
-// to an ApplyPatchCallItem for the OpenAI responses API.
+// Check the full batch before output_item.done makes any client action executable.
+// A function schema cannot require diff for updates and omit it for deletes.
+// A truncated response still checks every call it marks completed.
+func (o responseOutputOptions) finish(acc *StreamingAccumulator) error {
+	switch acc.status {
+	case "", provider.CompletionStatusCompleted, provider.CompletionStatusIncomplete:
+		for _, call := range acc.toolCalls {
+			if acc.toolCallIncomplete(call.ID) {
+				continue
+			}
+			if err := o.validateCall(call.ToolCall); err != nil {
+				return err
+			}
+		}
+		for _, part := range acc.output {
+			if part.ToolCall == nil || acc.toolCallIncomplete(part.ToolCall.ID) {
+				continue
+			}
+			if err := o.validateCall(*part.ToolCall); err != nil {
+				return err
+			}
+		}
+	}
+	return acc.Complete()
+}
+
+func (o responseOutputOptions) validateCall(call provider.ToolCall) error {
+	kind := o.kind(call.Kind, call.Name, call.Namespace)
+	if kind == provider.ToolKindToolSearch && !jsontext.Value(call.Arguments).IsValid() {
+		return provider.InvalidResponse("invalid tool search arguments")
+	}
+	if kind == provider.ToolKindComputer {
+		if o.previewComputer() {
+			return computeruse.Validate(computeruse.DialectOpenAIPreview, call.Arguments)
+		}
+		return computeruse.Validate(computeruse.DialectOpenAI, call.Arguments)
+	}
+	if kind == provider.ToolKindShell {
+		_, err := shell.Action(call.Name, call.Arguments)
+		return err
+	}
+	if !isApplyPatchToolCall(call) {
+		return nil
+	}
+	switch kind {
+	case provider.ToolKindTextEditor:
+		op := toolCallToApplyPatchCall(call, "completed").Operation
+		if op.Path == "" {
+			return provider.InvalidResponse("missing apply_patch path")
+		}
+		switch op.Type {
+		case "create_file", "update_file":
+			if op.Diff == "" {
+				return provider.InvalidResponse("missing apply_patch diff")
+			}
+		case "delete_file":
+			if op.Diff != "" {
+				return provider.InvalidResponse("unexpected diff on delete_file")
+			}
+		default:
+			return provider.InvalidResponse("unknown apply_patch operation")
+		}
+	case provider.ToolKindCustom:
+		input := strings.TrimSpace(toolCallToCustomToolCall(call, "completed").Input)
+		if !strings.HasPrefix(input, "*** Begin Patch\n") || !strings.HasSuffix(input, "\n*** End Patch") {
+			return provider.InvalidResponse("invalid apply_patch envelope")
+		}
+	}
+	return nil
+}
+
 func toolCallToApplyPatchCall(call provider.ToolCall, status string) *ApplyPatchCallItem {
 	item := &ApplyPatchCallItem{
 		ID:     "apc_" + call.ID,
@@ -779,22 +878,9 @@ func toolCallToApplyPatchCall(call provider.ToolCall, status string) *ApplyPatch
 		Status: status,
 	}
 
-	var op texteditor.Operation
-
-	switch {
-	case call.Name == texteditor.NameTextEditor:
-		// Cross-dialect fallback (e.g. mixed histories): convert text_editor
-		// commands to the closest apply_patch operation
-		op = texteditor.ParseInput(call.Arguments).Operation()
-
-	case texteditor.IsEnvelope(call.Arguments):
-		// Freeform envelope surfacing through a typed apply_patch client —
-		// single-op best effort; the typed item cannot express multiple files
+	op := texteditor.ParseOperation(call.Arguments)
+	if texteditor.IsEnvelope(call.Arguments) {
 		op = texteditor.ParseEnvelope(call.Arguments)
-
-	default:
-		// Native OpenAI format: arguments are {type, path, diff}
-		op = texteditor.ParseOperation(call.Arguments)
 	}
 
 	item.Operation = &ApplyPatchOperation{
@@ -806,17 +892,23 @@ func toolCallToApplyPatchCall(call provider.ToolCall, status string) *ApplyPatch
 	return item
 }
 
-// toolCallToCustomToolCall wraps a ToolCall as a custom_tool_call item.
-// apply_patch calls are re-encoded as the *** Begin Patch envelope Codex's
-// grammar requires; other tools pass their arguments through as raw input.
+// Freeform edits use one JSON string upstream. Keep the raw patch on the
+// client wire, including any partial input when generation was interrupted.
 func toolCallToCustomToolCall(call provider.ToolCall, status string) *CustomToolCallItem {
 	if isApplyPatchToolCall(call) {
 		input := call.Arguments
-
-		// already an envelope when the upstream ran the freeform tool natively
 		if !texteditor.IsEnvelope(input) {
-			op := toolCallToApplyPatchCall(call, status).Operation
-			input = texteditor.Operation{Type: op.Type, Path: op.Path, Diff: op.Diff}.Envelope()
+			args := strings.TrimSpace(input)
+			if patch, ok := custom.UnwrapPartial(args); ok {
+				input = patch
+			} else {
+				// Older in-process completers may return a typed operation.
+				op := toolCallToApplyPatchCall(call, status).Operation
+				input = ""
+				if op.Type != "" && op.Path != "" {
+					input = texteditor.Operation{Type: op.Type, Path: op.Path, Diff: op.Diff}.Envelope()
+				}
+			}
 		}
 
 		return &CustomToolCallItem{
@@ -842,27 +934,43 @@ func toolCallToCustomToolCall(call provider.ToolCall, status string) *CustomTool
 	}
 }
 
-// toComputerCallArgs encodes a computer call in the canonical
-// {call_id, actions, pending_safety_checks} form.
-func toComputerCallArgs(callID string, actions []any, checks []SafetyCheck) string {
-	c := computeruse.Call{CallID: callID}
-
-	for _, a := range actions {
-		if action, ok := a.(map[string]any); ok {
-			c.Actions = append(c.Actions, action)
+// The ID travels on the call. Keep the original action order in the
+// arguments and reject a malformed batch instead of replaying a subset.
+func toComputerCallArgs(index int, call *InputComputerCall) (string, error) {
+	var c computeruse.Call
+	if call.Action != nil {
+		if call.Actions != nil {
+			return "", &shared.Error{Param: fmt.Sprintf("input[%d]", index), Message: "Expected either action or actions."}
 		}
+		c.Actions = []map[string]any{call.Action}
 	}
-
-	for _, check := range checks {
+	for i, raw := range call.Actions {
+		action, ok := raw.(map[string]any)
+		if !ok {
+			return "", &shared.Error{
+				Param:   fmt.Sprintf("input[%d].actions[%d]", index, i),
+				Message: "Expected a computer action object.",
+			}
+		}
+		c.Actions = append(c.Actions, action)
+	}
+	for _, check := range call.PendingSafetyChecks {
 		c.PendingSafetyChecks = append(c.PendingSafetyChecks, computeruse.SafetyCheck(check))
 	}
-
-	return c.Args()
+	return c.Args(), nil
 }
 
-// toolCallToComputerCall converts a computer ToolCall of either dialect to a
-// computer_call item for the OpenAI responses API.
-func toolCallToComputerCall(call provider.ToolCall, status string) *ComputerCallItem {
+// Keep the full batch in its original order.
+func (o responseOutputOptions) previewComputer() bool {
+	for _, t := range o.Tools {
+		if t.Type == ToolTypeComputerPreview {
+			return true
+		}
+	}
+	return false
+}
+
+func (o responseOutputOptions) computerCall(call provider.ToolCall, status string) *ComputerCallItem {
 	item := &ComputerCallItem{
 		ID:     "cu_" + call.ID,
 		Type:   "computer_call",
@@ -875,8 +983,15 @@ func toolCallToComputerCall(call provider.ToolCall, status string) *ComputerCall
 
 	c := computeruse.ParseCall(call.Arguments)
 
-	for _, action := range c.Actions {
-		item.Actions = append(item.Actions, action)
+	if o.previewComputer() {
+		item.Actions = nil
+		if len(c.Actions) == 1 {
+			item.Action = c.Actions[0]
+		}
+	} else {
+		for _, action := range c.Actions {
+			item.Actions = append(item.Actions, action)
+		}
 	}
 
 	for _, check := range c.PendingSafetyChecks {
@@ -886,15 +1001,10 @@ func toolCallToComputerCall(call provider.ToolCall, status string) *ComputerCall
 	return item
 }
 
-// shellOutputType picks the shell_call or local_shell_call wire item type by
-// the dialect the client originally registered.
-func shellOutputType(tools []Tool) ResponseOutputType {
-	for _, t := range tools {
-		if t.Type == ToolTypeLocalShell {
-			return ResponseOutputTypeLocalShellCall
-		}
+func shellOutputType(name string) ResponseOutputType {
+	if name == shell.NameLocalShell {
+		return ResponseOutputTypeLocalShellCall
 	}
-
 	return ResponseOutputTypeShellCall
 }
 
@@ -906,15 +1016,14 @@ var shellLocalEnvironment = jsontext.Value(`{"type":"local"}`)
 // not yet known (output_item.added) or were lost to truncation.
 func emptyShellAction(itemType ResponseOutputType) jsontext.Value {
 	if itemType == ResponseOutputTypeLocalShellCall {
-		return jsontext.Value(`{"type":"exec","command":[]}`)
+		return jsontext.Value(`{"type":"exec","command":[],"env":{}}`)
 	}
 
 	return jsontext.Value(`{"commands":[]}`)
 }
 
-// toolCallToShellCall converts a shell ToolCall of any dialect to a
-// shell_call or local_shell_call item for the OpenAI responses API.
-func toolCallToShellCall(call provider.ToolCall, status string, itemType ResponseOutputType) *ShellCallItem {
+func toolCallToShellCall(call provider.ToolCall, status string) *ShellCallItem {
+	itemType := shellOutputType(call.Name)
 	item := &ShellCallItem{
 		ID:     "sh_" + call.ID,
 		Type:   string(itemType),
@@ -922,19 +1031,13 @@ func toolCallToShellCall(call provider.ToolCall, status string, itemType Respons
 		Status: status,
 	}
 
-	var action map[string]any
-
-	if itemType == ResponseOutputTypeLocalShellCall {
-		action = shell.LocalShellAction(call.Arguments)
-	} else {
-		action = shell.ShellAction(call.Arguments)
+	if itemType == ResponseOutputTypeShellCall {
 		item.Environment = shellLocalEnvironment
 	}
-
-	if action == nil {
-		item.Action = emptyShellAction(itemType)
-	} else {
+	if action, err := shell.Action(call.Name, call.Arguments); err == nil {
 		item.Action, _ = json.Marshal(action)
+	} else {
+		item.Action = emptyShellAction(itemType)
 	}
 
 	return item
@@ -952,7 +1055,8 @@ func toolCallToToolSearchCall(call provider.ToolCall, status string) *ToolSearch
 	if item.Execution == "" {
 		item.Execution = "server"
 	}
-	if call.Arguments != "" {
+	// Truncated arguments cannot be embedded in the item.
+	if jsontext.Value(call.Arguments).IsValid() {
 		item.Arguments = jsontext.Value(call.Arguments)
 	}
 	return item

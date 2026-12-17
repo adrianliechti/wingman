@@ -1,83 +1,34 @@
 package openai
 
 import (
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"fmt"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/shell"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/texteditor"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/toolsearch"
 	"github.com/openai/openai-go/v4/responses"
 )
 
-// A server-side tool search result can omit its call ID.
-type responseToolDecoder struct{ searchCallID string }
-
-func (d *responseToolDecoder) decode(item any, responseID string, index int64) (provider.Content, error) {
-	switch item := item.(type) {
-	case responses.ResponseFunctionToolCall:
-		return provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Name: item.Name, Namespace: item.Namespace, Async: item.Async, Arguments: item.Arguments}), nil
-	case responses.ResponseCustomToolCall:
-		return provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Kind: provider.ToolKindCustom, Name: item.Name, Namespace: item.Namespace, Async: item.Async, Arguments: item.Input}), nil
-	case responses.ResponseApplyPatchToolCall:
-		args := (texteditor.Operation{Type: item.Operation.Type, Path: item.Operation.Path, Diff: item.Operation.Diff}).Args()
-		return provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Kind: provider.ToolKindTextEditor, Name: "apply_patch", Arguments: args}), nil
-
-	case responses.ResponseComputerToolCall:
-		args, _ := json.Marshal(computerCallToArgs(item), json.Deterministic(true))
-		return provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Kind: provider.ToolKindComputer, Name: "computer", Arguments: string(args)}), nil
-
-	case responses.ResponseFunctionShellToolCall:
-		return provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Kind: provider.ToolKindShell, Name: shell.NameShell, Arguments: item.Action.RawJSON()}), nil
-
-	case responses.ResponseOutputItemLocalShellCall:
-		return provider.ToolCallContent(provider.ToolCall{ID: item.CallID, Kind: provider.ToolKindShell, Name: shell.NameLocalShell, Arguments: item.Action.RawJSON()}), nil
-
-	case responses.ResponseToolSearchCall:
-		d.searchCallID = item.CallID
-		if d.searchCallID == "" {
-			d.searchCallID = item.ID
-			if d.searchCallID == "" {
-				d.searchCallID = fmt.Sprintf("search_%s_%d", responseID, index)
+// Responses can omit the default "functions" namespace on output. Restore
+// it before decoding custom inputs, but never shadow a top-level function.
+func defaultNamespaceTools(tools []provider.Tool) map[string]bool {
+	var names map[string]bool
+	for _, tool := range tools {
+		if tool.Name == "functions" && len(tool.Tools) > 0 {
+			if names == nil {
+				names = make(map[string]bool)
+			}
+			for _, child := range tool.Tools {
+				names[child.Name] = true
 			}
 		}
-		var raw struct {
-			Arguments jsontext.Value `json:"arguments"`
-		}
-		if err := json.Unmarshal([]byte(item.RawJSON()), &raw); err != nil {
-			return provider.Content{}, err
-		}
-		args := raw.Arguments
-		if len(args) == 0 {
-			args = jsontext.Value("null")
-		}
-		return provider.ToolCallContent(provider.ToolCall{
-			ID:        d.searchCallID,
-			Kind:      provider.ToolKindToolSearch,
-			Name:      "tool_search",
-			Execution: string(item.Execution),
-			Arguments: string(args),
-		}), nil
-	case responses.ResponseToolSearchOutputItem:
-		id := item.CallID
-		if id == "" {
-			id = d.searchCallID
-		}
-		var raw struct {
-			Tools jsontext.Value `json:"tools"`
-		}
-		if err := json.Unmarshal([]byte(item.RawJSON()), &raw); err != nil {
-			return provider.Content{}, err
-		}
-		payload := raw.Tools
-		if len(payload) == 0 || string(payload) == "null" {
-			payload = jsontext.Value("[]")
-		}
-		return provider.ToolResultContent(toolsearch.Result(id, string(item.Execution), string(item.Status), payload)), nil
 	}
-	return provider.Content{}, nil
+	if names != nil {
+		for _, tool := range tools {
+			if len(tool.Tools) == 0 {
+				delete(names, tool.Name)
+			}
+		}
+	}
+	return names
 }
 
 // Completed items retain their stream positions when a lifecycle snapshot
@@ -86,19 +37,57 @@ type responseItemKey struct{ kind, id, callID string }
 
 func itemKey(item responses.ResponseOutputItemUnion) responseItemKey {
 	key := responseItemKey{item.Type, item.ID, item.CallID}
-	switch item.Type {
-	case "function_call", "custom_tool_call", "shell_call", "shell_call_output":
+	if item.Type == "function_call" {
 		key.id = ""
 	}
 	return key
 }
 
 type completedResponseOutput struct {
-	open map[responseItemKey]bool
+	defaultTools map[string]bool
+	open         map[responseItemKey]bool
 
 	items     map[int64]responses.ResponseOutputItemUnion
 	positions map[responseItemKey]int64
 	refreshed bool
+}
+
+// Use the same identity on item.added, item.done and terminal snapshots.
+func (o *completedResponseOutput) toolCall(item responses.ResponseFunctionToolCall) provider.ToolCall {
+	if item.Namespace == "" && o.defaultTools[item.Name] {
+		item.Namespace = "functions"
+	}
+	return provider.ToolCall{ID: item.CallID, Name: item.Name, Namespace: item.Namespace, Async: item.Async, Arguments: item.Arguments}
+}
+
+// A terminal snapshot can update an item without changing its arguments.
+// Retain item.done statuses when the terminal response omits them.
+func (o *completedResponseOutput) toolStatuses(final []responses.ResponseOutputItemUnion, status provider.CompletionStatus) map[string]provider.CompletionStatus {
+	var statuses map[string]provider.CompletionStatus
+	record := func(kind, id, state string) {
+		if kind != "function_call" || id == "" || state == "" {
+			return
+		}
+		if statuses == nil {
+			statuses = make(map[string]provider.CompletionStatus)
+		}
+		statuses[id] = provider.CompletionStatusIncomplete
+		if state == "completed" {
+			statuses[id] = provider.CompletionStatusCompleted
+		}
+	}
+	for _, item := range o.items {
+		record(item.Type, item.CallID, item.Status)
+	}
+	if status == provider.CompletionStatusIncomplete {
+		for key := range o.open {
+			record(key.kind, key.callID, "incomplete")
+		}
+	}
+	for _, item := range final {
+		record(item.Type, item.CallID, item.Status)
+	}
+	return statuses
 }
 
 func (o *completedResponseOutput) start(item responses.ResponseOutputItemUnion) {
@@ -139,7 +128,7 @@ func (o *completedResponseOutput) position(item responses.ResponseOutputItemUnio
 		return 0, false, nil
 	}
 	old := o.items[index]
-	if old.ID != item.ID && !(old.ID == "" && (item.Type == "function_call" || item.Type == "custom_tool_call")) {
+	if old.ID != item.ID && !(old.ID == "" && item.Type == "function_call") {
 		return 0, false, fmt.Errorf("openai: item ID changed for %s", item.CallID)
 	}
 	return index, true, nil
@@ -175,14 +164,13 @@ func (o *completedResponseOutput) refresh(items []responses.ResponseOutputItemUn
 
 // Decode a full snapshot in its own order, independently of deltas which have
 // already gone to clients. An empty output array is an authoritative empty turn.
-func finalResponseContent(items []responses.ResponseOutputItemUnion, responseID string, status provider.CompletionStatus, signatures map[string]string, calls map[string]provider.ToolCall) ([]provider.Content, error) {
+func (o *completedResponseOutput) content(items []responses.ResponseOutputItemUnion, status provider.CompletionStatus, signatures map[string]string, calls map[string]provider.ToolCall) []provider.Content {
 	if len(items) == 0 {
-		return []provider.Content{}, nil
+		return []provider.Content{}
 	}
-	var decoder responseToolDecoder
 	var acc provider.CompletionAccumulator
 	var parts []provider.Content
-	for i, output := range items {
+	for _, output := range items {
 		switch item := output.AsAny().(type) {
 		case responses.ResponseOutputMessage:
 			for _, p := range item.Content {
@@ -207,19 +195,12 @@ func finalResponseContent(items []responses.ResponseOutputItemUnion, responseID 
 			if item.EncryptedContent != "" {
 				parts = append(parts, provider.CompactionContent(provider.Compaction{ID: item.ID, Signature: item.EncryptedContent}))
 			}
-		default:
-			c, err := decoder.decode(item, responseID, int64(i))
-			if err != nil {
-				return nil, err
+		case responses.ResponseFunctionToolCall:
+			call := o.toolCall(item)
+			if !responseHasArguments(output) {
+				call.Arguments = calls[call.ID].Arguments
 			}
-			if c.ToolCall != nil {
-				if !responseHasArguments(output) {
-					c.ToolCall.Arguments = calls[c.ToolCall.ID].Arguments
-				}
-			} else if c.ToolResult == nil {
-				continue
-			}
-			parts = append(parts, c)
+			parts = append(parts, provider.ToolCallContent(call))
 		}
 	}
 	acc.Add(provider.Completion{Status: status, Message: &provider.Message{Content: parts}})
@@ -227,16 +208,9 @@ func finalResponseContent(items []responses.ResponseOutputItemUnion, responseID 
 	if content == nil {
 		content = []provider.Content{}
 	}
-	return content, nil
+	return content
 }
 
 func responseHasArguments(item responses.ResponseOutputItemUnion) bool {
-	switch item.Type {
-	case "function_call":
-		return item.JSON.Arguments.Valid()
-	case "custom_tool_call":
-		return item.JSON.Input.Valid()
-	default:
-		return true
-	}
+	return item.Type != "function_call" || item.JSON.Arguments.Valid()
 }

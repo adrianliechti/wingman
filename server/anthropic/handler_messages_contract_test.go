@@ -18,7 +18,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/test/harness"
 
-	claude "github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 )
 
 // These fixtures exercise the Messages wire contract without depending on the
@@ -104,12 +104,12 @@ func TestMessagesStreamContract(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var message claude.Message
+			var message anthropic.Message
 			open := map[int64]string{}
 			var kinds []string
 			starts, deltas, stops := 0, 0, 0
 			for i, raw := range events {
-				var event claude.MessageStreamEventUnion
+				var event anthropic.MessageStreamEventUnion
 				if err := json.Unmarshal([]byte(raw.Raw), &event); err != nil {
 					t.Fatal(err)
 				}
@@ -163,7 +163,7 @@ func TestMessagesStreamContract(t *testing.T) {
 			if complete.Code != http.StatusOK {
 				t.Fatalf("JSON response: %d %s", complete.Code, complete.Body)
 			}
-			var expected claude.Message
+			var expected anthropic.Message
 			if err := json.Unmarshal(complete.Body.Bytes(), &expected); err != nil {
 				t.Fatal(err)
 			}
@@ -266,7 +266,7 @@ func TestMessagesFailedToolsAreNotFinalized(t *testing.T) {
 	for _, call := range []provider.ToolCall{
 		{ID: "call_1", Name: "lookup", Arguments: `{"city":`},
 		{ID: "call_1", Name: "ping"},
-		{ID: "call_1", Name: "apply_patch", Kind: provider.ToolKindTextEditor, Arguments: `{"type":"create_file","path":"hello.txt",`},
+		{ID: "call_1", Name: "computer", Arguments: `{"action":"mouse_move","coordinate":[`},
 	} {
 		t.Run(call.Name, func(t *testing.T) {
 			rec := messagesContractRequest(t, []provider.Completion{
@@ -284,8 +284,8 @@ func TestMessagesFailedToolsAreNotFinalized(t *testing.T) {
 				if event.Event == "content_block_stop" || event.Event == "message_stop" {
 					t.Fatalf("failed tool was finalized: %s", event.Raw)
 				}
-				if call.Kind == provider.ToolKindTextEditor && event.Event == "content_block_delta" {
-					t.Fatalf("failure fabricated translated tool arguments: %s", event.Raw)
+				if event.Event == "content_block_delta" && event.Data["delta"].(map[string]any)["partial_json"] != call.Arguments {
+					t.Fatalf("failure changed tool arguments: %s", event.Raw)
 				}
 			}
 		})

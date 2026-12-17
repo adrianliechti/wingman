@@ -22,6 +22,10 @@ func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if err := validateToolsetHeaders(req.Tools, r.Header.Values("anthropic-beta")); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	if err := validateAPIVersion(r.Header.Get("anthropic-version"), req.Messages); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -54,7 +58,7 @@ func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		system = text
 	}
 
-	messages, err := toMessages(system, req.Messages)
+	messages, err := toMessages(system, req.Messages, req.Tools...)
 
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -68,6 +72,12 @@ func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	opts := &provider.CompleteOptions{Tools: tools}
+	if err := h.configureWeb(r.Context(), req.Tools, req.Messages, opts, messages); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	tools = opts.Tools
 	if err := provider.AsyncByResult.Validate(tools, messages); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return

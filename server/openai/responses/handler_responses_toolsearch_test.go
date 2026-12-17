@@ -381,3 +381,129 @@ func TestToolSearchOutputRoundTripsToProvider(t *testing.T) {
 		t.Fatalf("prior tool_search_output did not reach provider: %+v", completer.gotMessages)
 	}
 }
+
+// https://developers.openai.com/api/docs/guides/tools-tool-search
+// Exercise the documented Responses items through both SDK decoding and the
+// public endpoint. Replay exactly what the endpoint returned, including IDs.
+func TestResponsesToolSearchSpec(t *testing.T) {
+	const schema = `{"type":"object","properties":{"order":{"type":"string"}},"required":["order"],"additionalProperties":false}`
+	const fn = `{"type":"function","name":"status","description":"Check an order","parameters":` + schema + `,"defer_loading":true}`
+	const finished = "data: " + `{"type":"response.completed","response":{"id":"resp_2","status":"completed","output":[]}}` + "\n\n"
+	for _, client := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("client=%t/stream=%t", client, stream), func(t *testing.T) {
+				tools := `[{"type":"tool_search"},{"type":"namespace","name":"orders","description":"Orders","tools":[{"type":"function","name":"help","parameters":{"type":"object"}},` + fn + `]}]`
+				complete := func(item string) string {
+					return "data: " + `{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[` + item + `]}}` + "\n\n"
+				}
+				wires := []string{
+					complete(`{"type":"function_call","id":"fc_search","call_id":"call_search","name":"search_tools","arguments":"{\"query\":\"orders\"}","status":"completed"}`),
+					complete(`{"type":"function_call","id":"fc_1","name":"status","namespace":"orders","call_id":"call_order","arguments":"{\"order\":\"A1\"}","status":"completed"}`), finished,
+				}
+				reply := `{"type":"function_call_output","call_id":"call_order","output":"shipped"}`
+				if client {
+					tools = `[{"type":"tool_search","execution":"client","description":"Find order tools","parameters":` + schema + `}]`
+					wires = []string{complete(`{"type":"function_call","id":"fc_search","call_id":"call_search","name":"tool_search","arguments":"{\"order\":\"A1\"}","status":"completed"}`), finished}
+					reply = `{"type":"tool_search_output","execution":"client","call_id":"call_search","status":"completed","tools":[` + fn + `]}`
+				}
+				upstream, requests := upstreamResponder(t, wires...)
+				body := fmt.Sprintf(`{"model":"test","stream":%t,"tools":%s,"input":"Check order A1"}`, stream, tools)
+				raw, wire := reviewRequestBody(t, upstream, stream, body)
+				if stream {
+					checkSDKStream(t, wire, "completed")
+				}
+				var result struct {
+					Output []map[string]any `json:"output"`
+				}
+				if err := json.Unmarshal(raw, &result); err != nil {
+					t.Fatal(err)
+				}
+				items := result.Output
+				if client {
+					if len(items) != 1 || items[0]["type"] != "tool_search_call" || items[0]["execution"] != "client" || items[0]["call_id"] != "call_search" || items[0]["arguments"].(map[string]any)["order"] != "A1" {
+						t.Fatalf("client search must stop for the caller: %s", raw)
+					}
+				} else {
+					if len(items) != 3 || items[2]["type"] != "function_call" || items[2]["namespace"] != "orders" || items[2]["name"] != "status" {
+						t.Fatalf("missing discovered call: %s", raw)
+					}
+					for i, kind := range []string{"tool_search_call", "tool_search_output"} {
+						if id, present := items[i]["call_id"]; !present || id != nil || items[i]["execution"] != "server" || items[i]["type"] != kind || items[i]["status"] != "completed" {
+							t.Fatalf("hosted item %d: %+v", i, items[i])
+						}
+					}
+					if items[0]["arguments"].(map[string]any)["query"] != "orders" {
+						t.Fatalf("wrong query: %v", items)
+					}
+					first := (*requests)[0]["tools"].([]any)
+					children := first[0].(map[string]any)["tools"].([]any)
+					if len(children) != 1 || children[0].(map[string]any)["name"] != "help" || first[1].(map[string]any)["name"] != "search_tools" {
+						t.Fatalf("mixed namespace: %v", first)
+					}
+					loaded := items[1]["tools"].([]any)[0].(map[string]any)
+					child := loaded["tools"].([]any)[0].(map[string]any)
+					if loaded["name"] != "orders" || child["name"] != "status" || child["parameters"] == nil || child["defer_loading"] != true {
+						t.Fatalf("wrong client result: %v", loaded)
+					}
+				}
+				history, err := json.Marshal(items)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body = fmt.Sprintf(`{"model":"test","tools":%s,"input":[{"role":"user","content":"Check order A1"},%s,%s]}`, tools, history[1:len(history)-1], reply)
+				reviewRequestBody(t, upstream, false, body)
+				last := (*requests)[len(wires)-1]
+				replay := last["input"].([]any)
+				for i, kind := range []string{"function_call", "function_call_output"} {
+					item := replay[i+1].(map[string]any)
+					if item["type"] != kind || item["call_id"] != "call_search" {
+						t.Fatalf("replay mismatch: %v", replay)
+					}
+				}
+				toolsSent := last["tools"].([]any)
+				if !client {
+					if replay[3].(map[string]any)["namespace"] != "orders" {
+						t.Fatalf("namespace lost: %v", replay)
+					}
+					toolsSent = toolsSent[0].(map[string]any)["tools"].([]any)
+				}
+				loaded := toolsSent[len(toolsSent)-1].(map[string]any)
+				if loaded["name"] != "status" || loaded["parameters"] == nil || loaded["defer_loading"] != nil {
+					t.Fatalf("wrong upstream declaration: %v", loaded)
+				}
+			})
+		}
+	}
+}
+
+func TestResponsesToolSearchExecution(t *testing.T) {
+	for _, execution := range []string{"", "server", "client", "invalid"} {
+		tools, err := toTools([]Tool{{Type: ToolTypeToolSearch, Execution: execution}})
+		if execution == "invalid" {
+			if err == nil {
+				t.Fatal("accepted invalid tool search execution")
+			}
+		} else if err != nil || len(tools) != 1 || tools[0].Kind != provider.ToolKindToolSearch || tools[0].Execution != execution {
+			t.Fatalf("execution %q: %v, %v", execution, tools, err)
+		}
+	}
+}
+
+func TestParallelHostedSearchReplay(t *testing.T) {
+	var items []InputItem
+	for _, id := range []string{"one", "two"} {
+		items = append(items, InputItem{Type: InputItemTypeToolSearchCall, InputToolSearchCall: &InputToolSearchCall{ID: "tsc_" + id, Execution: "server"}})
+	}
+	for _, id := range []string{"one", "two"} {
+		items = append(items, InputItem{Type: InputItemTypeToolSearchOutput, InputToolSearchOutput: &InputToolSearchOutput{ID: "tso_" + id, Execution: "server"}})
+	}
+	messages, err := toMessages(items, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"one", "two"} {
+		if messages[0].Content[i].ToolCall.ID != id || messages[1].Content[i].ToolResult.ID != id {
+			t.Fatalf("broken parallel pairing: %+v", messages)
+		}
+	}
+}

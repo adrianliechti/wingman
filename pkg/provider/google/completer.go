@@ -82,6 +82,10 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 					}
 				}
 			}
+			if err := state.checkStoppedTools(); err != nil {
+				yield(nil, err)
+				return
+			}
 			yield(state.finish(string(result.Status), result.Usage), nil)
 			return
 		}

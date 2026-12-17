@@ -19,14 +19,22 @@ import (
 // Adapter describes features that the target protocol can carry directly.
 // The zero value works with ordinary JSON function tools.
 type Adapter struct {
-	NativeSearch  bool
-	NativeAllowed bool
-	Async         provider.AsyncToolSupport
+	NativeAllowed        bool
+	StrictCustom         bool // Enforce the single string argument used for freeform inputs.
+	FunctionErrorsAsText bool // The target has no error field for function results.
+	TextOnlyErrors       bool // A failure flag cannot accompany images or files.
+	Async                provider.AsyncToolSupport
 }
 
 type CompleteFunc func(context.Context, []provider.Message, *provider.CompleteOptions) iter.Seq2[*provider.Completion, error]
 
 func (a Adapter) Complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions, next CompleteFunc) iter.Seq2[*provider.Completion, error] {
+	return toolsearch.Complete(ctx, messages, options, func(input []provider.Message, opts *provider.CompleteOptions) iter.Seq2[*provider.Completion, error] {
+		return a.complete(ctx, input, opts, next)
+	})
+}
+
+func (a Adapter) complete(ctx context.Context, messages []provider.Message, options *provider.CompleteOptions, next CompleteFunc) iter.Seq2[*provider.Completion, error] {
 	return func(yield func(*provider.Completion, error) bool) {
 		input, opts, async, err := a.prepare(messages, options)
 		if err != nil {
@@ -43,15 +51,23 @@ func (a Adapter) Complete(ctx context.Context, messages []provider.Message, opti
 				return
 			}
 		}
+		stream := toolsetStream(ctx, input, opts, next)
+		if options != nil {
+			restore := custom.Restore
+			if a.StrictCustom {
+				restore = custom.RestoreStrict
+			}
+			stream = normalizeCalls(options.Tools, restore(options.Tools, stream))
+		}
 		if len(async) == 0 && !restricted {
-			next(ctx, input, opts)(yield)
+			stream(yield)
 			return
 		}
 		var calls map[string]bool
 		if restricted {
 			calls = make(map[string]bool)
 		}
-		for delta, err := range next(ctx, input, opts) {
+		for delta, err := range stream {
 			if delta != nil && err == nil && restricted {
 				if delta.Message != nil {
 					err = checkCalls(delta.Message.Content, choice, calls)
@@ -64,20 +80,11 @@ func (a Adapter) Complete(ctx context.Context, messages []provider.Message, opti
 					return
 				}
 			}
-			if delta != nil && len(async) > 0 {
-				// An upstream can replace streamed content with a final snapshot.
-				// Keep the same client declaration on both representations.
-				if delta.Message != nil {
-					if content := async.mark(delta.Message.Content); content != nil {
-						delta = new(*delta)
-						delta.Message = new(*delta.Message)
-						delta.Message.Content = content
-					}
-				}
-				if content := async.mark(delta.Output); content != nil {
-					delta = new(*delta)
-					delta.Output = content
-				}
+			if delta != nil && err == nil && len(async) > 0 {
+				delta, err = delta.MapToolCalls(func(c *provider.ToolCall) error {
+					c.Async = c.Async || async[provider.FlattenToolName(*c)]
+					return nil
+				})
 			}
 			if !yield(delta, err) {
 				return
@@ -131,31 +138,10 @@ func checkCalls(parts []provider.Content, choice *provider.ToolOptions, calls ma
 
 type asyncNames map[string]bool
 
-func (names asyncNames) mark(content []provider.Content) []provider.Content {
-	var result []provider.Content
-	for i, part := range content {
-		if call := part.ToolCall; call != nil && !call.Async && names[provider.FlattenToolName(*call)] {
-			if result == nil {
-				result = slices.Clone(content)
-			}
-			result[i].ToolCall = new(*call)
-			result[i].ToolCall.Async = true
-		}
-	}
-	return result
-}
-
 func (a Adapter) prepare(messages []provider.Message, options *provider.CompleteOptions) ([]provider.Message, *provider.CompleteOptions, asyncNames, error) {
 	if options == nil {
 		options = &provider.CompleteOptions{}
 	}
-	// A search result may introduce a new async declaration. Expose that
-	// catalog as functions when the upstream can't replay the declaration.
-	filter := !a.NativeAllowed && options.ToolOptions != nil && len(options.ToolOptions.Allowed) > 0
-	if filter || !a.NativeSearch || a.Async != provider.AsyncByDeclaration && toolsearch.HasAsyncResults(messages) {
-		messages, options = toolsearch.Inline(messages, options)
-	}
-
 	// Validate the source contract before replacing any declarations. A
 	// running result still requires the original function, call ID and wait.
 	source := provider.AsyncByDeclaration
@@ -168,66 +154,145 @@ func (a Adapter) prepare(messages []provider.Message, options *provider.Complete
 	if err := source.Validate(options.Tools, messages); err != nil {
 		return nil, nil, nil, err
 	}
-	if source == a.Async {
-		return messages, options, nil, nil
-	}
-
+	adaptAsync := source == provider.AsyncByResult || source != a.Async
 	var async asyncNames
 	for _, tool := range provider.FlattenTools(options.Tools) {
-		if tool.Async != nil && *tool.Async {
+		if tool.Kind != provider.ToolKindFunction && clientFunction(tool.Kind) == nil {
+			return nil, nil, nil, provider.UnsupportedToolError(tool)
+		}
+		if adaptAsync && tool.Async != nil && *tool.Async {
 			if async == nil {
 				async = make(asyncNames)
 			}
 			async[tool.Name] = true
 		}
 	}
-	if tools := declarations(options.Tools); tools != nil {
-		adapted := *options
-		adapted.Tools = tools
-		options = &adapted
+	if adaptAsync {
+		input, err := pairedHistory(messages, async, source == provider.AsyncByResult)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		messages = input
 	}
-	input, err := pairedHistory(messages, async, source == provider.AsyncByResult)
-	return input, options, async, err
+
+	if tools := a.declarations(computeruse.WithScreen(options.Tools, messages), adaptAsync); tools != nil {
+		options = new(*options)
+		options.Tools = tools
+	}
+	return a.functionHistory(messages, adaptAsync), options, async, nil
 }
 
-// declarations returns a private slice only when a declaration changes.
-func declarations(tools []provider.Tool) []provider.Tool {
+// Client-executed tools always use the client's argument
+// schema. Lower them after discovery and validation on every attempt,
+// including when the target supports the source async protocol natively.
+func (a Adapter) declarations(tools []provider.Tool, adaptAsync bool) []provider.Tool {
 	var result []provider.Tool
 	for i, tool := range tools {
-		children := declarations(tool.Tools)
-		if tool.Kind != provider.ToolKindWait && tool.Async == nil && children == nil {
+		children := a.declarations(tool.Tools, adaptAsync)
+		if fn := clientFunction(tool.Kind); fn != nil {
+			strict := a.StrictCustom && tool.Kind == provider.ToolKindCustom
+			tool = fn(tool)
+			if strict {
+				tool.Strict = new(true)
+				tool.Parameters["additionalProperties"] = false
+			}
+		} else if children == nil && (!adaptAsync || tool.Async == nil) {
 			continue
+		}
+		if adaptAsync {
+			tool.Async = nil
+		}
+		if children != nil {
+			tool.Tools = children
 		}
 		if result == nil {
 			result = slices.Clone(tools)
 		}
-		if tool.Kind == provider.ToolKindWait {
-			result[i] = waitFunction(tool.MaxWaitSeconds)
-		} else {
-			result[i].Async = nil
-			if children != nil {
-				result[i].Tools = children
-			}
-		}
+		result[i] = tool
 	}
 	return result
 }
 
-// Function keeps the client's dialect when the upstream accepts JSON
-// functions only. The stream decoder still needs the original kind.
-func Function(t provider.Tool) (provider.Tool, error) {
-	switch t.Kind {
-	case provider.ToolKindFunction:
-		return t, nil
-	case provider.ToolKindTextEditor:
-		return texteditor.FunctionTool(t), nil
+// These tools always become ordinary functions, for both declarations
+// and history. Other kinds depend on the target protocol.
+func clientFunction(kind provider.ToolKind) func(provider.Tool) provider.Tool {
+	switch kind {
+	case provider.ToolKindWait:
+		return waitFunction
 	case provider.ToolKindComputer:
-		return computeruse.FunctionTool(t), nil
-	case provider.ToolKindShell:
-		return shell.FunctionTool(t), nil
+		return computeruse.FunctionTool
 	case provider.ToolKindCustom:
-		return custom.FunctionTool(t), nil
+		return custom.FunctionTool
+	case provider.ToolKindTextEditor:
+		return texteditor.FunctionTool
+	case provider.ToolKindShell:
+		return shell.FunctionTool
 	default:
-		return provider.Tool{}, provider.UnsupportedToolError(t)
+		return nil
+	}
+}
+
+// Function converts an individual declaration outside a completion attempt.
+func Function(t provider.Tool) (provider.Tool, error) {
+	if t.Kind == provider.ToolKindFunction {
+		return t, nil
+	}
+	if fn := clientFunction(t.Kind); fn != nil {
+		return fn(t), nil
+	}
+	return provider.Tool{}, provider.UnsupportedToolError(t)
+}
+
+// Some namespace-aware APIs reserve "computer" and "browser". Keep the
+// public names in discovery, then alias declarations and history together.
+func toolsetStream(ctx context.Context, input []provider.Message, opts *provider.CompleteOptions, next CompleteFunc) iter.Seq2[*provider.Completion, error] {
+	var aliases map[string]string
+	for i, t := range opts.Tools {
+		if len(t.Tools) == 0 || t.Dialect != computeruse.DialectAnthropic {
+			continue
+		}
+		if aliases == nil {
+			aliases = make(map[string]string)
+			opts = new(*opts)
+			opts.Tools = slices.Clone(opts.Tools)
+		}
+		alias := "wingman_" + t.Name
+		aliases[alias] = t.Name
+		opts.Tools[i].Name = alias
+	}
+	if len(aliases) == 0 {
+		return next(ctx, input, opts)
+	}
+	input = slices.Clone(input)
+	for i, m := range input {
+		changed := false
+		for j, part := range m.Content {
+			c := part.ToolCall
+			if c == nil || aliases["wingman_"+c.Namespace] == "" {
+				continue
+			}
+			if !changed {
+				input[i].Content = slices.Clone(m.Content)
+				changed = true
+			}
+			clone := *c
+			clone.Namespace = "wingman_" + c.Namespace
+			input[i].Content[j].ToolCall = &clone
+		}
+	}
+	return func(yield func(*provider.Completion, error) bool) {
+		for d, err := range next(ctx, input, opts) {
+			if err == nil && d != nil {
+				d, err = d.MapToolCalls(func(c *provider.ToolCall) error {
+					if name := aliases[c.Namespace]; name != "" {
+						c.Namespace = name
+					}
+					return nil
+				})
+			}
+			if !yield(d, err) {
+				return
+			}
+		}
 	}
 }

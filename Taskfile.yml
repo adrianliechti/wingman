@@ -22,7 +22,8 @@ tasks:
   
   test:
     cmds:
-      - go test ./server ./server/gemini ./server/openai/responses
+      - task: test:tools
+      - go test ./server ./server/gemini
       - task: test:base
       - task: test:features
 
@@ -49,10 +50,25 @@ tasks:
   test:hard:
     dotenv: ['.env']
     cmds:
+      - task: test:tools
       - go test -v -timeout 30m ./test/openai/chat/hard/...
       - go test -v -timeout 30m ./test/openai/responses/hard/...
       - go test -v -timeout 30m ./test/anthropic/hard/...
       - go test -v -timeout 30m ./test/gemini/hard/...
+
+  test:tools:
+    desc: Check tool adapters, HTTP and streaming contracts, and both installed CLIs offline
+    cmds:
+      - task: test:cli
+      - go test -count=1 -skip 'Live|Integration' ./pkg/provider/tools/... ./pkg/provider/adapter ./pkg/provider/openai ./pkg/provider/anthropic ./server/openai/responses ./server/openai/chat ./server/anthropic ./test/protocol
+
+  test:cli:
+    desc: Run the installed Codex and Claude Code against local Wingman and scripted providers
+    cmds:
+      - '"${CODEX_BIN:-codex}" --version'
+      - '"${CLAUDE_CODE_BIN:-claude}" --version'
+      - python3 --version
+      - go test -count=1 -v -timeout 3m ./test/codex ./test/claudecode -run 'Offline|^Test(Validate|Recorder|Project)'
 
   test:claudecode:
     desc: Run paid Claude Code comparisons against Anthropic and Wingman
@@ -86,6 +102,18 @@ tasks:
       WINGMAN_ASYNC_REALTIME_LIVE: '1'
     cmds:
       - go test -v -count=1 -timeout 5m ./test/protocol ./server/openai/realtime -run '^TestLiveAsync(Completers|Realtime)$'
+
+  test:tools:cross:
+    desc: Compare async calls, search replay and errors across paid OpenAI, Claude and Gemini APIs
+    dotenv: ['.env']
+    env:
+      PROTOCOL_REFERENCE_LIVE: '1'
+      TOOL_SEARCH_LIVE: '1'
+      TOOL_SEARCH_LIVE_MODELS: 'claude-sonnet-5-5,gpt-6.3-astra,gemini-4-hydrogen'
+    cmds:
+      - go test -v -count=1 -timeout 12m ./test/protocol -run '^TestLive(AsyncProviderSwitch|AsyncProviderErrors|AsyncValidationAcrossProviders|SearchWithoutReasoning|SearchFailureReplay|SearchDecision)$'
+      - go test -v -count=1 -timeout 10m ./test/anthropic/features -run '^TestToolSearchCrossProviderLive$/^(messages|responses-namespaced)$/^stream=true$'
+      - go test -v -count=1 -timeout 10m ./test/anthropic/features -run '^TestToolSearchCrossProviderLive$/^responses$/^stream=false$'
 
   test:matrix:
     desc: Check client protocols and provider switches offline

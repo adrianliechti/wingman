@@ -2,61 +2,70 @@ package openai
 
 import (
 	"encoding/json/v2"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
+	"github.com/stretchr/testify/require"
 )
 
-// Chat Completions has no freeform tool type, so a custom tool is emulated as
-// a function tool with a single string parameter rather than falling through
-// to the generic JSON path with no schema.
-func TestConvertTools_CustomEmulated(t *testing.T) {
-	tools, err := convertTools([]provider.Tool{
-		{Kind: provider.ToolKindCustom, Name: "run_python", Description: "Run a script."},
-	})
-
-	if err != nil {
-		t.Fatalf("a custom tool must be emulated, not rejected: %v", err)
-	}
-
-	if len(tools) != 1 {
-		t.Fatalf("expected 1 tool, got %d", len(tools))
-	}
-
-	data, err := json.Marshal(tools[0])
-
-	if err != nil {
-		t.Fatalf("marshal tool: %v", err)
-	}
-
-	var decoded struct {
-		Type     string `json:"type"`
-		Function struct {
-			Name       string         `json:"name"`
-			Parameters map[string]any `json:"parameters"`
-		} `json:"function"`
-	}
-
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		t.Fatalf("unmarshal tool: %v", err)
-	}
-
-	if decoded.Type != "function" || decoded.Function.Name != "run_python" {
-		t.Fatalf("expected a function tool named run_python, got %s", data)
-	}
-
-	props, _ := decoded.Function.Parameters["properties"].(map[string]any)
-
-	if len(props) != 1 {
-		t.Fatalf("expected exactly one parameter, got %v", props)
-	}
-
-	if _, ok := props[custom.InputParameter]; !ok {
-		t.Fatalf("expected the %q parameter, got %v", custom.InputParameter, props)
+func TestCompleterCustomToolSchema(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint, model string
+		strict          bool
+	}{
+		{"https://api.openai.com/v1", "gpt-4o", true},
+		{"https://example.openai.azure.com/openai/v1", "deployment", true},
+		{"https://proxy.test/v1", "gpt-5.6", true},
+		{"https://proxy.test/v1", "gpt-6.3-astra", true},
+		{"https://proxy.test/v1", "gpt-oss-20b", false},
+		{"https://proxy.test/v1", "other", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			client := &http.Client{Transport: responderLifecycleTransport(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				var body struct {
+					Tools []struct {
+						Type     string         `json:"type"`
+						Function map[string]any `json:"function"`
+					} `json:"tools"`
+				}
+				require.NoError(t, json.UnmarshalRead(r.Body, &body))
+				require.Len(t, body.Tools, 2)
+				require.Equal(t, "function", body.Tools[0].Type)
+				fn := body.Tools[0].Function
+				require.Equal(t, "functions_exec", fn["name"])
+				require.Equal(t, tc.strict, fn["strict"])
+				params := fn["parameters"].(map[string]any)
+				require.Equal(t, []any{"input"}, params["required"])
+				if tc.strict {
+					require.Equal(t, false, params["additionalProperties"])
+				}
+				require.Equal(t, false, body.Tools[1].Function["strict"])
+				const chunk = `{"id":"r","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"functions_exec","arguments":"{\"input\":\"\"}"}}]},"finish_reason":"tool_calls"}]}`
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader("data: " + chunk + "\n\ndata: [DONE]\n\n")), Request: r}, nil
+			})}
+			c, err := NewCompleter(tc.endpoint, tc.model, WithToken("test"), WithClient(client))
+			require.NoError(t, err)
+			opts := &provider.CompleteOptions{Tools: []provider.Tool{
+				{Name: "functions", Tools: []provider.Tool{{Name: "exec", Kind: provider.ToolKindCustom}}},
+				{Name: "apply_patch", Kind: provider.ToolKindTextEditor},
+			}}
+			var acc provider.CompletionAccumulator
+			for chunk, err := range c.Complete(t.Context(), []provider.Message{provider.UserMessage("test")}, opts) {
+				require.NoError(t, err)
+				acc.Add(*chunk)
+			}
+			calls := acc.Result().Message.ToolCalls()
+			require.Len(t, calls, 1)
+			require.Equal(t, provider.ToolKindCustom, calls[0].Kind)
+			require.Equal(t, "functions", calls[0].Namespace)
+			require.Empty(t, calls[0].Arguments)
+		})
 	}
 }
 
@@ -164,7 +173,7 @@ func TestCompleterCustomToolFlushDoesNotLeakWrapperOnTruncation(t *testing.T) {
 		t.Fatalf("expected 1 tool call, got %d: %+v", len(calls), calls)
 	}
 
-	if strings.Contains(calls[0].Arguments, `"`+custom.InputParameter+`"`) {
+	if strings.Contains(calls[0].Arguments, `"input"`) {
 		t.Fatalf("the emulated wrapper leaked to the client: %q", calls[0].Arguments)
 	}
 

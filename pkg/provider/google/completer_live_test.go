@@ -180,6 +180,35 @@ func TestComplete_LiveComparison(t *testing.T) {
 				liveWantText(t, oldFinal.text, "DONE")
 				liveWantCompleted(t, final, oldFinal)
 			})
+			t.Run("tool_search_and_replay", func(t *testing.T) {
+				options := &provider.CompleteOptions{MaxTokens: new(2048), Tools: []provider.Tool{
+					{Kind: provider.ToolKindToolSearch},
+					{Name: "lookup_project", Description: "Look up a project's current status by project code.", Deferred: new(true), Parameters: map[string]any{
+						"type": "object", "properties": map[string]any{"project": map[string]any{"type": "string"}}, "required": []string{"project"},
+					}},
+				}}
+				messages := []provider.Message{provider.UserMessage("Find lookup_project using tool search, then call it with project ALPHA-7. After its result, reply with only the status value.")}
+				result := liveComplete(t, completer, messages, options)
+				// A client need not replay reasoning.
+				var content []provider.Content
+				var loaded, id string
+				for _, part := range result.Message.Content {
+					if part.ToolResult != nil {
+						loaded = string(part.ToolResult.Payload)
+					}
+					if call := part.ToolCall; call != nil && call.Name == "lookup_project" {
+						id = call.ID
+					}
+					if part.Reasoning == nil {
+						content = append(content, part)
+					}
+				}
+				if id == "" || !strings.Contains(loaded, `"name":"lookup_project"`) {
+					t.Fatalf("expected a search for the declared name and its call, loaded %s", loaded)
+				}
+				messages = append(messages, provider.Message{Role: provider.MessageRoleAssistant, Content: content}, provider.ToolMessage(id, `{"status":"READY-7"}`))
+				liveWantText(t, liveComplete(t, completer, messages, options).Message.Text(), "READY-7")
+			})
 			t.Run("parallel_tools_and_signed_replay", func(t *testing.T) {
 				prompt := "Call get_temperature once for Zurich and once for Paris, both in this turn. Then sum the temperatures and reply with only the integer."
 				parameters := map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string", "enum": []string{"Zurich", "Paris"}}}, "required": []string{"city"}}

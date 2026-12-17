@@ -850,6 +850,17 @@ WINGMAN_ROUTER_LIVE=1 go test -v -count=1 -run '^TestAutoRouterLiveCrossProvider
 
 #### Cross-provider compatibility
 
+`task test:tools` checks tool declarations, streaming, replay, and provider
+adapters without paid requests. Both `task test` and `task test:hard` run it
+before their live suites. It includes `task test:cli`, which requires
+[Codex](test/codex), [Claude Code](test/claudecode) and Python 3 on the test
+host. Set `CODEX_BIN` or `CLAUDE_CODE_BIN` to override the CLI paths.
+
+The CLI checks use temporary projects, local Wingman handlers and scripted
+provider responses. They verify that a tool actually runs and that its
+result reaches the next model request with the correct call ID. Run
+`task test:cli` on its own when changing the tool catalog or upgrading a CLI.
+
 `task test:matrix` runs the offline [protocol tests](test/protocol). The same client keeps its model name when the upstream changes. Tests run through Wingman's HTTP server, router and SDK adapters with synthetic responses at the provider boundary.
 
 | Client APIs | Upstream adapters | Response modes |
@@ -861,6 +872,8 @@ The suite checks images, structured output, usage, termination and all 30 ordere
 `task test:matrix:live` makes **paid requests**. It compares each client stream with the native response from the same generation. It sends one synthetic text request per client and configured provider, up to 20 requests with a 512-token output limit each. It uses Responses for OpenAI. Missing credentials skip that provider. Invalid credentials or no configured providers fail the run.
 
 Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY` in the environment or the project's `.env`. Bedrock needs `AWS_REGION` and either `AWS_BEARER_TOKEN_BEDROCK` or AWS access key environment variables. Override a model with `WINGMAN_LIVE_<PROVIDER>_MODEL`, for example `WINGMAN_LIVE_BEDROCK_MODEL` for a regional inference profile.
+
+`task test:hard` also makes **paid requests**, against a running Wingman at `WINGMAN_BASE_URL` (default `http://localhost:4242/v1`). Each scenario runs on the client API's reference model and on Wingman with every backend: parallel calls, tool loops, forced tool choice, truncation, streaming reassembly and model switches. The client tool loops execute every text editor, `apply_patch`, shell, bash, computer, custom tool and tool search call against a simulated workspace and screen, so a translation error shows up as a wrong file or answer. A missing `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` skips that client API. Set `TEST_OPENAI_MODELS`, `TEST_ANTHROPIC_MODELS` or `TEST_GEMINI_MODELS` to a comma-separated list of Wingman models to change the backends.
 
 ### Web Access (Search · Scrape · Research)
 
@@ -972,7 +985,9 @@ extractors:
 
 #### Docling Extractor
 
-Wingman uses the Docling Serve v1 async file API and requests Markdown in the response body. The format list follows Docling Serve 1.42.0, which ships Docling 2.158.0. It includes Office and OpenDocument files, EPUB, email, calendars, audio, and video. Conversion depends on the backends enabled on your server. JSON input must be a Docling document. [Docling Serve 1.42.0 release](https://github.com/docling-project/docling-serve/releases/tag/v1.42.0)
+Wingman uses the Docling Serve v1 async file API and requests Markdown in the response body. For [JSON extraction](API.md#extract), Wingman also requests the Docling document in the same conversion. When page positions are available, the response includes polygons for text, checkboxes, tables and pictures. Single-page tables use cell boxes when available.
+
+The format list follows Docling Serve 1.42.0, which ships Docling 2.158.0. It includes Office and OpenDocument files, EPUB, email, calendars, audio, and video. Conversion depends on the backends enabled on your server. JSON input must be a Docling document. [Docling Serve 1.42.0 release](https://github.com/docling-project/docling-serve/releases/tag/v1.42.0)
 
 Set `url` to the service base URL. If authentication is enabled, `token` supplies the `X-Api-Key` header on uploads, status checks, and result downloads.
 
@@ -1006,6 +1021,8 @@ extractors:
 #### Mistral Extractor
 
 Supports PDF, DOCX, PPTX, PNG, JPEG, and AVIF. `model` selects the OCR model and defaults to `mistral-ocr-latest`. `url` defaults to `https://api.mistral.ai/v1/`; requests go to `{url}/ocr`.
+
+For [JSON extraction](API.md#extract), Wingman requests [Mistral OCR blocks](https://docs.mistral.ai/studio/document-processing/process-documents#locate-content-with-blocks-and-bounding-boxes) and returns their polygons in reading order. When available, `score` is the average confidence in the block's content. The document text keeps the original Markdown. Pages without usable blocks retain their page-level Markdown block and any image boxes. If an older endpoint rejects a layout option during validation, Wingman retries once without that option.
 
 ```yaml
 extractors:

@@ -127,17 +127,11 @@ type StreamEventHandler func(event StreamEvent) error
 
 // accumulatedToolCall holds per-tool-call state during streaming.
 type accumulatedToolCall struct {
-	ID string // call ID (e.g. call_xxx)
-
-	Kind        provider.ToolKind
-	Name        string
-	Namespace   string
-	Execution   string
-	Async       bool
-	Arguments   string
+	provider.ToolCall
 	OutputIndex int
 	Started     bool
 	Closed      bool // arguments.done + output_item.done already emitted
+	HasResult   bool // server-side search returned an output
 }
 
 // StreamingAccumulator accumulates streaming completion chunks and emits
@@ -175,6 +169,7 @@ type StreamingAccumulator struct {
 	toolCalls      []accumulatedToolCall
 	toolResults    []provider.ToolResult
 	toolCallByID   map[string]int
+	toolStatuses   map[string]provider.CompletionStatus
 	lastToolCallID string
 
 	reasoningID          string
@@ -336,7 +331,7 @@ func (s *StreamingAccumulator) trackToolCall(toolCall provider.ToolCall) (string
 		if _, exists := s.toolCallByID[effectiveID]; !exists {
 			idx := len(s.toolCalls)
 			s.toolCalls = append(s.toolCalls, accumulatedToolCall{
-				ID:          effectiveID,
+				ToolCall:    provider.ToolCall{ID: effectiveID},
 				OutputIndex: s.reserveOutputIndex(streamItemToolCall, idx),
 			})
 			s.toolCallByID[effectiveID] = idx
@@ -463,28 +458,35 @@ func (s *StreamingAccumulator) closeToolCall(callID string) error {
 	})
 }
 
-// toolCallIncomplete reports a filtered call or missing/incomplete arguments
-// in a truncated response. A normally completed response never marks a call
-// incomplete, including custom tools whose input isn't JSON.
+// Use the same decision for validation, output_item.done and the final output.
+// Only infer completion from the arguments when the provider omitted status.
 func (s *StreamingAccumulator) toolCallIncomplete(callID string) bool {
 	idx, ok := s.toolCallByID[callID]
 	if !ok {
 		return false
 	}
 	call := s.toolCalls[idx]
-	// A hosted result has already completed this operation; a later refusal
-	// concerns the remaining response, not a call the client could execute.
-	if !callerOwned(call.Kind, call.Execution) {
-		return false
+	// Truncation can prevent a search from running even with a full query.
+	// Conversely, a later cutoff can't undo a result already delivered.
+	if call.IsHostedSearch() {
+		return !call.HasResult
 	}
-	if s.status == provider.CompletionStatusRefused || s.status == provider.CompletionStatusFailed {
+	if s.status == provider.CompletionStatusRefused || s.status == provider.CompletionStatusFailed || s.stopReason == provider.StopReasonRefusal {
 		return true
+	}
+	if status := s.toolStatuses[callID]; status != "" {
+		return status != provider.CompletionStatusCompleted
 	}
 
 	if s.status != provider.CompletionStatusIncomplete {
 		return false
 	}
 
+	// A truncated freeform input can itself be valid JSON, such as a
+	// number. Its syntax cannot establish that the model finished writing.
+	if call.Kind == provider.ToolKindCustom {
+		return true
+	}
 	args := strings.TrimSpace(call.Arguments)
 
 	return args == "" || !jsontext.Value(args).IsValid()
@@ -790,6 +792,9 @@ func (s *StreamingAccumulator) Add(c provider.Completion) error {
 	if c.Output != nil {
 		s.output = c.Output
 	}
+	if c.ToolStatuses != nil {
+		s.toolStatuses = c.ToolStatuses
+	}
 	if len(c.ReasoningSnapshots) > 0 {
 		s.reasoningSnapshots = s.reasoningSnapshots.Merge(c.ReasoningSnapshots)
 		if err := s.flushDone(false); err != nil {
@@ -892,12 +897,15 @@ func (s *StreamingAccumulator) Add(c provider.Completion) error {
 			}
 		}
 
-		if content.ToolResult != nil && content.ToolResult.Kind == provider.ToolKindToolSearch {
+		if content.ToolResult != nil && (content.ToolResult.Kind == provider.ToolKindToolSearch || content.ToolResult.Kind == provider.ToolKindHosted) {
 			if err := s.closePendingItems(); err != nil {
 				return err
 			}
-			if err := s.closeToolCall(content.ToolResult.ID); err != nil {
-				return err
+			if i, ok := s.toolCallByID[content.ToolResult.ID]; ok && s.toolCalls[i].IsHostedSearch() && content.ToolResult.Kind == provider.ToolKindToolSearch {
+				s.toolCalls[i].HasResult = true
+				if err := s.closeToolCall(content.ToolResult.ID); err != nil {
+					return err
+				}
 			}
 			index := s.reserveOutputIndex(streamItemToolResult, len(s.toolResults))
 			s.toolResults = append(s.toolResults, *content.ToolResult)
@@ -1035,12 +1043,7 @@ func contentFiltered(c *provider.Completion) bool {
 	if c.Message == nil {
 		return true
 	}
-	for _, call := range c.Message.ToolCalls() {
-		if callerOwned(call.Kind, call.Execution) {
-			return true
-		}
-	}
-	return c.Message.Refusal() == ""
+	return c.Message.HasCallerToolCalls() || c.Message.Refusal() == ""
 }
 
 func (s *StreamingAccumulator) contentFiltered() bool {
@@ -1051,7 +1054,7 @@ func (s *StreamingAccumulator) contentFiltered() bool {
 		return false
 	}
 	for _, call := range s.toolCalls {
-		if callerOwned(call.Kind, call.Execution) {
+		if !call.IsHostedSearch() {
 			return true
 		}
 	}
@@ -1062,12 +1065,6 @@ func (s *StreamingAccumulator) contentFiltered() bool {
 		}
 	}
 	return true
-}
-
-// callerOwned reports whether the client executes the call. Hosted tool search
-// runs server side and has already finished when its result arrives.
-func callerOwned(kind provider.ToolKind, execution string) bool {
-	return kind != provider.ToolKindToolSearch || execution == "client"
 }
 
 func (s *StreamingAccumulator) itemIncomplete() bool {
@@ -1297,16 +1294,7 @@ func (s *StreamingAccumulator) streamedContent() []provider.Content {
 			}
 
 		case streamItemToolCall:
-			tc := &s.toolCalls[ref.index]
-			call := provider.ToolCall{
-				ID:        tc.ID,
-				Async:     tc.Async,
-				Kind:      tc.Kind,
-				Name:      tc.Name,
-				Namespace: tc.Namespace,
-				Execution: tc.Execution,
-				Arguments: tc.Arguments,
-			}
+			call := s.toolCalls[ref.index].ToolCall
 
 			// A truncated call keeps its empty arguments — fabricating "{}"
 			// would disguise an aborted call as a valid zero-argument one.
@@ -1348,6 +1336,7 @@ func (s *StreamingAccumulator) Result() *provider.Completion {
 		Tier:         s.tier,
 
 		InputTransformations: s.inputTransformations,
+		ToolStatuses:         s.toolStatuses,
 
 		Message: &provider.Message{
 			Role:    provider.MessageRoleAssistant,

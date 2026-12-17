@@ -9,8 +9,6 @@ import (
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
 	"github.com/adrianliechti/wingman/pkg/provider"
-	"github.com/adrianliechti/wingman/pkg/provider/tools"
-	"github.com/adrianliechti/wingman/pkg/provider/tools/custom"
 
 	"google.golang.org/genai/interactions/models/interactions"
 )
@@ -226,9 +224,6 @@ func convertMessages(messages []provider.Message) ([]interactions.Step, error) {
 			if call := part.ToolCall; call != nil {
 				flush()
 				arguments := call.Arguments
-				if call.Kind == provider.ToolKindCustom && !custom.IsWrapped(arguments) {
-					arguments = custom.Wrap(arguments)
-				}
 				if arguments == "" {
 					arguments = "{}"
 				}
@@ -387,10 +382,6 @@ func fileContent(file *provider.File) (interactions.Content, error) {
 func convertTools(definitions []provider.Tool) ([]interactions.Tool, error) {
 	var functions []interactions.Tool
 	for _, tool := range definitions {
-		tool, err := tools.Function(tool)
-		if err != nil {
-			return nil, err
-		}
 		functions = append(functions, interactions.NewTool(interactions.Function{
 			Name: new(tool.Name), Description: new(tool.Description), Parameters: tool.Parameters,
 		}))

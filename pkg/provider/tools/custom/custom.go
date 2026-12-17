@@ -1,13 +1,5 @@
-// Package custom emulates OpenAI's freeform custom tools on backends that only
-// accept JSON-schema function tools (Anthropic, Bedrock, Google, and the
-// OpenAI Chat Completions surface).
-//
-// A freeform tool takes raw text, not a JSON object. Backends without a native
-// equivalent declare it as a function tool with a single string parameter (see
-// FunctionTool); the call's freeform text then travels as that parameter's
-// value. Wrap and Unwrap convert between the two representations at the
-// backend boundary, so a client that registered a custom tool keeps seeing
-// freeform input end-to-end.
+// Package custom carries freeform client input in one string argument
+// across all completion protocols.
 package custom
 
 import (
@@ -22,25 +14,20 @@ import (
 // an emulated custom tool.
 const InputParameter = "input"
 
-// FunctionTool renders a freeform custom tool as a plain function tool whose
-// only parameter is the freeform text, for backends without a native
-// equivalent. The tool keeps its name and description so calls round-trip
-// under the name the client registered.
 func FunctionTool(t provider.Tool) provider.Tool {
-	description := t.Description
-
-	if description == "" {
-		description = "Call this tool with a single freeform text input."
+	description := `Call this function with one JSON argument object {"input":"<complete tool input>"}.`
+	if t.Description != "" {
+		description += " The following instructions describe the contents of the input string.\n\n" + t.Description
 	}
 
 	return provider.Tool{
 		Name:        t.Name,
 		Namespace:   t.Namespace,
 		Description: description,
-
-		// defer_loading is a property of the declaration, not of the input
-		// shape, so it survives the downgrade unchanged
-		Deferred: t.Deferred,
+		Deferred:    t.Deferred,
+		Async:       t.Async,
+		InputScoped: t.InputScoped,
+		Strict:      new(false),
 
 		Parameters: map[string]any{
 			"type": "object",
@@ -209,6 +196,7 @@ func partialInputBody(args string) (string, bool) {
 // broader match would swallow a genuine JSON payload that happens to carry an
 // "input" field.
 func unwrap(args string) (string, bool) {
+	args = strings.TrimSpace(args)
 	if len(args) == 0 || args[0] != '{' {
 		return "", false
 	}
@@ -225,7 +213,7 @@ func unwrap(args string) (string, bool) {
 
 	raw, ok := fields[InputParameter]
 
-	if !ok {
+	if !ok || raw.Kind() != '"' {
 		return "", false
 	}
 
@@ -236,4 +224,14 @@ func unwrap(args string) (string, bool) {
 	}
 
 	return input, true
+}
+
+// declaredInput also reads an empty object as empty input. Anthropic and
+// Gemini report a call to a declared custom tool without arguments that way.
+func declaredInput(args string) (string, bool) {
+	if input, ok := unwrap(args); ok {
+		return input, true
+	}
+	var fields map[string]jsontext.Value
+	return "", json.Unmarshal([]byte(strings.TrimSpace(args)), &fields) == nil && fields != nil && len(fields) == 0
 }

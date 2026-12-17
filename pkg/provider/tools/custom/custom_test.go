@@ -52,7 +52,7 @@ func TestFunctionToolSchemaIsNotStrict(t *testing.T) {
 		t.Fatal("emulated schema must not set additionalProperties")
 	}
 
-	if tool.Strict != nil {
+	if tool.Strict == nil || *tool.Strict {
 		t.Fatal("emulated schema must not request strict validation")
 	}
 }

@@ -16,7 +16,7 @@ import (
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/test/harness"
 
-	sdk "github.com/openai/openai-go/v4/responses"
+	"github.com/openai/openai-go/v4/responses"
 )
 
 type responsesContractCompleter struct {
@@ -99,7 +99,7 @@ func TestAccumulatorResponsesContract(t *testing.T) {
 					t.Fatal("event emitted after the terminal response")
 				}
 				data, _ := json.Marshal(event.Data)
-				var typed sdk.ResponseStreamEventUnion
+				var typed responses.ResponseStreamEventUnion
 				if err := json.Unmarshal(data, &typed); err != nil {
 					t.Fatalf("OpenAI SDK rejected %s: %v", event.Event, err)
 				}

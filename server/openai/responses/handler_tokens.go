@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
+	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/tokens"
 	"github.com/adrianliechti/wingman/server/openai/shared"
 )
@@ -54,9 +55,14 @@ func (h *Handler) handleInputTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	opts := &provider.CompleteOptions{Tools: tools}
+	if err := h.configureWeb(r.Context(), req, opts, messages); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	count := tokens.Estimate(h.CompletionModelID(req.Model), tokens.Input{
 		Messages: messages,
-		Tools:    tools,
+		Tools:    opts.Tools,
 	})
 
 	writeJson(w, InputTokensResponse{

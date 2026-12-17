@@ -3,9 +3,6 @@ package codex
 import (
 	"encoding/json/v2"
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -14,6 +11,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/wingman/test/harness"
+	"github.com/adrianliechti/wingman/test/harness/clitools"
 )
 
 const projectReadCommand = "cat pricing.py invoice.py test_invoice.py order.json expected.json"
@@ -249,35 +247,22 @@ func TestCodexOfflineProjectRepair(t *testing.T) {
 -        "item_count": len(items),
 +        "item_count": sum(item["quantity"] for item in items),
 *** End Patch`
-	calls := 0
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Method != "POST" || req.URL.Path != "/v1/responses" {
-			t.Errorf("unexpected upstream request: %s %s", req.Method, req.URL.Path)
-			http.NotFound(w, req)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		calls++
-		switch calls {
-		case 1, 4:
-			io.WriteString(w, toolStreamWithID("function_call", "exec_command", fmt.Sprintf("tests_%d", calls), `{"cmd":"python3 -m unittest -v","yield_time_ms":1000}`))
-		case 2:
-			input, _ := json.Marshal(map[string]any{"cmd": projectReadCommand})
-			io.WriteString(w, toolStreamWithID("function_call", "exec_command", "read", string(input)))
-		case 3:
-			io.WriteString(w, toolStreamWithID("custom_tool_call", "apply_patch", "patch", patch))
-		case 5:
-			io.WriteString(w, strings.ReplaceAll(textStream(), "WINGMAN_E2E_OK", scenario.want))
-		default:
-			t.Errorf("unexpected extra CLI request %d", calls)
-		}
-	}))
-	t.Cleanup(upstream.Close)
-	actual, exchanges, dir, events := runCodexWithOptions(t, binary, harness.Endpoint{Name: "offline", BaseURL: upstream.URL + "/v1", APIKey: "test"}, "wingman-fixture", scenario.prompt, "", scenario.options)
+	const model = "gpt-6.2-sol"
+	command := func(id, cmd, want string) []clitools.Call {
+		return []clitools.Call{{ID: id, Name: "exec_command", Args: map[string]string{"cmd": cmd}, Evidence: want}}
+	}
+	script := clitools.Script{Model: model, Answer: scenario.want, Turns: [][]clitools.Call{
+		command("before", harness.ProjectTestCommand, "FAILED"),
+		command("read", projectReadCommand, "def line_total"),
+		{{ID: "patch", Name: "apply_patch", Args: map[string]string{"input": patch}, Evidence: "invoice.py"}},
+		command("after", harness.ProjectTestCommand, "OK"),
+	}}
+	endpoint := script.Start(t, model)
+	actual, exchanges, dir, events := runCodexWithOptions(t, binary, endpoint, model, scenario.prompt, "", scenario.options)
 	if actual != (outcome{Answer: scenario.want, Read: true, Edited: true}) {
 		t.Errorf("unexpected CLI outcome: %+v", actual)
 	}
-	tools := checkExchanges(t, exchanges, "wingman-fixture")
+	tools := checkExchanges(t, exchanges, model)
 	if len(tools) != 2 || !tools["exec_command"] || !tools["apply_patch"] {
 		t.Errorf("unexpected project tools: %v", tools)
 	}

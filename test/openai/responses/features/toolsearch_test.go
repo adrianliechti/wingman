@@ -126,21 +126,34 @@ func requireFunctionCall(t *testing.T, label string, body map[string]any, name s
 	t.Fatalf("[%s] no function_call named %q found", label, name)
 }
 
-// TestToolSearchSSE is the streaming variant; the SSE event sequence and item
-// shape must agree between wingman and OpenAI for the same request.
+// Only declare the search tool so even a backend that inlines deferred
+// definitions must ask the caller to discover the function.
 func TestToolSearchSSE(t *testing.T) {
-	t.Skip("tool_search streaming semantics are not implemented consistently across backing providers yet")
-
 	h := openai.New(t)
 
 	for _, model := range openai.DefaultModels() {
 		t.Run(model.Name, func(t *testing.T) {
 			body := map[string]any{
-				"input": "What's the weather in London? Use any tools you have available to find out.",
-				"tools": []any{toolSearchClient, deferredWeatherTool},
+				"input": "Call tool_search once to find a tool for checking the weather in London. Do not include a text response.",
+				"tools": []any{toolSearchClient},
 			}
 
-			_, _ = responses.CompareSSE(t, h, model, body)
+			_, events := responses.CompareSSE(t, h, model, body)
+			var callID string
+			for _, event := range events {
+				item, _ := event.Data["item"].(map[string]any)
+				if item["type"] != "tool_search_call" {
+					continue
+				}
+				id, _ := item["call_id"].(string)
+				if item["execution"] != "client" || id == "" || callID != "" && callID != id {
+					t.Fatalf("invalid client search identity: %v", item)
+				}
+				callID = id
+			}
+			if callID == "" {
+				t.Fatal("missing client search call")
+			}
 		})
 	}
 }

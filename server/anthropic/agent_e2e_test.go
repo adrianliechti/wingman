@@ -19,12 +19,12 @@ import (
 )
 
 type agentLookup struct {
-	calls int
+	calls    int
+	deferred *bool
 }
 
 func (p *agentLookup) Tools(context.Context) ([]provider.Tool, error) {
-	deferred := true
-	return []provider.Tool{{Name: "lookup", Deferred: &deferred, Parameters: map[string]any{"type": "object", "properties": map[string]any{}}}}, nil
+	return []provider.Tool{{Name: "lookup", Deferred: p.deferred, Parameters: map[string]any{"type": "object", "properties": map[string]any{}}}}, nil
 }
 
 func (p *agentLookup) Execute(context.Context, string, map[string]any) (any, error) {
@@ -72,11 +72,14 @@ func TestHostedSearchThenAgentToolE2E(t *testing.T) {
 							return nil, err
 						}
 						requests = append(requests, body)
-						if len(requests) > 2 {
-							return nil, fmt.Errorf("agent made an unexpected third request")
+						if len(requests) > 3 {
+							return nil, fmt.Errorf("agent made an unexpected fourth request")
 						}
-						wire := searchStream(backendName)
+						wire := searchStream(backendName, api)
 						if len(requests) == 2 {
+							wire = functionStream(backendName, "lookup", "call_1", "{}")
+						}
+						if len(requests) == 3 {
 							wire = claudeFeatureStream
 							if backendName == "openai" {
 								wire = responsesFeatureStream
@@ -92,7 +95,7 @@ func TestHostedSearchThenAgentToolE2E(t *testing.T) {
 						backend, err = openai.NewResponder("https://upstream.invalid", "gpt-5.4", openai.WithClient(client), openai.WithMaxRetries(0))
 					}
 					require.NoError(t, err)
-					lookup := &agentLookup{}
+					lookup := &agentLookup{deferred: new(true)}
 					agent, err := react.New("target", react.WithCompleter(backend), react.WithTools(lookup))
 					require.NoError(t, err)
 					body := map[string]any{"model": "target", "stream": stream}
@@ -108,17 +111,13 @@ func TestHostedSearchThenAgentToolE2E(t *testing.T) {
 					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 					require.Contains(t, rec.Body.String(), "done")
 					require.Equal(t, 1, lookup.calls)
-					require.Len(t, requests, 2)
-					replayed, err := json.Marshal(requests[1])
+					require.Len(t, requests, 3)
+					replayed, err := json.Marshal(requests[2])
 					require.NoError(t, err)
 					require.Contains(t, string(replayed), "READY")
-					if backendName == "claude" {
-						require.Contains(t, string(replayed), `"type":"server_tool_use"`)
-						require.Contains(t, string(replayed), `"type":"tool_search_tool_result"`)
-					} else {
-						require.Contains(t, string(replayed), `"type":"tool_search_call"`)
-						require.Contains(t, string(replayed), `"type":"tool_search_output"`)
-					}
+					require.Contains(t, string(replayed), "Loaded functions: lookup")
+					require.NotContains(t, string(replayed), "defer_loading")
+					require.NotContains(t, string(replayed), "server_tool_use")
 				})
 			}
 		}

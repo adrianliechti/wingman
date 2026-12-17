@@ -15,6 +15,10 @@ func (h *Handler) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if err := validateToolsetHeaders(req.Tools, r.Header.Values("anthropic-beta")); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	if err := validateAPIVersion(r.Header.Get("anthropic-version"), req.Messages); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -48,7 +52,7 @@ func (h *Handler) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	messages, err := toMessages(system, req.Messages)
+	messages, err := toMessages(system, req.Messages, req.Tools...)
 
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -66,6 +70,11 @@ func (h *Handler) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := h.configureWeb(r.Context(), req.Tools, req.Messages, options, messages); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	options.ToolDecider = h.ToolDecider(r.Context(), options.Tools)
 	if req.Stream {
 		h.handleMessagesStream(w, r, req, completer, messages, options)
 	} else {
@@ -108,6 +117,19 @@ func toCompleteOptions(req MessageRequest) (*provider.CompleteOptions, error) {
 			}
 
 		case "tool":
+			for _, group := range tools {
+				if len(group.Tools) == 0 {
+					continue
+				}
+				if group.Name == req.ToolChoice.Name {
+					return nil, fmt.Errorf("tool_choice cannot force a toolset")
+				}
+				for _, member := range group.Tools {
+					if member.Name == req.ToolChoice.Name || group.Name+"_"+member.Name == req.ToolChoice.Name {
+						return nil, fmt.Errorf("tool_choice cannot force a toolset member")
+					}
+				}
+			}
 			options.ToolOptions = &provider.ToolOptions{
 				Choice:                   provider.ToolChoiceAny,
 				Allowed:                  []string{req.ToolChoice.Name},
@@ -423,9 +445,16 @@ func (h *Handler) handleMessagesComplete(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
+	result.Usage.ServerToolUse = webUsage(completion.Message)
 	result.Usage.Speed = speedFromTier(completion.Tier)
 
 	if completion.Message != nil {
+		for _, part := range completion.Message.Content {
+			if err := validateToolUse(part.ToolCall, options.Tools, completion); err != nil {
+				writeError(w, http.StatusBadGateway, err)
+				return
+			}
+		}
 		result.Content = toContentBlocks(completion.Message.Content)
 		reason := toStopReason(completion)
 		result.StopReason = &reason
@@ -529,6 +558,7 @@ func (h *Handler) handleMessagesStream(w http.ResponseWriter, r *http.Request, r
 
 		return nil
 	})
+	accumulator.tools = options.Tools
 
 	for completion, err := range completer.Complete(r.Context(), messages, options) {
 		if err != nil {
