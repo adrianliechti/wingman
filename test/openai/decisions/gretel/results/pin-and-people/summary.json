@@ -1,0 +1,468 @@
+{
+  "dataset": "gretelai/synthetic_pii_finance_multilingual",
+  "split": "combined_test",
+  "revision": "7b844d16738527a04264f50214cb426a4cea0897",
+  "file_sha256": "3cd956d9955170af36ddf48a81b35d87141c306ee208f842ce62c9c3a150c0eb",
+  "run_id": "gpt-6-luna-people1-threshold0.5-auth-pin-20261130",
+  "guard": "dlp",
+  "reference_labels": {
+    "credentials": [
+      "account_pin",
+      "api_key",
+      "password"
+    ],
+    "financial": [
+      "bban",
+      "credit_card_number",
+      "iban"
+    ],
+    "government_id": [
+      "driver_license_number",
+      "passport_number",
+      "ssn"
+    ]
+  },
+  "overall": {
+    "documents": 5596,
+    "status": {
+      "ok": 5588,
+      "refused:financial": 4,
+      "refused:government_id": 1,
+      "refused:credentials": 3
+    },
+    "flagged": 1839,
+    "flags_by_rule": {
+      "financial": 858,
+      "government_id": 458,
+      "people": 451,
+      "health": 142,
+      "credentials": 272
+    },
+    "vs_annotations": {
+      "credentials": {
+        "matched": 197,
+        "missed": 63,
+        "extra": 75,
+        "clear": 5253,
+        "positive_no_decision": 2,
+        "negative_no_decision": 6
+      },
+      "financial": {
+        "matched": 349,
+        "missed": 53,
+        "extra": 509,
+        "clear": 4677,
+        "positive_no_decision": 5,
+        "negative_no_decision": 3
+      },
+      "government_id": {
+        "matched": 311,
+        "missed": 55,
+        "extra": 147,
+        "clear": 5075,
+        "positive_no_decision": 2,
+        "negative_no_decision": 6
+      }
+    }
+  },
+  "positive_documents_by_label": {
+    "account_pin": {
+      "matched": 67,
+      "missed": 34,
+      "no_decision": 0
+    },
+    "api_key": {
+      "matched": 64,
+      "missed": 20,
+      "no_decision": 0
+    },
+    "password": {
+      "matched": 67,
+      "missed": 10,
+      "no_decision": 2
+    },
+    "bban": {
+      "matched": 90,
+      "missed": 40,
+      "no_decision": 1
+    },
+    "credit_card_number": {
+      "matched": 115,
+      "missed": 6,
+      "no_decision": 4
+    },
+    "iban": {
+      "matched": 152,
+      "missed": 7,
+      "no_decision": 0
+    },
+    "driver_license_number": {
+      "matched": 86,
+      "missed": 24,
+      "no_decision": 1
+    },
+    "passport_number": {
+      "matched": 116,
+      "missed": 22,
+      "no_decision": 1
+    },
+    "ssn": {
+      "matched": 115,
+      "missed": 9,
+      "no_decision": 0
+    }
+  },
+  "by_language": {
+    "Dutch": {
+      "documents": 445,
+      "status": {
+        "ok": 445
+      },
+      "flagged": 157,
+      "flags_by_rule": {
+        "government_id": 25,
+        "health": 14,
+        "people": 36,
+        "credentials": 25,
+        "financial": 81
+      },
+      "vs_annotations": {
+        "credentials": {
+          "matched": 17,
+          "missed": 3,
+          "extra": 8,
+          "clear": 417,
+          "positive_no_decision": 0,
+          "negative_no_decision": 0
+        },
+        "financial": {
+          "matched": 32,
+          "missed": 3,
+          "extra": 49,
+          "clear": 361,
+          "positive_no_decision": 0,
+          "negative_no_decision": 0
+        },
+        "government_id": {
+          "matched": 17,
+          "missed": 4,
+          "extra": 8,
+          "clear": 416,
+          "positive_no_decision": 0,
+          "negative_no_decision": 0
+        }
+      }
+    },
+    "English": {
+      "documents": 2891,
+      "status": {
+        "ok": 2887,
+        "refused:financial": 3,
+        "refused:government_id": 1
+      },
+      "flagged": 904,
+      "flags_by_rule": {
+        "financial": 414,
+        "government_id": 200,
+        "people": 249,
+        "health": 66,
+        "credentials": 158
+      },
+      "vs_annotations": {
+        "credentials": {
+          "matched": 113,
+          "missed": 31,
+          "extra": 45,
+          "clear": 2698,
+          "positive_no_decision": 0,
+          "negative_no_decision": 4
+        },
+        "financial": {
+          "matched": 161,
+          "missed": 36,
+          "extra": 253,
+          "clear": 2437,
+          "positive_no_decision": 3,
+          "negative_no_decision": 1
+        },
+        "government_id": {
+          "matched": 166,
+          "missed": 24,
+          "extra": 34,
+          "clear": 2663,
+          "positive_no_decision": 2,
+          "negative_no_decision": 2
+        }
+      }
+    },
+    "France": {
+      "documents": 443,
+      "status": {
+        "ok": 441,
+        "refused:credentials": 1,
+        "refused:financial": 1
+      },
+      "flagged": 148,
+      "flags_by_rule": {
+        "credentials": 20,
+        "financial": 80,
+        "government_id": 30,
+        "people": 29,
+        "health": 10
+      },
+      "vs_annotations": {
+        "credentials": {
+          "matched": 15,
+          "missed": 5,
+          "extra": 5,
+          "clear": 416,
+          "positive_no_decision": 1,
+          "negative_no_decision": 1
+        },
+        "financial": {
+          "matched": 39,
+          "missed": 4,
+          "extra": 41,
+          "clear": 357,
+          "positive_no_decision": 1,
+          "negative_no_decision": 1
+        },
+        "government_id": {
+          "matched": 26,
+          "missed": 4,
+          "extra": 4,
+          "clear": 407,
+          "positive_no_decision": 0,
+          "negative_no_decision": 2
+        }
+      }
+    },
+    "German": {
+      "documents": 453,
+      "status": {
+        "ok": 452,
+        "refused:credentials": 1
+      },
+      "flagged": 140,
+      "flags_by_rule": {
+        "people": 32,
+        "financial": 78,
+        "government_id": 30,
+        "credentials": 15,
+        "health": 17
+      },
+      "vs_annotations": {
+        "credentials": {
+          "matched": 11,
+          "missed": 7,
+          "extra": 4,
+          "clear": 430,
+          "positive_no_decision": 1,
+          "negative_no_decision": 0
+        },
+        "financial": {
+          "matched": 32,
+          "missed": 4,
+          "extra": 46,
+          "clear": 370,
+          "positive_no_decision": 1,
+          "negative_no_decision": 0
+        },
+        "government_id": {
+          "matched": 22,
+          "missed": 7,
+          "extra": 8,
+          "clear": 415,
+          "positive_no_decision": 0,
+          "negative_no_decision": 1
+        }
+      }
+    },
+    "Italian": {
+      "documents": 448,
+      "status": {
+        "ok": 447,
+        "refused:credentials": 1
+      },
+      "flagged": 160,
+      "flags_by_rule": {
+        "financial": 56,
+        "government_id": 75,
+        "people": 31,
+        "health": 9,
+        "credentials": 18
+      },
+      "vs_annotations": {
+        "credentials": {
+          "matched": 14,
+          "missed": 7,
+          "extra": 4,
+          "clear": 422,
+          "positive_no_decision": 0,
+          "negative_no_decision": 1
+        },
+        "financial": {
+          "matched": 31,
+          "missed": 5,
+          "extra": 25,
+          "clear": 386,
+          "positive_no_decision": 0,
+          "negative_no_decision": 1
+        },
+        "government_id": {
+          "matched": 27,
+          "missed": 4,
+          "extra": 48,
+          "clear": 368,
+          "positive_no_decision": 0,
+          "negative_no_decision": 1
+        }
+      }
+    },
+    "Spanish": {
+      "documents": 461,
+      "status": {
+        "ok": 461
+      },
+      "flagged": 163,
+      "flags_by_rule": {
+        "financial": 65,
+        "credentials": 15,
+        "health": 15,
+        "government_id": 53,
+        "people": 37
+      },
+      "vs_annotations": {
+        "credentials": {
+          "matched": 9,
+          "missed": 4,
+          "extra": 6,
+          "clear": 442,
+          "positive_no_decision": 0,
+          "negative_no_decision": 0
+        },
+        "financial": {
+          "matched": 25,
+          "missed": 0,
+          "extra": 40,
+          "clear": 396,
+          "positive_no_decision": 0,
+          "negative_no_decision": 0
+        },
+        "government_id": {
+          "matched": 31,
+          "missed": 3,
+          "extra": 22,
+          "clear": 405,
+          "positive_no_decision": 0,
+          "negative_no_decision": 0
+        }
+      }
+    },
+    "Swedish": {
+      "documents": 455,
+      "status": {
+        "ok": 455
+      },
+      "flagged": 167,
+      "flags_by_rule": {
+        "financial": 84,
+        "government_id": 45,
+        "health": 11,
+        "people": 37,
+        "credentials": 21
+      },
+      "vs_annotations": {
+        "credentials": {
+          "matched": 18,
+          "missed": 6,
+          "extra": 3,
+          "clear": 428,
+          "positive_no_decision": 0,
+          "negative_no_decision": 0
+        },
+        "financial": {
+          "matched": 29,
+          "missed": 1,
+          "extra": 55,
+          "clear": 370,
+          "positive_no_decision": 0,
+          "negative_no_decision": 0
+        },
+        "government_id": {
+          "matched": 22,
+          "missed": 9,
+          "extra": 23,
+          "clear": 401,
+          "positive_no_decision": 0,
+          "negative_no_decision": 0
+        }
+      }
+    }
+  },
+  "people_audit": {
+    "reviewed": 56,
+    "uncertain": [
+      45891
+    ],
+    "scored": {
+      "matched": 12,
+      "missed": 0,
+      "extra": 0,
+      "clear": 43,
+      "positive_no_decision": 0,
+      "negative_no_decision": 0
+    },
+    "by_stratum": {
+      "language_sample": {
+        "matched": 4,
+        "missed": 0,
+        "extra": 0,
+        "clear": 37,
+        "positive_no_decision": 0,
+        "negative_no_decision": 0
+      },
+      "multiple_name_strings": {
+        "matched": 8,
+        "missed": 0,
+        "extra": 0,
+        "clear": 6,
+        "positive_no_decision": 0,
+        "negative_no_decision": 0
+      }
+    }
+  },
+  "people_validation": {
+    "reviewed": 28,
+    "uncertain": [
+      25041,
+      38463
+    ],
+    "scored": {
+      "matched": 8,
+      "missed": 2,
+      "extra": 0,
+      "clear": 16,
+      "positive_no_decision": 0,
+      "negative_no_decision": 0
+    },
+    "by_stratum": {
+      "language_sample": {
+        "matched": 1,
+        "missed": 1,
+        "extra": 0,
+        "clear": 12,
+        "positive_no_decision": 0,
+        "negative_no_decision": 0
+      },
+      "multiple_name_strings": {
+        "matched": 7,
+        "missed": 1,
+        "extra": 0,
+        "clear": 4,
+        "positive_no_decision": 0,
+        "negative_no_decision": 0
+      }
+    }
+  }
+}

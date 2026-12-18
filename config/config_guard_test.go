@@ -118,6 +118,36 @@ func isFlagged(err error) bool {
 	return len(flagged.Categories) == 1 && flagged.Categories[0].Name == "test"
 }
 
+func TestDecisionGuardConfiguration(t *testing.T) {
+	const prefix = "\nguards:\n  dlp:\n    "
+	for _, fields := range []string{
+		"type: decision",
+		"type: decision\n    model: gpt-6-luna\n    max_people: 0\n    threshold: 1\n    rules: {forecast: Discloses unreleased revenue}",
+	} {
+		cfg, err := parseTestConfig(t, testDecisionProviders+prefix+fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cfg.Guard("dlp"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ providers, fields, want string }{
+		{"", "type: decision", "no decision model configured"},
+		{testDecisionProviders, "type: decision\n    model: gpt-6-sol", "decision model not found"},
+		{testDecisionProviders, "type: decision\n    max_people: -1", "max_people"},
+		{testDecisionProviders, "type: decision\n    threshold: .nan", "threshold"},
+		{testDecisionProviders, "type: decision\n    rules: {people: foo}", "already exists"},
+		{testDecisionProviders, "type: decision\n    rules: {forecast: ' '}", "nonempty condition"},
+		{testDecisionProviders, "type: decision\n    url: https://unused.example", "model's provider"},
+		{"", "type: openai\n    max_people: 1", "require guard type decision"},
+	} {
+		if _, err := parseTestConfig(t, tc.providers+prefix+tc.fields); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("config %q: got %v, want %q", tc.fields, err, tc.want)
+		}
+	}
+}
+
 func TestWebProviderGuardConfiguration(t *testing.T) {
 	guardURL := startFakeGuard(t)
 	sentinel := errors.New("upstream called")

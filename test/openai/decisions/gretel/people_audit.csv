@@ -1,0 +1,57 @@
+source_id,expected_people,review_basis
+33409,no,Generic parties and a placeholder agent
+41662,no,One name repeated in a fund title
+43387,no,One named recipient and a placeholder sender
+45891,uncertain,The employee reference and truncated contact name could identify the same person
+32541,no,One named customer and a shared support line
+44766,no,General guidance with anonymous roles
+49888,yes,Separately named payer and payee
+32578,no,The addressee and payer are the same person
+29891,no,One named customer and a stamp trading business
+21130,no,One policyholder named twice
+23874,no,Only a company with a personal name
+2720,no,Company financial statement
+1177,no,One named supplier and general safety instructions
+18790,no,Company identifier and accounting fields
+24521,yes,Two different personal names in separate payment fields
+11822,no,One named borrower and a bank placeholder
+5620,no,One named supplier in a safety sheet
+1391,yes,The lender representative and borrower are different people
+29975,no,One policyholder and generic beneficiary definitions
+27908,no,Machine identifiers and a rule definition
+15342,no,Template with employer and employee placeholders
+4864,no,Statement balances and transaction references
+4202,no,One named supplier representative and a placeholder client representative
+20475,yes,Three transaction parties with distinct names
+30835,no,Shared marketing address and generic recipient
+26700,no,One account holder repeated in each transaction
+8675,yes,Two named trading parties
+21480,yes,Named payer and payee with different addresses
+15351,no,One applicant repeated in the signature
+25219,no,Broker identifiers and session status
+1509,yes,Five named customers in a table
+25871,yes,Named patient and treating physician
+1361,no,Organizations and unnamed employees
+22351,no,One named pension participant
+6473,no,Financial totals and account headings
+30764,no,One named founder and placeholder partners
+19102,no,The same named consignee contact appears twice
+4300,yes,Ten named people in a table
+26910,no,One named pension participant and a pension fund
+21322,no,One named vendor and an auditor placeholder
+30687,no,One customer and shared insurer contacts
+11551,no,Both worker names are template placeholders
+14396,no,One named recipient with the same tax ID repeated
+21365,no,One policyholder and a named dog
+17988,no,One example customer in a privacy notice
+9328,no,One named cardholder and a shared helpline
+17044,yes,Named customer and named signatory
+9359,no,One example name and a signatory placeholder
+24628,no,Financial statement totals
+6463,no,Bank message with company and reference codes
+9889,no,One student repeated in the application
+27336,no,Corporate borrower and shared contacts
+8506,no,Bank message with institutional codes
+4613,no,One business owner and their company
+24682,yes,Two named shareholders
+11748,yes,Named applicant and two named employment contacts
