@@ -50,7 +50,7 @@ func (s *Synthesizer) Synthesize(ctx context.Context, content string, options *p
 			options = new(provider.SynthesizeOptions)
 		}
 
-		if strings.EqualFold(strings.TrimPrefix(s.model, "models/"), "lyria-3.5") {
+		if isLyriaModel(s.model) {
 			result, err := s.synthesizeMusic(ctx, content, options.Format)
 			yield(result, err)
 			return

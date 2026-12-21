@@ -114,3 +114,17 @@ func TestSynthesizeMusicErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestIsLyriaModel(t *testing.T) {
+	for model, want := range map[string]bool{
+		"lyria-3.5":            true,
+		"models/lyria-4":       true,
+		"Lyria-4":              true,
+		"lyria-realtime-exp":   false,
+		"gemini-3.8-flash-tts": false,
+	} {
+		if got := isLyriaModel(model); got != want {
+			t.Errorf("isLyriaModel(%q) = %v, want %v", model, got, want)
+		}
+	}
+}

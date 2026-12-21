@@ -269,3 +269,41 @@ func TestSanitizeSchemaLosslessNumbers(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeSchemaNonStandardKeywords(t *testing.T) {
+	cases := []struct {
+		name, schema, want string
+	}{
+		{"nullable string", `{"type":"string","nullable":true}`, `{"type":["string","null"]}`},
+		{"nullable type list", `{"type":["string","integer"],"nullable":true}`, `{"type":["string","integer","null"]}`},
+		{"nullable already null", `{"type":["string","null"],"nullable":true}`, `{"type":["string","null"]}`},
+		{"not nullable", `{"type":"string","nullable":false}`, `{"type":"string"}`},
+		{"nullable enum", `{"type":"string","enum":["a","b"],"nullable":true}`, `{"anyOf":[{"enum":["a","b"],"type":"string"},{"type":"null"}]}`},
+		{"nullable ref", `{"$ref":"#/$defs/a","nullable":true}`, `{"anyOf":[{"$ref":"#/$defs/a"},{"type":"null"}]}`},
+		{"vendor extension", `{"type":"string","x-order":1,"description":"Name"}`, `{"description":"Name (Constraints: x-order 1)","type":"string"}`},
+		{"object example", `{"type":"object","properties":{"a":{"type":"string"}},"example":{"a":"x"}}`, `{"description":"Constraints: example {\"a\":\"x\"}","properties":{"a":{"type":"string"}},"type":"object"}`},
+		{"standard annotations", `{"type":"string","title":"T","examples":["x"],"default":"x","deprecated":false,"$comment":"c"}`, `{"$comment":"c","default":"x","deprecated":false,"examples":["x"],"title":"T","type":"string"}`},
+		{"property named nullable", `{"type":"object","properties":{"nullable":{"type":"boolean"}}}`, `{"properties":{"nullable":{"type":"boolean"}},"type":"object"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var schema map[string]any
+			if err := json.Unmarshal([]byte(tc.schema), &schema); err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(SanitizeSchema(schema), json.Deterministic(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("got  %s\nwant %s", got, tc.want)
+			}
+			unchanged, _ := json.Marshal(schema, json.Deterministic(true))
+			var original map[string]any
+			json.Unmarshal([]byte(tc.schema), &original)
+			if want, _ := json.Marshal(original, json.Deterministic(true)); string(unchanged) != string(want) {
+				t.Error("input schema was mutated")
+			}
+		})
+	}
+}

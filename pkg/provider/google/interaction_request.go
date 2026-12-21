@@ -121,21 +121,32 @@ func convertInteraction(model string, messages []provider.Message, options *prov
 }
 
 // Low is the common floor for Gemini text models: several models do not
-// support minimal or disabling thinking. An omitted effort keeps the default.
+// support minimal or disabling thinking. Gemini Helium (also listed as
+// gemini-4-helium) adds minimal, its near-off level, so disabled thinking maps
+// to it there. An omitted effort keeps the default.
 func thinkingLevel(model string, reasoning *provider.ReasoningOptions) (*interactions.ThinkingLevel, error) {
+	model = strings.TrimPrefix(model, "models/")
+	helium := matchesModel(model, heliumModels)
 	if reasoning.Type == provider.ReasoningTypeDisabled {
+		if helium {
+			return new(interactions.ThinkingLevelMinimal), nil
+		}
 		return new(interactions.ThinkingLevelLow), nil
 	}
 	switch reasoning.Effort {
 	case "":
 		return nil, nil
-	case provider.EffortMinimal, provider.EffortLow:
+	case provider.EffortMinimal:
+		if helium {
+			return new(interactions.ThinkingLevelMinimal), nil
+		}
+		return new(interactions.ThinkingLevelLow), nil
+	case provider.EffortLow:
 		return new(interactions.ThinkingLevelLow), nil
 	case provider.EffortMedium:
 		return new(interactions.ThinkingLevelMedium), nil
 	case provider.EffortXHigh, provider.EffortMax:
-		switch strings.TrimPrefix(model, "models/") {
-		case "gemini-4-neon", "gemini-4-hydrogen":
+		if helium || model == "gemini-4-neon" || model == "gemini-4-hydrogen" {
 			// The SDK does not yet name the fourth thinking level.
 			return new(interactions.ThinkingLevel("xhigh")), nil
 		}

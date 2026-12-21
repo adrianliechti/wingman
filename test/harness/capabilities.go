@@ -25,7 +25,7 @@ type Capabilities struct {
 func RejectsForcedToolChoice(name string) bool {
 	n := strings.ToLower(name)
 
-	for _, p := range []string{"fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2", "opus-5-5", "sonnet-5-5"} {
+	for _, p := range []string{"fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2", "opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"} {
 		if strings.Contains(n, p) {
 			return true
 		}

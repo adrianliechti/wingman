@@ -50,7 +50,7 @@ type Model struct {
 func ModelCapabilities(name string) harness.Capabilities {
 	caps := modelCapabilities(name)
 	caps.NoForcedToolChoice = harness.RejectsForcedToolChoice(name)
-	if strings.Contains(name, "sonnet-5-5") || strings.Contains(name, "opus-5-5") {
+	if strings.Contains(name, "sonnet-5-5") || strings.Contains(name, "opus-5-5") || strings.Contains(name, "sonnet-5-6") || strings.Contains(name, "opus-5-6") {
 		caps.ComputerUse = false
 	}
 
@@ -72,7 +72,7 @@ func modelCapabilities(name string) harness.Capabilities {
 			return harness.Capabilities{StructuredOutput: true, Cache: true}
 		case strings.Contains(n, "-4-0"), strings.Contains(n, "opus-4-1"), strings.Contains(n, "-4-5"):
 			return harness.Capabilities{Thinking: true, StructuredOutput: true, Cache: true, TextEditor: true, ComputerUse: true, Shell: true, ToolSearch: true}
-		case strings.Contains(n, "opus-5-5"), strings.Contains(n, "sonnet-5-5"):
+		case strings.Contains(n, "opus-5-5"), strings.Contains(n, "sonnet-5-5"), strings.Contains(n, "opus-5-6"), strings.Contains(n, "sonnet-5-6"):
 			// The Claude API accepts only computer_toolset_20260801 here,
 			// which wingman does not translate yet.
 			return harness.Capabilities{Thinking: true, StructuredOutput: true, Cache: true, TextEditor: true, Shell: true, ToolSearch: true, Compaction: true}

@@ -333,7 +333,7 @@ func TestFunctionCallOutputPreservesImagePart(t *testing.T) {
 func TestComputerCallOutputExtractsScreenshot(t *testing.T) {
 	pngDataURL := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 
-	payload := `[{"type":"computer_call_output","call_id":"c3","output":{"type":"computer_screenshot","image_url":"` + pngDataURL + `"}}]`
+	payload := `[{"type":"computer_call_output","call_id":"c3","output":{"type":"computer_screenshot","detail":"original","image_url":"` + pngDataURL + `"}}]`
 
 	var input ResponsesInput
 	if err := json.Unmarshal([]byte(payload), &input); err != nil {
@@ -357,6 +357,21 @@ func TestComputerCallOutputExtractsScreenshot(t *testing.T) {
 	}
 	if tr.Parts[0].File.ContentType != "image/png" {
 		t.Fatalf("expected image/png, got %q", tr.Parts[0].File.ContentType)
+	}
+	if got := tr.Parts[0].File.ImageDetail; got != provider.ImageDetailOriginal {
+		t.Fatalf("screenshot detail = %q, want original", got)
+	}
+}
+
+func TestComputerScreenshotDetail(t *testing.T) {
+	output := map[string]any{"type": "computer_screenshot", "image_url": "data:image/png;base64,aGk="}
+	parts, err := computerOutputParts(output)
+	if err != nil || len(parts) != 1 || parts[0].File == nil || parts[0].File.ImageDetail != provider.ImageDetailDefault {
+		t.Fatalf("omitted detail: %+v, %v", parts, err)
+	}
+	output["detail"] = "invalid"
+	if _, err := computerOutputParts(output); err == nil {
+		t.Fatal("accepted invalid screenshot detail")
 	}
 }
 

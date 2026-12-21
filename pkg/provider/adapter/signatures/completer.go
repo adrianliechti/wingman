@@ -322,6 +322,7 @@ func reasoningReplayError(err error) bool {
 		{"thinking", "invalid signature"},
 		{"thinking", "signature verification failed"},
 		{"the final block in an assistant message cannot be thinking"},
+		{"the block is bound to a different conversation"},
 	} {
 		matched := true
 

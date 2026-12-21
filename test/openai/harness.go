@@ -73,7 +73,7 @@ func modelCapabilities(name string) harness.Capabilities {
 			return harness.Capabilities{StructuredOutput: true, Cache: true}
 		case strings.Contains(n, "-4-0"), strings.Contains(n, "opus-4-1"), strings.Contains(n, "-4-5"):
 			return harness.Capabilities{Thinking: true, StructuredOutput: true, Cache: true, TextEditor: true, ComputerUse: true, Shell: true}
-		case strings.Contains(n, "opus-5-5"), strings.Contains(n, "sonnet-5-5"):
+		case strings.Contains(n, "opus-5-5"), strings.Contains(n, "sonnet-5-5"), strings.Contains(n, "opus-5-6"), strings.Contains(n, "sonnet-5-6"):
 			// The Claude API accepts only computer_toolset_20260801 here,
 			// which wingman does not translate yet.
 			return harness.Capabilities{Thinking: true, StructuredOutput: true, Cache: true, TextEditor: true, Shell: true, Compaction: true}

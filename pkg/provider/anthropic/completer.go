@@ -448,6 +448,9 @@ func (c *Completer) streamMessage(ctx context.Context, req *anthropic.BetaMessag
 				case anthropic.BetaStopReasonModelContextWindowExceeded:
 					delta.StopReason = provider.StopReasonContextExceeded
 					delta.Status = provider.CompletionStatusIncomplete
+				case "schema_enforcement_failed":
+					delta.Status = provider.CompletionStatusFailed
+					delta.StopDetails = &provider.StopDetails{Type: string(message.StopReason)}
 				case anthropic.BetaStopReasonMaxTokens:
 					delta.Status = provider.CompletionStatusIncomplete
 					// A tool block starts with an empty input object. If the turn
@@ -491,7 +494,7 @@ func (c *Completer) streamMessage(ctx context.Context, req *anthropic.BetaMessag
 }
 
 func (c *Completer) convertMessageRequest(input []provider.Message, options *provider.CompleteOptions) (*anthropic.BetaMessageNewParams, error) {
-	midSystem := claude.MatchesModel(c.model, []string{"fable-5", "mythos-5", "opus-4-8", "opus-5", "sonnet-5-5", "haiku-5"})
+	midSystem := claude.MatchesModel(c.model, []string{"fable-5", "mythos-5", "opus-4-8", "opus-5", "sonnet-5-5", "sonnet-5-6", "haiku-5"})
 	if !midSystem {
 		input = provider.ResolveInstructions(input)
 	}
@@ -501,7 +504,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 	forcedTool := options != nil && options.ToolOptions != nil && options.ToolOptions.Choice == provider.ToolChoiceAny
 	pinnedEffort := (disabledThinking && claude.MatchesModel(c.model, claude.BetweenToolsModels)) ||
 		((disabledThinking || forcedTool) && claude.MatchesModel(c.model, []string{"haiku-5"}))
-	if pinnedEffort || !claude.MatchesModel(c.model, []string{"fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2", "opus-5", "sonnet-5-5", "haiku-5"}) {
+	if pinnedEffort || !claude.MatchesModel(c.model, []string{"fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2", "opus-5", "sonnet-5-5", "sonnet-5-6", "haiku-5"}) {
 		input, options = provider.ResolveConfigurationUpdates(input, options)
 	}
 	if options == nil {

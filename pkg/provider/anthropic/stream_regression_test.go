@@ -89,6 +89,23 @@ func TestStreamRefusalOutputUsage(t *testing.T) {
 	}
 }
 
+func TestStreamSchemaEnforcementFailed(t *testing.T) {
+	result, err := accumulateStream(t, []string{
+		regressionMessageStart,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\"name\":"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"},"usage":{"output_tokens":8}}`,
+		`{"type":"message_stop"}`,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != provider.CompletionStatusFailed || result.StopDetails == nil || result.StopDetails.Type != "schema_enforcement_failed" {
+		t.Fatalf("schema failure: status=%q details=%+v", result.Status, result.StopDetails)
+	}
+}
+
 func TestStreamToolInputAtBlockStop(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, want string

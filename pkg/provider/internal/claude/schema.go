@@ -2,8 +2,10 @@ package claude
 
 import (
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/adrianliechti/wingman/pkg/jsonutil"
@@ -16,12 +18,25 @@ var strictSupportedFormats = map[string]bool{
 	"ipv4": true, "ipv6": true, "uuid": true,
 }
 
+// Claude after 5.5 rejects strict schemas with keywords outside JSON Schema.
+var jsonSchemaKeywords = map[string]bool{
+	"$schema": true, "$id": true, "$ref": true, "$anchor": true, "$dynamicRef": true, "$dynamicAnchor": true,
+	"$recursiveRef": true, "$recursiveAnchor": true, "$vocabulary": true, "$comment": true,
+	"type": true, "enum": true, "const": true, "pattern": true,
+	"required": true, "dependentRequired": true, "dependencies": true, "dependentSchemas": true,
+	"additionalProperties": true, "unevaluatedProperties": true, "additionalItems": true, "unevaluatedItems": true,
+	"title": true, "description": true, "default": true, "examples": true,
+	"deprecated": true, "readOnly": true, "writeOnly": true,
+	"contentEncoding": true, "contentMediaType": true, "contentSchema": true,
+}
+
 // SanitizeSchema prepares schemas for Claude's strict-mode grammar. It strips
 // value-constraint keywords that other
 // providers accept (numerical bounds, string lengths, array sizes, custom
-// formats). Mirror the official SDKs: strip them client-side and fold them
-// into the description so the model still sees the intent. Returns a copied
-// schema along modified paths; the input is never mutated.
+// formats) and keywords outside JSON Schema. Mirror the official SDKs: strip
+// them client-side and fold them into the description so the model still sees
+// the intent. Returns a copied schema along modified paths; the input is never
+// mutated.
 func SanitizeSchema(schema map[string]any) map[string]any {
 	if schema == nil {
 		return nil
@@ -30,9 +45,14 @@ func SanitizeSchema(schema map[string]any) map[string]any {
 	result := make(map[string]any, len(schema))
 
 	var stripped []string
+	var nullable bool
 
 	for key, value := range schema {
 		switch key {
+		case "nullable":
+			nullable, _ = value.(bool)
+			continue
+
 		case "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
 			"minLength", "maxLength",
 			"maxItems", "uniqueItems", "minContains", "maxContains",
@@ -96,6 +116,10 @@ func SanitizeSchema(schema map[string]any) map[string]any {
 			}
 
 		default:
+			if !jsonSchemaKeywords[key] {
+				stripped = append(stripped, describeKeyword(key, value))
+				continue
+			}
 			result[key] = value
 		}
 	}
@@ -112,7 +136,43 @@ func SanitizeSchema(schema map[string]any) map[string]any {
 		}
 	}
 
+	if nullable {
+		result = allowNull(result)
+	}
+
 	return simplifyNullableEnum(result)
+}
+
+// allowNull replaces OpenAPI's nullable. A type list would not admit null next
+// to enum, const or a composition, so those become an anyOf branch.
+func allowNull(schema map[string]any) map[string]any {
+	for _, key := range []string{"enum", "const", "allOf", "anyOf", "oneOf", "$ref"} {
+		if _, ok := schema[key]; ok {
+			return map[string]any{"anyOf": []any{schema, map[string]any{"type": "null"}}}
+		}
+	}
+
+	switch t := schema["type"].(type) {
+	case string:
+		if t != "null" {
+			schema["type"] = []any{t, "null"}
+		}
+	case []any:
+		if !slices.Contains(t, any("null")) {
+			schema["type"] = append(slices.Clip(t), "null")
+		}
+	}
+	return schema
+}
+
+func describeKeyword(key string, value any) string {
+	switch value.(type) {
+	case map[string]any, []any:
+		if data, err := json.Marshal(value, json.Deterministic(true)); err == nil {
+			return key + " " + string(data)
+		}
+	}
+	return fmt.Sprintf("%s %v", key, value)
 }
 
 // Anthropic rejects an enum next to a type list. When every enum value

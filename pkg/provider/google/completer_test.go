@@ -125,6 +125,26 @@ func TestConvertInteraction_ThinkingAndToolChoice(t *testing.T) {
 			}
 		})
 	}
+	// Gemini Helium adds minimal (also used for disabled thinking) and xhigh.
+	for _, test := range []struct {
+		reasoning provider.ReasoningOptions
+		level     interactions.ThinkingLevel
+	}{
+		{provider.ReasoningOptions{Effort: provider.EffortMinimal}, interactions.ThinkingLevelMinimal},
+		{provider.ReasoningOptions{Type: provider.ReasoningTypeDisabled}, interactions.ThinkingLevelMinimal},
+		{provider.ReasoningOptions{Effort: provider.EffortXHigh}, interactions.ThinkingLevel("xhigh")},
+		{provider.ReasoningOptions{Effort: provider.EffortMax}, interactions.ThinkingLevel("xhigh")},
+	} {
+		for _, model := range []string{"models/gemini-helium", "gemini-4-helium"} {
+			request, err := convertInteraction(model, nil, &provider.CompleteOptions{ReasoningOptions: &test.reasoning})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if value(request.GenerationConfig.ThinkingLevel) != test.level {
+				t.Fatalf("%s %+v: got %q, want %q", model, test.reasoning, value(request.GenerationConfig.ThinkingLevel), test.level)
+			}
+		}
+	}
 	for _, choice := range []provider.ToolChoice{provider.ToolChoiceAuto, provider.ToolChoiceNone, provider.ToolChoiceAny} {
 		request, err := convertInteraction("gemini-3.8-flash", nil, &provider.CompleteOptions{Tools: []provider.Tool{{Name: "lookup"}}, ToolOptions: &provider.ToolOptions{Choice: choice, Allowed: []string{"lookup"}}})
 		if err != nil {

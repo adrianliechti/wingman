@@ -28,6 +28,20 @@ var ClientContentInterruptModels = []string{
 	"gemini-2.5-flash-live",
 }
 
+// heliumModels covers gemini-helium and its gemini-4-helium alias.
+var heliumModels = []string{
+	"gemini-helium",
+	"gemini-4-helium",
+}
+
+// isLyriaModel reports a Lyria music model (lyria-3.5, lyria-4), which runs
+// through Interactions instead of the TTS path. Live music models
+// (lyria-realtime-*) are not served by the synthesizer.
+func isLyriaModel(model string) bool {
+	model = strings.ToLower(strings.TrimPrefix(model, "models/"))
+	return strings.HasPrefix(model, "lyria-") && !strings.HasPrefix(model, "lyria-realtime")
+}
+
 func matchesModel(model string, patterns []string) bool {
 	model = strings.ToLower(model)
 	for _, pattern := range patterns {

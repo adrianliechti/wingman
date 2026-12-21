@@ -1081,22 +1081,13 @@ func computerOutputParts(output any) ([]provider.Part, error) {
 		return nil, err
 	}
 
-	var screenshot struct {
-		Type     string `json:"type"`
-		ImageURL string `json:"image_url"`
-		FileID   string `json:"file_id"`
-	}
-	if err := json.Unmarshal(data, &screenshot); err == nil && screenshot.Type == "computer_screenshot" {
-		if screenshot.ImageURL != "" {
-			file, err := files.FromURL(screenshot.ImageURL)
-			if err != nil {
-				return nil, err
-			}
-			return []provider.Part{{File: file}}, nil
+	var screenshot InputContent
+	if err := json.Unmarshal(data, &screenshot); err == nil && screenshot.Type == "computer_screenshot" && screenshot.ImageURL != "" {
+		file, err := imageFromInputContent(screenshot)
+		if err != nil {
+			return nil, err
 		}
-		if screenshot.FileID != "" {
-			return []provider.Part{{Text: string(data)}}, nil
-		}
+		return []provider.Part{{File: file}}, nil
 	}
 
 	return []provider.Part{{Text: string(data)}}, nil

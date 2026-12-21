@@ -37,6 +37,7 @@ func TestReasoningReplayRecoveryBoundaries(t *testing.T) {
 		{name: "encrypted content", err: rejection, signed: true, attempts: 2},
 		{name: "Claude thinking signature", err: &provider.ProviderError{Kind: provider.ErrorKindInvalidArgument, Type: "invalid_request_error", Message: "Invalid signature in thinking block"}, signed: true, attempts: 2},
 		{name: "Bedrock thinking verification", err: &provider.ProviderError{Kind: provider.ErrorKindInvalidArgument, Message: "Thinking signature verification failed"}, signed: true, attempts: 2},
+		{name: "Claude prefix check", err: &provider.ProviderError{Kind: provider.ErrorKindInvalidArgument, Type: "invalid_request_error", Message: "messages.1.content.0: The block is bound to a different conversation."}, signed: true, attempts: 2},
 		{name: "trailing thinking", err: errors.New("The final block in an assistant message cannot be `thinking`"), signed: true, attempts: 2},
 		{name: "required following item", err: errors.New("reasoning was provided without its required following item"), signed: true, attempts: 2},
 		{name: "bounded", err: rejection, signed: true, repeat: true, attempts: 2},
