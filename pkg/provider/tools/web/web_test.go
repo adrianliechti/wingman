@@ -111,3 +111,19 @@ func TestWebFetchRestrictions(t *testing.T) {
 		})
 	}
 }
+
+func TestWebFetchURLEndingInParenthesis(t *testing.T) {
+	for _, raw := range []string{
+		"https://en.wikipedia.org/wiki/Rust_(programming_language)",
+		"https://en.wikipedia.org/wiki/The_Office_(U.S.)",
+	} {
+		for _, prompt := range []string{"Summarize " + raw, "Summarize this (" + raw + ").", "Summarize [this](" + raw + ")."} {
+			var opts provider.CompleteOptions
+			require.NoError(t, Services{Scraper: &page{}}.Attach(&opts, []provider.Message{provider.UserMessage(prompt)}, Fetch, Options{}))
+			result, err := opts.HostedTools[Fetch](t.Context(), provider.ToolCall{Arguments: `{"url":"` + raw + `"}`}, nil)
+			require.NoError(t, err)
+			result.Kind = provider.ToolKindHosted
+			require.Empty(t, Read(&result).Error, prompt)
+		}
+	}
+}

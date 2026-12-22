@@ -253,7 +253,12 @@ var links = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+`)
 func urls(text string) []string {
 	found := links.FindAllString(text, -1)
 	for i, s := range found {
-		found[i] = strings.TrimRight(s, ".,;:!?)]}")
+		s = strings.TrimRight(s, ".,;:!?]}")
+		// Drop a trailing ")" only if the URL has no "(" for it, so .../Rust_(programming_language) stays whole.
+		for strings.HasSuffix(s, ")") && strings.Count(s, ")") > strings.Count(s, "(") {
+			s = strings.TrimRight(s[:len(s)-1], ".,;:!?]}")
+		}
+		found[i] = s
 	}
 	return found
 }
