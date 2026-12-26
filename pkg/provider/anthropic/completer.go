@@ -550,6 +550,15 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 	var tools []anthropic.BetaToolUnionParam
 	var messages []anthropic.BetaMessageParam
 
+	// Codex sends instructions ahead of a turn's user messages, but Claude
+	// accepts system text only between a user and an assistant turn. Hold it
+	// until the user messages are written.
+	var pendingSystem []anthropic.BetaMessageParam
+	flushSystem := func() {
+		messages = append(messages, pendingSystem...)
+		pendingSystem = nil
+	}
+
 	var hasCompaction, hasSignedCompaction bool
 
 	if options.Stop != nil {
@@ -584,7 +593,12 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 			update := anthropic.NewBetaSystemMessage(anthropic.BetaSystemMessageOutputConfigParam{
 				Effort: anthropic.BetaSystemMessageOutputConfigEffort(outputEffort(effort)),
 			}, blocks...)
-			messages = append(messages, update)
+			// Without text, an effort change is valid at any position.
+			if len(blocks) == 0 && len(pendingSystem) == 0 {
+				messages = append(messages, update)
+			} else {
+				pendingSystem = append(pendingSystem, update)
+			}
 			continue
 		}
 		switch m.Role {
@@ -627,11 +641,16 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 			message := anthropic.BetaSystemMessageParam{
 				Content: blocks,
 			}
-			if turnScoped {
-				message.ClearAt = anthropic.BetaSystemMessageParamClearAtNextUserMessage
-				if !slices.Contains(req.Betas, "mid-conversation-system-clear-at-2026-08-21") {
-					req.Betas = append(req.Betas, "mid-conversation-system-clear-at-2026-08-21")
-				}
+			if !turnScoped {
+				pendingSystem = append(pendingSystem, anthropic.BetaMessageParam{OfSystem: &message})
+				break
+			}
+
+			// Moving a turn-scoped message would change when it expires.
+			flushSystem()
+			message.ClearAt = anthropic.BetaSystemMessageParamClearAtNextUserMessage
+			if !slices.Contains(req.Betas, "mid-conversation-system-clear-at-2026-08-21") {
+				req.Betas = append(req.Betas, "mid-conversation-system-clear-at-2026-08-21")
 			}
 			messages = append(messages, anthropic.BetaMessageParam{OfSystem: &message})
 
@@ -813,6 +832,7 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 				break
 			}
 
+			flushSystem()
 			message := anthropic.BetaAssistantMessageParam{
 				Content: blocks,
 			}
@@ -825,6 +845,8 @@ func (c *Completer) convertMessageRequest(input []provider.Message, options *pro
 			}
 		}
 	}
+
+	flushSystem()
 
 	for _, t := range provider.FlattenTools(options.Tools) {
 		if t.Name == "" {

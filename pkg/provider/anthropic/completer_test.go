@@ -1042,3 +1042,135 @@ func TestProgressNotesReturnedAsSummary(t *testing.T) {
 		})
 	}
 }
+
+// messageLayout renders converted messages as "role:text", with the effort of
+// an output configuration update and "~" for a turn-scoped message.
+func messageLayout(t *testing.T, body map[string]any) []string {
+	t.Helper()
+
+	var layout []string
+	for _, raw := range body["messages"].([]any) {
+		message := raw.(map[string]any)
+		entry := message["role"].(string)
+		if config, ok := message["output_config"].(map[string]any); ok {
+			entry += "[" + config["effort"].(string) + "]"
+		}
+		if message["clear_at"] != nil {
+			entry += "~"
+		}
+		for _, block := range message["content"].([]any) {
+			block := block.(map[string]any)
+			if text, ok := block["text"].(string); ok {
+				entry += ":" + text
+			} else {
+				entry += ":" + block["type"].(string)
+			}
+		}
+		layout = append(layout, entry)
+	}
+	return layout
+}
+
+// Claude accepts system text only after a user turn and before an assistant
+// turn or the end. Clients such as Codex send it ahead of the user messages.
+func TestConvertRequest_SystemUpdatePlacement(t *testing.T) {
+	user, assistant, system := provider.UserMessage, provider.AssistantMessage, provider.SystemMessage
+	effort := func(texts ...string) provider.Message {
+		content := []provider.Content{provider.ConfigurationUpdateContent(provider.ConfigurationUpdate{ReasoningEffort: provider.EffortLow})}
+		for _, text := range texts {
+			content = append(content, provider.TextContent(text))
+		}
+		return provider.Message{Role: provider.MessageRoleSystem, Content: content}
+	}
+	scoped := provider.Message{Role: provider.MessageRoleSystem, Content: []provider.Content{
+		provider.InstructionsContent(provider.Instructions{Text: "S", Scope: provider.InstructionScopeTurn}),
+	}}
+	call := provider.Message{Role: provider.MessageRoleAssistant, Content: []provider.Content{
+		provider.ToolCallContent(provider.ToolCall{ID: "call_1", Name: "run", Arguments: "{}"}),
+	}}
+	result := provider.Message{Role: provider.MessageRoleUser, Content: []provider.Content{
+		provider.ToolResultContent(provider.ToolResult{ID: "call_1", Parts: []provider.Part{{Text: "ok"}}}),
+	}}
+
+	tests := []struct {
+		name  string
+		input []provider.Message
+		want  []string
+	}{
+		{"before user messages", []provider.Message{user("A"), assistant("B"), system("S"), user("C"), user("D")},
+			[]string{"user:A", "assistant:B", "user:C", "user:D", "system:S"}},
+		{"before user messages in history", []provider.Message{user("A"), assistant("B"), system("S"), user("C"), assistant("D"), user("E")},
+			[]string{"user:A", "assistant:B", "user:C", "system:S", "assistant:D", "user:E"}},
+		{"between user messages of the first turn", []provider.Message{system("Base"), user("A"), system("S"), user("B")},
+			[]string{"user:A", "user:B", "system:S"}},
+		{"several updates keep their order", []provider.Message{user("A"), assistant("B"), system("S1"), user("C"), system("S2"), user("D")},
+			[]string{"user:A", "assistant:B", "user:C", "user:D", "system:S1", "system:S2"}},
+		{"between tool call and result", []provider.Message{user("A"), call, system("S"), result},
+			[]string{"user:A", "assistant:tool_use", "user:tool_result", "system:S"}},
+		{"skipped assistant turn", []provider.Message{user("A"), system("S"), assistant(""), user("B")},
+			[]string{"user:A", "user:B", "system:S"}},
+		{"valid position", []provider.Message{user("A"), system("S1"), system("S2"), assistant("B"), user("C")},
+			[]string{"user:A", "system:S1", "system:S2", "assistant:B", "user:C"}},
+
+		{"effort alone stays", []provider.Message{user("A"), assistant("B"), effort(), user("C")},
+			[]string{"user:A", "assistant:B", "system[low]", "user:C"}},
+		{"effort after text", []provider.Message{user("A"), assistant("B"), system("S"), effort(), user("C")},
+			[]string{"user:A", "assistant:B", "user:C", "system:S", "system[low]"}},
+		{"effort before text", []provider.Message{user("A"), assistant("B"), effort(), system("S"), user("C")},
+			[]string{"user:A", "assistant:B", "system[low]", "user:C", "system:S"}},
+		{"effort between user messages after text", []provider.Message{user("A"), assistant("B"), system("S"), user("C"), effort(), user("D")},
+			[]string{"user:A", "assistant:B", "user:C", "user:D", "system:S", "system[low]"}},
+		{"effort with text", []provider.Message{user("A"), assistant("B"), effort("S"), user("C")},
+			[]string{"user:A", "assistant:B", "user:C", "system[low]:S"}},
+		{"effort in valid position", []provider.Message{user("A"), system("S"), effort(), assistant("B"), user("C")},
+			[]string{"user:A", "system:S", "system[low]", "assistant:B", "user:C"}},
+
+		{"turn-scoped stays", []provider.Message{user("A"), system("S1"), scoped, assistant("B"), user("C")},
+			[]string{"user:A", "system:S1", "system~:S", "assistant:B", "user:C"}},
+	}
+
+	completer, err := NewCompleter("http://localhost", "claude-sonnet-5-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := messageLayout(t, requestBody(t, completer, test.input, nil)); !slices.Equal(got, test.want) {
+				t.Errorf("messages = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// Thinking signatures and the prompt cache bind to the messages already sent,
+// so a later request must repeat them unchanged.
+func TestConvertRequest_SystemUpdateKeepsHistory(t *testing.T) {
+	completer, err := NewCompleter("http://localhost", "claude-sonnet-5-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	effort := provider.Message{Content: []provider.Content{provider.ConfigurationUpdateContent(provider.ConfigurationUpdate{ReasoningEffort: provider.EffortLow})}}
+	turns := [][]provider.Message{
+		{provider.SystemMessage("Base"), provider.UserMessage("env"), provider.SystemMessage("S1"), provider.UserMessage("one")},
+		{provider.SystemMessage("S2"), effort, provider.UserMessage("env"), provider.UserMessage("two")},
+		{effort, provider.UserMessage("three"), provider.SystemMessage("S3")},
+		{provider.UserMessage("four")},
+	}
+
+	var input []provider.Message
+	var sent []string
+	for i, turn := range turns {
+		input = append(input, turn...)
+		body := requestBody(t, completer, input, nil)
+		if system := body["system"].([]any); len(system) != 1 {
+			t.Fatalf("turn %d changed the system prompt: %v", i, system)
+		}
+		layout := messageLayout(t, body)
+		if len(layout) < len(sent) || !slices.Equal(layout[:len(sent)], sent) {
+			t.Fatalf("turn %d rewrote history: %q, sent %q", i, layout, sent)
+		}
+		sent = layout
+		input = append(input, provider.AssistantMessage(fmt.Sprint("answer ", i)))
+	}
+}

@@ -448,6 +448,51 @@ func TestFlowInstructionsAfterToolOutput(t *testing.T) {
 	}
 }
 
+// TestFlowInstructionsBeforeUserMessages: a turn opens with a developer
+// message followed by separate environment and user messages, as Codex sends
+// it, optionally with an effort change. Backends that accept instructions
+// only at other positions must still apply them to the turn.
+func TestFlowInstructionsBeforeUserMessages(t *testing.T) {
+	h := openai.New(t)
+
+	message := func(role, text string) map[string]any {
+		return map[string]any{"type": "message", "role": role, "content": []any{map[string]any{"type": "input_text", "text": text}}}
+	}
+	effort := map[string]any{"type": "configuration_update", "reasoning": map[string]any{"effort": "low"}}
+
+	for _, model := range openai.DefaultModels() {
+		t.Run(model.Name, func(t *testing.T) {
+			h.RequireConfigured(t, model.Name)
+
+			for name, updates := range map[string][]any{
+				"text":        {message("developer", "End every answer with the word PINEAPPLE.")},
+				"text+effort": {message("developer", "End every answer with the word PINEAPPLE."), effort},
+			} {
+				t.Run(name, func(t *testing.T) {
+					input := []any{
+						message("user", "What is the capital of France?"),
+						map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "Paris."}}},
+					}
+					input = append(input, updates...)
+					input = append(input,
+						message("user", "<environment_context><cwd>/workspace</cwd></environment_context>"),
+						message("user", "What is the capital of Italy?"),
+					)
+
+					tg := target{"wingman", h.Wingman, model.Name}
+					round := runFlowRound(t, h, tg, map[string]any{"store": false, "input": input}, false)
+					for _, item := range itemsOfType(round.output(), "message") {
+						requireMessageItem(t, tg.label, item)
+					}
+					if answer := messageText(round.response); !strings.Contains(answer, "Rome") || !strings.Contains(answer, "PINEAPPLE") {
+						t.Errorf("[%s] developer message not applied to the turn: %q", tg.label, answer)
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestFlowPromptCacheAcrossTurns keeps a long instruction prefix stable
 // across a tool loop. Backends that cache prompts must report cached input
 // tokens on every turn after the first, through Wingman as natively. The
